@@ -247,12 +247,12 @@ test "dock: Router Chat's open question leads it with Question, Answer and +N; A
   t.dispose()
 }
 
-test "dock: at 960 the question's title gives way; its kind, Answer and +N keep their room" {
+test "dock: in a narrow chat the question's title gives way; its kind, Answer and +N keep their room" {
   hf_reset()
   let review = comma_app_state::TaskItem::{ id: "t-r", title: "Approve the outage summary", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" }
   let running = comma_app_state::TaskItem::{ id: "t-run", title: "Recover the stalled turns", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" }
-  let m = comma_app_state::AppModel::new(tasks=[review, running], w=960.0, h=720.0)
-  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=960.0, h=720.0, theme=comma_ui::ui_theme, platform=0)
+  let m = comma_app_state::AppModel::new(tasks=[review, running], w=1080.0, h=720.0)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1080.0, h=720.0, theme=comma_ui::ui_theme, platform=0)
   t.run_for(400.0)
   m.act(comma_app_state::AppAction::ChatLoaded("home", hf_question_chat()))
   t.run_for(600.0)

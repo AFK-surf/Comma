@@ -1,43 +1,259 @@
 defmodule SalixStore.DynamicUIView do
   @moduledoc """
   Strict structural validator and title extractor for declarative Generative UI
-  view trees (`version: 4`, `payload.view`).
+  view trees (`payload.view`).
+
+  `version: 4` is the base tree. A tree that uses what only a level 5 runtime
+  shows (`level5?/1`) carries `version: 5`, so an older client shows its summary
+  instead of a widget with parts missing.
   """
 
-  @max_nodes 500
-  @max_depth 20
+  # A tree a model writes may hold less than one a client draws or Slack converts.
+  @limits %{authored: %{nodes: 250, depth: 12}, drawn: %{nodes: 500, depth: 20}}
   @max_state_keys 128
   @max_state_bytes 32 * 1024
   @max_text 4000
   @state_key_re ~r/^[a-zA-Z_][a-zA-Z0-9_.]{0,63}$/
-  @tones ~w(neutral brand success warning error)
+  @tones ~w(neutral brand info success warning error)
   @gaps ~w(xs sm md lg)
   @aligns ~w(start center end stretch)
   @row_aligns ~w(start center end)
   @justifies ~w(start between end)
-  @text_roles ~w(title heading body caption mono)
+  @text_roles ~w(title heading body caption label mono)
   @variants ~w(primary secondary ghost)
   @directions ~w(up down flat)
   @diff_kinds ~w(same add del)
-  @svg_tones ~w(neutral muted brand success warning error)
+  # The places a widget is drawn in: a Home tile (`regular` or `large`), its
+  # opened workspace, or a chat message. `$size` names the current one in `when`.
+  @sizes ~w(regular large expanded chat)
+  @densities ~w(compact comfortable)
+  # The glyphs every client draws (viewTree.ts `VIEW_ICONS`).
+  @glyphs ~w(sun moon cloud partly-cloudy rain snow clock calendar location bell check info tag train airplane car shopping-bag)
+  # The services every client draws as their own logos (viewTree.ts `VIEW_BRANDS`).
+  @brands ~w(github linear slack notion figma stripe google gmail google-calendar google-drive google-meet zoom microsoft-teams outlook telegram wechat feishu dropbox hubspot)
+  @icons @glyphs ++ @brands
+  @statuses ~w(done active waiting failed todo)
+  @max_people 12
+  @max_list_items 24
+  @markers ~w(dot bar number)
+  @charts ~w(bar line dots)
+  @gauges ~w(ring arc)
+  @max_emphasis 8
+  @svg_tones ~w(neutral muted brand info success warning error)
   @svg_anchors ~w(start middle end)
   @max_svg_shapes 64
   @svg_path_re ~r/^[MmLlHhVvCcSsQqTtAaZz0-9eE+\-.,\s]{1,2000}$/
   @svg_points_re ~r/^[0-9eE+\-.,\s]{1,2000}$/
   @view_box_re ~r/^\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*$/
 
-  @spec validate(term(), term()) :: :ok | {:error, String.t(), String.t(), String.t()}
-  def validate(view, state) when is_map(view) do
+  @type error :: {:error, String.t(), String.t(), String.t()}
+
+  @spec validate(term(), term(), :authored | :drawn) :: :ok | error()
+  def validate(view, state, limits \\ :authored)
+
+  def validate(view, state, limits) when is_map(view) do
     with :ok <- validate_state(state),
+         {:ok, _count} <- within(view, 0, 0, @limits[limits]),
          {:ok, _count} <- validate_node(view, 0, 0) do
       :ok
     end
   end
 
-  def validate(_view, _state) do
+  def validate(_view, _state, _limits) do
     {:error, "view", "view must be a JSON object with a type field",
      "Pass a declarative view node such as {\"type\":\"surface\",\"children\":[...]}"}
   end
+
+  @doc """
+  Whether the tree uses something a level 4 runtime cannot show or would show
+  only in part: a node, attribute, text role or tone that came with level 5,
+  `$size` in a condition, the `expand` action, or `{$state}` in a request.
+  Expects a tree `validate/3` accepted.
+  """
+  @spec level5?(map()) :: boolean()
+  def level5?(%{} = node) do
+    level5_node?(node) or size_condition?(node["when"]) or level5_action?(node["action"]) or
+      info_tone?(node) or Enum.any?(child_nodes(node), &level5?/1)
+  end
+
+  defp level5_node?(%{"type" => type}) when type in ["inset", "list", "gauge"], do: true
+
+  defp level5_node?(%{"type" => type, "status" => status})
+       when type in ["surface", "badge"] and not is_nil(status),
+       do: true
+
+  defp level5_node?(%{"type" => "surface", "people" => people}) when not is_nil(people), do: true
+  defp level5_node?(%{"type" => "text", "role" => "label"}), do: true
+  defp level5_node?(%{"type" => "metric"} = node), do: is_nil(node["label"])
+
+  defp level5_node?(%{"type" => "progress"} = node),
+    do: not is_nil(node["steps"]) or not is_nil(node["segments"])
+
+  defp level5_node?(%{"type" => "chart"} = node) do
+    node["chart"] == "dots" or
+      Enum.any?(["from", "max", "highlight", "tone"], &(not is_nil(node[&1])))
+  end
+
+  defp level5_node?(_), do: false
+
+  # `info` came with level 5: in the node itself or in one of its parts.
+  defp info_tone?(node) do
+    parts =
+      Enum.flat_map(~w(items ranges series shapes), &List.wrap(node[&1])) ++
+        List.flatten(List.wrap(node["rows"]))
+
+    Enum.any?([node | parts], &(is_map(&1) and &1["tone"] == "info"))
+  end
+
+  @doc """
+  The tree with what its author meant but left out, where only one reading is possible. Takes a
+  tree `validate/3` has not seen yet and leaves whatever is malformed as it is.
+
+  - A `tabs` node and a tab with no id get one.
+  - The title of an `inset`, which has no such field, becomes a label at its top.
+  - A chat message shows what `expanded` shows when no condition names `chat`. Without this a
+    view laid out only for Home is an empty card in the conversation that delivers it.
+  """
+  @spec complete(term()) :: term()
+  def complete(view) do
+    view = view |> fill_tab_ids() |> label_insets()
+
+    if Enum.any?(conditions(view), &("chat" in sizes(&1))),
+      do: view,
+      else: expanded_in_chat(view)
+  end
+
+  defp label_insets(%{"type" => "inset", "title" => title, "children" => children} = node)
+       when is_binary(title) and is_list(children) do
+    label = if String.trim(title) == "", do: [], else: [label(title)]
+
+    node |> Map.delete("title") |> Map.put("children", label ++ label_insets(children))
+  end
+
+  defp label_insets(%{} = node),
+    do: Map.new(node, fn {key, value} -> {key, label_insets(value)} end)
+
+  defp label_insets(nodes) when is_list(nodes), do: Enum.map(nodes, &label_insets/1)
+  defp label_insets(other), do: other
+
+  defp label(text), do: %{"type" => "text", "role" => "label", "text" => text}
+
+  defp conditions(%{} = node) do
+    own = if is_binary(node["when"]), do: [node["when"]], else: []
+    own ++ Enum.flat_map(Map.values(node), &conditions/1)
+  end
+
+  defp conditions(nodes) when is_list(nodes), do: Enum.flat_map(nodes, &conditions/1)
+  defp conditions(_), do: []
+
+  defp sizes(condition) do
+    case size_condition(condition) do
+      {_operator, sizes} -> sizes
+      nil -> []
+    end
+  end
+
+  defp expanded_in_chat(%{} = node) do
+    node = Map.new(node, fn {key, value} -> {key, expanded_in_chat(value)} end)
+
+    case size_condition(node["when"]) do
+      {operator, sizes} ->
+        cond do
+          "expanded" not in sizes -> node
+          # Every other size is named already: the condition holds everywhere, or in chat alone.
+          length(sizes) + 1 < length(@sizes) -> %{node | "when" => node["when"] <> "|chat"}
+          operator == :eq -> Map.delete(node, "when")
+          true -> node
+        end
+
+      nil ->
+        node
+    end
+  end
+
+  defp expanded_in_chat(nodes) when is_list(nodes), do: Enum.map(nodes, &expanded_in_chat/1)
+  defp expanded_in_chat(other), do: other
+
+  defp fill_tab_ids(%{"type" => "tabs", "items" => [_ | _] = items} = node) do
+    taken = for %{"id" => id} <- items, do: id
+
+    items =
+      items
+      |> Enum.with_index(1)
+      |> Enum.map(fn
+        {%{} = item, n} -> item |> put_id(free_tab_id(n, taken)) |> fill_tab_ids()
+        {item, _n} -> item
+      end)
+
+    node |> Map.put("items", items) |> put_id("tabs")
+  end
+
+  defp fill_tab_ids(%{} = node) do
+    Enum.reduce(~w(children body), node, fn key, node ->
+      case node do
+        %{^key => [_ | _] = nodes} -> %{node | key => Enum.map(nodes, &fill_tab_ids/1)}
+        _ -> node
+      end
+    end)
+  end
+
+  defp fill_tab_ids(other), do: other
+
+  defp put_id(%{"id" => id} = node, _) when not is_nil(id), do: node
+  defp put_id(node, id), do: Map.put(node, "id", id)
+
+  defp free_tab_id(n, taken) do
+    id = "tab#{n}"
+    if id in taken, do: free_tab_id("#{n}a", taken), else: id
+  end
+
+  @doc """
+  The nodes directly inside a node: its children, its body and its tabs' bodies.
+  Leaves out what is not a node, for `validate/3` to answer.
+  """
+  @spec child_nodes(map()) :: [map()]
+  def child_nodes(%{} = node) do
+    tabs =
+      if node["type"] == "tabs", do: Enum.filter(List.wrap(node["items"]), &is_map/1), else: []
+
+    [node["children"], node["body"] | Enum.map(tabs, & &1["body"])]
+    |> Enum.flat_map(&List.wrap/1)
+    |> Enum.filter(&is_map/1)
+  end
+
+  @doc """
+  Whether a `$size` condition holds at `size`, or `nil` for a condition on state.
+  `$size=large|expanded` holds at any size it names and `$size!=regular` at any other.
+  """
+  @spec size_match(term(), String.t()) :: boolean() | nil
+  def size_match(condition, size) do
+    case size_condition(condition) do
+      {:eq, sizes} -> size in sizes
+      {:neq, sizes} -> size not in sizes
+      nil -> nil
+    end
+  end
+
+  defp size_condition(condition) when is_binary(condition) do
+    case Regex.run(~r/^\s*\$size\s*(!?=)(.*)$/s, condition) do
+      [_, operator, sizes] ->
+        {if(operator == "=", do: :eq, else: :neq),
+         sizes |> String.split("|") |> Enum.map(&String.trim/1)}
+
+      _ ->
+        nil
+    end
+  end
+
+  defp size_condition(_), do: nil
+  defp size_condition?(condition), do: size_condition(condition) != nil
+
+  defp level5_action?(%{"expand" => _}), do: true
+
+  defp level5_action?(%{"request" => request}) when is_binary(request),
+    do: String.contains?(request, "{$state}")
+
+  defp level5_action?(_), do: false
 
   @spec extract_title(term()) :: String.t() | nil
   def extract_title(%{"type" => "surface", "title" => title}) when is_binary(title) do
@@ -103,12 +319,19 @@ defmodule SalixStore.DynamicUIView do
   defp validate_state(_),
     do: {:error, "state", "state must be an object", "Pass a flat JSON object of scalar values"}
 
-  defp validate_node(_node, depth, _count) when depth > @max_depth do
-    {:error, "view", "The UI tree exceeds depth #{@max_depth}", "Flatten nested containers"}
-  end
+  defp within(_node, depth, _count, %{depth: max}) when depth > max,
+    do: {:error, "view", "The UI tree exceeds depth #{max}", "Flatten nested containers"}
 
-  defp validate_node(_node, _depth, count) when count >= @max_nodes do
-    {:error, "view", "The UI tree exceeds #{@max_nodes} nodes", "Reduce the number of nodes"}
+  defp within(_node, _depth, count, %{nodes: max}) when count >= max,
+    do: {:error, "view", "The UI tree exceeds #{max} nodes", "Reduce the number of nodes"}
+
+  defp within(node, depth, count, limits) do
+    Enum.reduce_while(child_nodes(node), {:ok, count + 1}, fn child, {:ok, count} ->
+      case within(child, depth + 1, count, limits) do
+        {:ok, count} -> {:cont, {:ok, count}}
+        error -> {:halt, error}
+      end
+    end)
   end
 
   defp validate_node(node, depth, count) when is_map(node) do
@@ -166,9 +389,25 @@ defmodule SalixStore.DynamicUIView do
          :ok <- optional_text(node["meta"], "surface.meta", 200),
          :ok <- optional_text(node["badge"], "surface.badge", 80),
          :ok <- optional_enum(node["tone"], @tones, "surface.tone"),
+         :ok <- optional_enum(node["status"], @statuses, "surface.status"),
+         :ok <- optional_people(node["people"], "surface.people"),
+         :ok <- optional_enum(node["icon"], @icons, "surface.icon"),
+         :ok <- optional_enum(node["density"], @densities, "surface.density"),
          :ok <- optional_text(node["source"], "surface.source", 120),
          :ok <- optional_iso_time(node["observedAt"], "surface.observedAt") do
       validate_children(node["children"], depth, count)
+    end
+  end
+
+  defp validate_typed_node("inset", node, depth, count) do
+    with :ok <- optional_enum(node["gap"], @gaps, "inset.gap") do
+      validate_children(node["children"], depth, count, "inset.children")
+    end
+  end
+
+  defp validate_typed_node("list", node, _depth, count) do
+    with :ok <- optional_enum(node["marker"], @markers, "list.marker") do
+      validate_list_items(node["items"], count)
     end
   end
 
@@ -179,13 +418,15 @@ defmodule SalixStore.DynamicUIView do
          :ok <- optional_enum(node["role"], @text_roles, "text.role"),
          :ok <- optional_enum(node["tone"], @tones, "text.tone"),
          :ok <- optional_bool(node["muted"], "text.muted"),
-         :ok <- optional_bool(node["bold"], "text.bold") do
+         :ok <- optional_bool(node["bold"], "text.bold"),
+         :ok <- optional_int_range(node["lines"], 1, 6, "text.lines"),
+         :ok <- optional_emphasis(node["emphasis"]) do
       {:ok, count}
     end
   end
 
   defp validate_typed_node("metric", node, _depth, count) do
-    with :ok <- required_text(node["label"], "metric.label", 120),
+    with :ok <- optional_text(node["label"], "metric.label", 120),
          :ok <- required_text_or_number(node["value"], "metric.value"),
          :ok <- optional_text(node["unit"], "metric.unit", 40),
          :ok <- optional_text(node["caption"], "metric.caption", 200),
@@ -196,6 +437,7 @@ defmodule SalixStore.DynamicUIView do
 
   defp validate_typed_node("badge", node, _depth, count) do
     with :ok <- required_text(node["label"], "badge.label", 80),
+         :ok <- optional_enum(node["status"], @statuses, "badge.status"),
          :ok <- optional_enum(node["tone"], @tones, "badge.tone") do
       {:ok, count}
     end
@@ -203,11 +445,32 @@ defmodule SalixStore.DynamicUIView do
 
   defp validate_typed_node("progress", node, _depth, count) do
     with :ok <- optional_text(node["label"], "progress.label", 160),
-         :ok <- required_text_or_number(node["value"], "progress.value"),
+         :ok <- validate_progress_value(node),
+         :ok <- optional_int_range(node["steps"], 2, 12, "progress.steps"),
          :ok <- optional_positive_number(node["max"], "progress.max"),
          :ok <- optional_text(node["valueText"], "progress.valueText", 80),
          :ok <- optional_enum(node["tone"], @tones, "progress.tone") do
       {:ok, count}
+    end
+  end
+
+  defp validate_typed_node("gauge", node, _depth, count) do
+    ends = node["ends"]
+
+    with :ok <- required_text_or_number(node["value"], "gauge.value"),
+         :ok <- number_range(node["min"] || 0, node["max"] || 100, "gauge"),
+         :ok <- optional_text(node["valueText"], "gauge.valueText", 16),
+         :ok <- optional_text(node["label"], "gauge.label", 40),
+         :ok <- optional_enum(node["style"], @gauges, "gauge.style"),
+         :ok <- optional_enum(node["tone"], @tones, "gauge.tone") do
+      if is_nil(ends) or
+           (is_list(ends) and length(ends) == 2 and
+              Enum.all?(ends, &(is_binary(&1) and String.length(&1) <= 12))) do
+        {:ok, count}
+      else
+        {:error, "view", "gauge.ends must be two labels of at most 12 characters",
+         "Pass the words at the scale's start and end, such as [\"4°\", \"12°\"]"}
+      end
     end
   end
 
@@ -281,8 +544,9 @@ defmodule SalixStore.DynamicUIView do
     series = node["series"]
 
     cond do
-      chart_type not in ["bar", "line"] ->
-        {:error, "view", "chart.chart must be bar or line", "Set chart to \"bar\" or \"line\""}
+      chart_type not in @charts ->
+        {:error, "view", "chart.chart must be bar, line, or dots",
+         "Set chart to \"bar\", \"line\", or \"dots\""}
 
       not is_list(labels) or labels == [] or length(labels) > 64 or
           not Enum.all?(labels, &(is_binary(&1) and String.length(&1) <= 80)) ->
@@ -296,7 +560,8 @@ defmodule SalixStore.DynamicUIView do
       is_list(values) ->
         if length(values) == length(labels) and Enum.all?(values, &is_number/1) do
           with :ok <- optional_text(node["title"], "chart.title", 160),
-               :ok <- optional_text(node["unit"], "chart.unit", 40) do
+               :ok <- optional_text(node["unit"], "chart.unit", 40),
+               :ok <- validate_chart_drawing(node) do
             {:ok, count}
           end
         else
@@ -306,7 +571,8 @@ defmodule SalixStore.DynamicUIView do
 
       is_list(series) and series != [] and length(series) <= 4 ->
         with :ok <- optional_text(node["title"], "chart.title", 160),
-             :ok <- optional_text(node["unit"], "chart.unit", 40) do
+             :ok <- optional_text(node["unit"], "chart.unit", 40),
+             :ok <- validate_chart_drawing(node) do
           Enum.find_value(series, {:ok, count}, fn
             s when is_map(s) ->
               cond do
@@ -427,7 +693,7 @@ defmodule SalixStore.DynamicUIView do
   defp validate_typed_node("button", node, _depth, count) do
     with :ok <- required_text(node["label"], "button.label", 120),
          :ok <- optional_enum(node["variant"], @variants, "button.variant"),
-         :ok <- validate_action(node["action"]) do
+         :ok <- validate_action(node["action"], "button.action") do
       {:ok, count}
     end
   end
@@ -580,7 +846,68 @@ defmodule SalixStore.DynamicUIView do
 
   defp validate_typed_node(type, _node, _depth, _count) do
     {:error, "view", "Unsupported view node type #{inspect(type)}",
-     "Use stack, row, grid, surface, divider, text, metric, badge, progress, kv, table, chart, tabs, collapse, toggle, slider, stepper, segmented, button, link, diff, range_bar, or svg; a card template is html/script with comma.card, not a view node"}
+     "Use stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, kv, table, chart, tabs, collapse, toggle, slider, stepper, segmented, button, link, diff, range_bar, gauge, or svg; a card template is html/script with comma.card, not a view node"}
+  end
+
+  # A bar of `segments` is filled by them; any other needs its value.
+  defp validate_progress_value(%{"segments" => segments} = node) when not is_nil(segments) do
+    cond do
+      not is_nil(node["steps"]) ->
+        {:error, "view", "progress cannot set both steps and segments", "Use one of them"}
+
+      not is_list(segments) or length(segments) not in 2..6 ->
+        {:error, "view", "progress.segments must have 2 to 6 parts",
+         "Pass [{label, value, tone?}]"}
+
+      true ->
+        Enum.find_value(segments, :ok, fn
+          %{"value" => value} = segment when is_number(value) and value >= 0 ->
+            with :ok <- required_text(segment["label"], "progress.segments[].label", 40),
+                 :ok <-
+                   optional_text(segment["valueText"], "progress.segments[].valueText", 24),
+                 :ok <- optional_enum(segment["tone"], @tones, "progress.segments[].tone") do
+              nil
+            end
+
+          _ ->
+            {:error, "view", "Each progress segment needs a label and a value of 0 or more",
+             "Pass {label, value}"}
+        end)
+    end
+  end
+
+  defp validate_progress_value(node),
+    do: required_text_or_number(node["value"], "progress.value")
+
+  # What a chart drawn small may add: where its bars start, how tall they could
+  # be, the point that matters now, and its colour.
+  defp validate_chart_drawing(node) do
+    {from, max, highlight, labels} =
+      {node["from"], node["max"], node["highlight"], node["labels"]}
+
+    with :ok <- optional_enum(node["tone"], @tones, "chart.tone"),
+         :ok <- optional_positive_number(max, "chart.max") do
+      cond do
+        not is_nil(from) and
+            not (node["chart"] == "bar" and is_list(node["values"]) and is_list(from) and
+                   length(from) == length(labels) and Enum.all?(from, &is_number/1)) ->
+          {:error, "view", "chart.from must hold where each bar of values starts",
+           "Pass one JSON number per label, for a bar chart with values"}
+
+        not is_nil(max) and node["chart"] == "line" ->
+          {:error, "view", "chart.max is for bars and dots", "Leave max out of a line"}
+
+        not is_nil(highlight) and highlight not in labels ->
+          {:error, "view", "chart.highlight must be one of labels",
+           "Pass the label of the point that matters now"}
+
+        node["chart"] == "dots" and not is_list(node["values"]) ->
+          {:error, "view", "A dots chart takes values, not series", "Pass values"}
+
+        true ->
+          :ok
+      end
+    end
   end
 
   defp segment_length(%{"text" => text}) when is_binary(text), do: String.length(text)
@@ -699,9 +1026,9 @@ defmodule SalixStore.DynamicUIView do
   defp optional_number_in(_v, lo, hi, field),
     do: {:error, "view", "#{field} must be a number from #{lo} to #{hi}", "Use a number in range"}
 
-  defp validate_action(action) when is_map(action) do
+  defp validate_action(action, field) when is_map(action) do
     action_keys =
-      ~w(set toggle inc request openUrl)
+      ~w(set toggle inc request openUrl expand)
       |> Enum.filter(&Map.has_key?(action, &1))
 
     case action_keys do
@@ -710,18 +1037,18 @@ defmodule SalixStore.DynamicUIView do
 
         cond do
           not is_map(entries) or map_size(entries) == 0 or map_size(entries) > 16 ->
-            {:error, "view", "button.action.set must set 1 to 16 state keys",
+            {:error, "view", "#{field}.set must set 1 to 16 state keys",
              "Pass a non-empty object of state key/value pairs"}
 
           true ->
             Enum.find_value(entries, :ok, fn {k, v} ->
               cond do
                 not valid_state_key?(k) ->
-                  {:error, "view", "Invalid state key #{inspect(k)} in button.action.set",
+                  {:error, "view", "Invalid state key #{inspect(k)} in #{field}.set",
                    "Use valid identifier state keys"}
 
                 not valid_scalar?(v) ->
-                  {:error, "view", "Invalid scalar value for #{k} in button.action.set",
+                  {:error, "view", "Invalid scalar value for #{k} in #{field}.set",
                    "Use string, number, boolean, or null"}
 
                 true ->
@@ -731,26 +1058,26 @@ defmodule SalixStore.DynamicUIView do
         end
 
       ["toggle"] ->
-        required_state_key(action["toggle"], "button.action.toggle")
+        required_state_key(action["toggle"], "#{field}.toggle")
 
       ["inc"] ->
-        with :ok <- required_state_key(action["inc"], "button.action.inc") do
+        with :ok <- required_state_key(action["inc"], "#{field}.inc") do
           by = action["by"]
           min_v = action["min"]
           max_v = action["max"]
 
           cond do
             not is_nil(by) and not is_number(by) ->
-              {:error, "view", "button.action.by must be a number", "Pass a numeric step"}
+              {:error, "view", "#{field}.by must be a number", "Pass a numeric step"}
 
             not is_nil(min_v) and not is_number(min_v) ->
-              {:error, "view", "button.action.min must be a number", "Pass a numeric min"}
+              {:error, "view", "#{field}.min must be a number", "Pass a numeric min"}
 
             not is_nil(max_v) and not is_number(max_v) ->
-              {:error, "view", "button.action.max must be a number", "Pass a numeric max"}
+              {:error, "view", "#{field}.max must be a number", "Pass a numeric max"}
 
             is_number(min_v) and is_number(max_v) and min_v > max_v ->
-              {:error, "view", "button.action.min cannot exceed max", "Ensure min <= max"}
+              {:error, "view", "#{field}.min cannot exceed max", "Ensure min <= max"}
 
             true ->
               :ok
@@ -758,26 +1085,100 @@ defmodule SalixStore.DynamicUIView do
         end
 
       ["request"] ->
-        required_text(action["request"], "button.action.request", @max_text)
+        required_text(action["request"], "#{field}.request", @max_text)
 
       ["openUrl"] ->
         if https_resource?(action["openUrl"]) do
           :ok
         else
-          {:error, "view", "button.action.openUrl must be an HTTPS URL without credentials",
+          {:error, "view", "#{field}.openUrl must be an HTTPS URL without credentials",
            "Use a real HTTPS URL"}
+        end
+
+      ["expand"] ->
+        if action["expand"] == true do
+          :ok
+        else
+          {:error, "view", "#{field}.expand must be true", "Pass {\"expand\": true}"}
         end
 
       _ ->
         {:error, "view",
-         "button.action must specify exactly one of set, toggle, inc, request, or openUrl",
+         "#{field} must specify exactly one of set, toggle, inc, request, openUrl, or expand",
          "Pass a single action object such as {\"toggle\":\"showDetails\"}"}
     end
   end
 
-  defp validate_action(_) do
-    {:error, "view", "button.action must be an object",
-     "Pass an action object with set, toggle, inc, request, or openUrl"}
+  defp validate_action(_, field) do
+    {:error, "view", "#{field} must be an object",
+     "Pass an action object with set, toggle, inc, request, openUrl, or expand"}
+  end
+
+  defp validate_list_items(items, count) do
+    if is_list(items) and items != [] and length(items) <= @max_list_items do
+      Enum.find_value(items, {:ok, count}, fn item ->
+        case validate_list_item(item) do
+          :ok -> nil
+          error -> error
+        end
+      end)
+    else
+      {:error, "view", "list.items must be a list of 1 to #{@max_list_items} entries",
+       "Provide 1 to #{@max_list_items} {title, subtitle?, meta?} items"}
+    end
+  end
+
+  defp validate_list_item(item) when is_map(item) do
+    with :ok <- validate_when(item["when"]),
+         :ok <- required_text(item["title"], "list.items[].title", 200),
+         :ok <- optional_text(item["subtitle"], "list.items[].subtitle", 300),
+         :ok <- optional_text(item["lead"], "list.items[].lead", 16),
+         :ok <- optional_enum(item["icon"], @icons, "list.items[].icon"),
+         :ok <- optional_enum(item["status"], @statuses, "list.items[].status"),
+         :ok <- optional_people(item["people"], "list.items[].people"),
+         :ok <- optional_enum(item["tone"], @tones, "list.items[].tone"),
+         :ok <- optional_text(item["meta"], "list.items[].meta", 60),
+         :ok <- optional_iso_time(item["at"], "list.items[].at"),
+         :ok <- optional_text(item["badge"], "list.items[].badge", 40) do
+      if is_nil(item["action"]),
+        do: :ok,
+        else: validate_action(item["action"], "list.items[].action")
+    end
+  end
+
+  defp validate_list_item(_) do
+    {:error, "view", "Each list item must be an object",
+     "Pass {title, subtitle?, lead?, icon?, status?, people?, tone?, meta?, at?, badge?, when?, action?}"}
+  end
+
+  defp optional_people(nil, _field), do: :ok
+
+  defp optional_people([_ | _] = people, field) when length(people) <= @max_people do
+    if Enum.all?(people, &(is_binary(&1) and String.trim(&1) != "" and String.length(&1) <= 60)),
+      do: :ok,
+      else: invalid_people(field)
+  end
+
+  defp optional_people(_, field), do: invalid_people(field)
+
+  defp invalid_people(field) do
+    {:error, "view", "#{field} must be a list of 1 to #{@max_people} names",
+     "Pass names such as [\"Lin\", \"Mei\"]; each client draws a face from the name"}
+  end
+
+  defp optional_emphasis(nil), do: :ok
+
+  defp optional_emphasis(words) when is_list(words) and length(words) <= @max_emphasis do
+    if Enum.all?(words, &(is_binary(&1) and String.trim(&1) != "" and String.length(&1) <= 200)),
+      do: :ok,
+      else: invalid_emphasis()
+  end
+
+  defp optional_emphasis(_), do: invalid_emphasis()
+
+  defp invalid_emphasis do
+    {:error, "view", "text.emphasis must be a list of up to #{@max_emphasis} phrases of the text",
+     "Pass the exact words to set in ink, such as [\"16 min ago\"]"}
   end
 
   defp validate_table_cell(cell)
@@ -828,6 +1229,9 @@ defmodule SalixStore.DynamicUIView do
         {:error, "view", "when condition must be 1 to 80 characters",
          "Use key, !key, key=val, or key!=val"}
 
+      String.starts_with?(trimmed, ["$", "!$"]) ->
+        validate_size_condition(trimmed)
+
       String.contains?(trimmed, "!=") ->
         [key | _] = String.split(trimmed, "!=", parts: 2)
         if valid_state_key?(String.trim(key)), do: :ok, else: invalid_when(when_expr)
@@ -847,6 +1251,23 @@ defmodule SalixStore.DynamicUIView do
   end
 
   defp validate_when(other), do: invalid_when(other)
+
+  # `$size` always names sizes: a bare `$size` or an unknown one would hide or
+  # show the node everywhere.
+  defp validate_size_condition(condition) do
+    case size_condition(condition) do
+      {_operator, sizes} when length(sizes) < length(@sizes) ->
+        if Enum.all?(sizes, &(&1 in @sizes)), do: :ok, else: invalid_size_condition(condition)
+
+      _ ->
+        invalid_size_condition(condition)
+    end
+  end
+
+  defp invalid_size_condition(condition) do
+    {:error, "view", "Invalid $size condition #{inspect(condition)}",
+     "Use $size=large, $size=large|expanded, or $size!=regular with #{Enum.join(@sizes, ", ")}"}
+  end
 
   defp invalid_when(val) do
     {:error, "view", "Invalid when condition #{inspect(val)}",
@@ -944,7 +1365,7 @@ defmodule SalixStore.DynamicUIView do
       :ok
     else
       {:error, "view", "#{field} must be a valid state key",
-       "Use an identifier matching [a-zA-Z_][a-zA-Z0-9_.-]{0,63}"}
+       "Use an identifier matching [a-zA-Z_][a-zA-Z0-9_.]{0,63}"}
     end
   end
 

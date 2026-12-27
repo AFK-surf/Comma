@@ -15,9 +15,12 @@ import {
   createEmptyBoard,
   easeSmoothOut,
   evaluateCameraSpring,
+  findExistingNodeForIncoming,
   FULL_CROP,
   hexToHsv,
   hsvToHex,
+  isLocalUploadPlaceholder,
+  isNodeVisibleInViewport,
   lockCenterOnResize,
   LodImageCache,
   mergeBoards,
@@ -25,6 +28,7 @@ import {
   normalizeCanvasBackground,
   normalizeCrop,
   placeDerivedNode,
+  placeNodeInViewportCenter,
   placeSplitLayersNodes,
   placeStandaloneNode,
   rectsOverlap,
@@ -34,8 +38,10 @@ import {
   screenToWorld,
   selectLodTier,
   SpatialGrid,
+  stripLocalUploadPlaceholders,
   validateBoard,
   WHITEBOARD_BG_PRESETS,
+  WhiteboardCollabController,
   WhiteboardEngine,
   WhiteboardRenderer,
   worldToScreen,
@@ -858,6 +864,109 @@ describe("Whiteboard 240Hz Engine", () => {
         restore();
       }
     });
+
+    it("synchronously couples backing store resize with full repaint (zero blank frames without waiting for rAF)", () => {
+      const clock = createVirtualUiClock({ start: BASE_TS, frameMs: 16 });
+      const restore = installUiClock(clock);
+      vi.stubGlobal("requestAnimationFrame", () => 0);
+      try {
+        const events: string[] = [];
+        let backingW = 300;
+        let backingH = 150;
+        const baseCtx = fakeContext();
+        const spyCtx = new Proxy(baseCtx, {
+          get(target, key) {
+            if (key === "fillRect") {
+              return () => {
+                events.push("fillRect");
+              };
+            }
+            return Reflect.get(target, key);
+          },
+        });
+        const canvas = {
+          getContext: () => spyCtx,
+          get width() {
+            return backingW;
+          },
+          set width(v: number) {
+            backingW = v;
+            events.push(`width:${v}`);
+          },
+          get height() {
+            return backingH;
+          },
+          set height(v: number) {
+            backingH = v;
+            events.push(`height:${v}`);
+          },
+        };
+
+        let onFrameDrawnCount = 0;
+        const engine = new WhiteboardEngine(makeBoard([]));
+        const renderer = new WhiteboardRenderer({
+          engine,
+          lodCache: new LodImageCache(),
+          onFrameDrawn: () => {
+            onFrameDrawnCount += 1;
+            events.push(`onFrameDrawn:${onFrameDrawnCount}`);
+          },
+        });
+        renderer.attach(canvas as unknown as HTMLCanvasElement);
+
+        // 1) Resize synchronously updates backing store and repaints before returning (no rAF tick!)
+        const beforeCount = renderer.frameCount;
+        renderer.resize(960, 640, 2);
+        expect(renderer.frameCount).toBe(beforeCount + 1);
+        expect(onFrameDrawnCount).toBe(1);
+        expect(backingW).toBe(1920);
+        expect(backingH).toBe(1280);
+        const widthIdx = events.indexOf("width:1920");
+        const heightIdx = events.indexOf("height:1280");
+        const firstFillIdx = events.indexOf("fillRect");
+        expect(widthIdx).toBeGreaterThanOrEqual(0);
+        expect(heightIdx).toBeGreaterThan(widthIdx);
+        expect(firstFillIdx).toBeGreaterThan(heightIdx);
+
+        // 2) Duplicate resize with identical width/height/dpr is a pure no-op
+        const eventsAfterFirst = events.length;
+        renderer.resize(960, 640, 2);
+        expect(renderer.frameCount).toBe(beforeCount + 1);
+        expect(onFrameDrawnCount).toBe(1);
+        expect(events.length).toBe(eventsAfterFirst);
+
+        // 3) Consecutive sidebar drag resizes + DPR switch each repaint synchronously with zero blank frames
+        const steps: Array<[number, number, number]> = [
+          [920, 640, 2],
+          [880, 640, 2],
+          [840, 640, 2],
+          [840, 640, 1],
+        ];
+        for (const [w, h, dpr] of steps) {
+          const startLen = events.length;
+          const prevFrames = renderer.frameCount;
+          const prevDrawn = onFrameDrawnCount;
+          renderer.resize(w, h, dpr);
+          expect(renderer.frameCount).toBe(prevFrames + 1);
+          expect(onFrameDrawnCount).toBe(prevDrawn + 1);
+          const stepEvents = events.slice(startLen);
+          const wIdx = stepEvents.indexOf(`width:${Math.round(w * dpr)}`);
+          const hIdx = stepEvents.indexOf(`height:${Math.round(h * dpr)}`);
+          const fillIdx = stepEvents.indexOf("fillRect");
+          expect(wIdx).toBeGreaterThanOrEqual(0);
+          expect(hIdx).toBeGreaterThan(wIdx);
+          expect(fillIdx).toBeGreaterThan(hIdx);
+        }
+
+        // 4) Stationary canvas schedules no extra idle rAF frames after resize
+        const settledFrames = renderer.frameCount;
+        clock.advanceFrames(5);
+        expect(renderer.frameCount).toBe(settledFrames);
+      } finally {
+        vi.unstubAllGlobals();
+        restore();
+      }
+    });
   });
 
   describe("Spatial Placement & Full-Screen Generation Choreography (v5 §6)", () => {
@@ -1178,6 +1287,328 @@ describe("Whiteboard 240Hz Engine", () => {
         expect(renderer.frameCount).toBe(framesAtRest);
       } finally {
         vi.unstubAllGlobals();
+        restore();
+      }
+    });
+
+    it("de-overlaps concurrently added nodes within 8px padding in 3-way merge (matches Pion pad = 8.0)", () => {
+      const base = createEmptyBoard({
+        id: "wb_pad8",
+        title: "Pad 8",
+        conversationId: "cnv1_pad8",
+        nowMs: BASE_TS,
+      });
+      const local = cloneBoard(base);
+      const remote = cloneBoard(base);
+
+      // Local adds node A at x=0..200; Remote adds node B at x=204..404 (4px gap:
+      // non-overlapping at pad=0, overlapping at pad=8).
+      local.nodes.push(
+        makeNode({
+          id: "n_local_a",
+          x: 0,
+          y: 0,
+          w: 200,
+          h: 200,
+          z_index: 1,
+          updated_at_ms: BASE_TS + 10,
+        })
+      );
+      remote.nodes.push(
+        makeNode({
+          id: "n_remote_b",
+          x: 204,
+          y: 0,
+          w: 200,
+          h: 200,
+          z_index: 1,
+          updated_at_ms: BASE_TS + 20,
+        })
+      );
+
+      const merged = mergeBoards(base, local, remote, BASE_TS + 30);
+      const a = merged.nodes.find((n) => n.id === "n_local_a")!;
+      const b = merged.nodes.find((n) => n.id === "n_remote_b")!;
+      expect(a).toBeDefined();
+      expect(b).toBeDefined();
+      // De-overlap must push B out so it no longer violates the 8px padding margin.
+      expect(b.x !== 204 || b.y !== 0).toBe(true);
+      const horizontalGap = Math.max(b.x - (a.x + a.w), a.x - (b.x + b.w));
+      const verticalGap = Math.max(b.y - (a.y + a.h), a.y - (b.y + b.h));
+      expect(Math.max(horizontalGap, verticalGap)).toBeGreaterThanOrEqual(8);
+    });
+  });
+
+  describe("Staging fix regressions: idempotent lookup, viewport-center placement, Figma cursors", () => {
+    it("findExistingNodeForIncoming matches by file_path or (source_message_id, source_attachment_index)", () => {
+      const board = createEmptyBoard({
+        id: "wb_idem",
+        title: "Idem",
+        conversationId: "cnv1_idem",
+        nowMs: BASE_TS,
+      });
+      const existing = makeNode({
+        id: "n_1",
+        x: 100,
+        y: 100,
+        w: 200,
+        h: 200,
+        asset: {
+          file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-first.png",
+          mime_type: "image/png",
+          source_conversation_id: "cnv1_idem",
+          source_message_id: "msg_42",
+          source_attachment_index: 1,
+        },
+      });
+      board.nodes.push(existing);
+
+      // Different random file_path from a second pin, same message + attachment index -> matches!
+      const bySource = findExistingNodeForIncoming(board, {
+        file_path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-second.png",
+        source_conversation_id: "cnv1_idem",
+        source_message_id: "msg_42",
+        source_attachment_index: 1,
+      });
+      expect(bySource?.id).toBe("n_1");
+
+      // Different conversation id when both are specified -> does NOT collide
+      const otherConv = findExistingNodeForIncoming(board, {
+        file_path: "/uploads/cccccccccccccccccccccc-other.png",
+        source_conversation_id: "cnv1_other",
+        source_message_id: "msg_42",
+        source_attachment_index: 1,
+      });
+      expect(otherConv).toBeNull();
+
+      // Different attachment index -> does NOT collide
+      const otherIndex = findExistingNodeForIncoming(board, {
+        file_path: "/uploads/dddddddddddddddddddddd-idx.png",
+        source_conversation_id: "cnv1_idem",
+        source_message_id: "msg_42",
+        source_attachment_index: 2,
+      });
+      expect(otherIndex).toBeNull();
+    });
+
+    it("placeNodeInViewportCenter lands in the current panned/zoomed viewport center and nudges minimally on overlap", () => {
+      const cam = { x: -400, y: -300, zoom: 0.8 };
+      const vp = { w: 1000, h: 800 };
+      const pos = placeNodeInViewportCenter(200, 160, cam, vp, []);
+      // World center = ((500 - (-400)) / 0.8, (400 - (-300)) / 0.8) = (1125, 875)
+      expect(pos.x).toBeCloseTo(1025, 4);
+      expect(pos.y).toBeCloseTo(795, 4);
+      expect(
+        isNodeVisibleInViewport({ x: pos.x, y: pos.y, w: 200, h: 160 }, cam, vp)
+      ).toBe(true);
+
+      // With a blocker at the viewport center, the next card nudges clear while staying inside the viewport.
+      const blocker = makeNode({ id: "n_blk", x: pos.x, y: pos.y, w: 200, h: 160 });
+      const nudged = placeNodeInViewportCenter(200, 160, cam, vp, [blocker]);
+      expect(
+        rectsOverlap(
+          { x: nudged.x, y: nudged.y, w: 200, h: 160 },
+          blocker,
+          COLLISION_MARGIN
+        )
+      ).toBe(false);
+      expect(
+        isNodeVisibleInViewport({ x: nudged.x, y: nudged.y, w: 200, h: 160 }, cam, vp)
+      ).toBe(true);
+    });
+
+    it("getCursorAt and handle hover match Figma resize/crop cursors with zero React UI re-renders", () => {
+      const uiChanges = vi.fn();
+      const renders = vi.fn();
+      const board = createEmptyBoard({
+        id: "wb_cur",
+        title: "Cursor",
+        conversationId: "cnv1_cur",
+        nowMs: BASE_TS,
+      });
+      const node = makeNode({ id: "n_cur", x: 100, y: 100, w: 200, h: 150 });
+      board.nodes.push(node);
+
+      const engine = new WhiteboardEngine(board, {
+        onRenderNeeded: renders,
+        onUiStateChanged: uiChanges,
+      });
+      engine.selectNodes(["n_cur"]);
+      uiChanges.mockClear();
+      renders.mockClear();
+
+      // 4 selection corners: nw/se -> nwse-resize, ne/sw -> nesw-resize
+      expect(engine.getCursorAt(100, 100, false)).toBe("nwse-resize");
+      expect(engine.getCursorAt(300, 250, false)).toBe("nwse-resize");
+      expect(engine.getCursorAt(300, 100, false)).toBe("nesw-resize");
+      expect(engine.getCursorAt(100, 250, false)).toBe("nesw-resize");
+      expect(engine.getCursorAt(200, 175, false)).toBe("default");
+      // Read-only disables resize cursors
+      expect(engine.getCursorAt(100, 100, true)).toBe("default");
+
+      // Hovering a corner updates hoveredResizeHandle and requests a canvas redraw ONLY (zero UI re-render)
+      engine.handlePointerMove(300, 250, { nowMs: BASE_TS + 10 });
+      expect(engine.getHoveredResizeHandle()).toEqual({
+        nodeId: "n_cur",
+        handle: "se",
+      });
+      expect(renders).toHaveBeenCalled();
+      expect(uiChanges).not.toHaveBeenCalled();
+
+      // Space modifier -> grab
+      engine.setModifiers({ spaceKey: true }, BASE_TS + 20);
+      expect(engine.getCursorAt(200, 175, false)).toBe("grab");
+      engine.setModifiers({ spaceKey: false }, BASE_TS + 30);
+
+      // Crop mode -> 8 directional handles + move inside crop rect
+      engine.enterCropMode("n_cur");
+      expect(engine.getCursorAt(100, 100, false)).toBe("nwse-resize");
+      expect(engine.getCursorAt(300, 100, false)).toBe("nesw-resize");
+      expect(engine.getCursorAt(200, 100, false)).toBe("ns-resize");
+      expect(engine.getCursorAt(100, 175, false)).toBe("ew-resize");
+      expect(engine.getCursorAt(200, 175, false)).toBe("move");
+      expect(engine.getCursorAt(50, 50, false)).toBe("default");
+      engine.cancelCrop();
+    });
+
+    it("strips local wb-drop upload placeholders from persistence and draws normal upload spinner without AI skeleton shader", () => {
+      const board = createEmptyBoard({
+        id: "wb_upload_ui",
+        title: "Upload UI",
+        conversationId: "cnv1_up",
+        nowMs: BASE_TS,
+      });
+      const ready = makeNode({ id: "n_ready", x: 0, y: 0, w: 200, h: 200 });
+      const localDrop = makeNode({
+        id: "n_drop",
+        x: 240,
+        y: 0,
+        w: 240,
+        h: 180,
+        asset: { file_path: "", mime_type: "image/png" },
+        pending_task: {
+          task_id: "wb-drop-abc-0001",
+          action: "quick_edit",
+          status: "running",
+          prompt: null,
+          error: null,
+        },
+      });
+      board.nodes.push(ready, localDrop);
+
+      expect(isLocalUploadPlaceholder(localDrop)).toBe(true);
+      expect(isLocalUploadPlaceholder(ready)).toBe(false);
+      const stripped = stripLocalUploadPlaceholders(board);
+      expect(stripped.nodes.map((n) => n.id)).toEqual(["n_ready"]);
+
+      const engine = new WhiteboardEngine(board);
+      const lodCache = new LodImageCache();
+      const renderer = new WhiteboardRenderer({ engine, lodCache, theme: "light" });
+      let arcCalls = 0;
+      const baseCtx = fakeContext();
+      const ctx = new Proxy(baseCtx, {
+        get(target, prop) {
+          if (prop === "arc") {
+            return () => {
+              arcCalls += 1;
+            };
+          }
+          return Reflect.get(target, prop);
+        },
+      });
+      renderer.attach({
+        width: 800,
+        height: 600,
+        getContext: () => ctx,
+      } as unknown as HTMLCanvasElement);
+      renderer.resize(800, 600, 1);
+      renderer.renderFrame(BASE_TS + 150);
+
+      // Standard upload spinner draws ring arcs and NEVER runs the AI skeleton shader
+      expect(arcCalls).toBeGreaterThanOrEqual(2);
+      const stats = renderer.getSkeletonShaderStats();
+      expect((stats?.gpuDraws ?? 0) + (stats?.fallbackDraws ?? 0)).toBe(0);
+    });
+
+    it("soft-resolves provenance dashed lines when reference node is deleted mid-generation and restores on undo", () => {
+      const clock = createVirtualUiClock({ start: BASE_TS });
+      const restore = installUiClock(clock);
+      try {
+        const refNode = makeNode({ id: "n_ref", x: 0, y: 0, w: 200, h: 200 });
+        const genNode = makeNode({
+          id: "n_gen",
+          x: 260,
+          y: 0,
+          w: 200,
+          h: 200,
+          asset: { file_path: "", mime_type: "image/png" },
+          lineage: {
+            parent_node_id: "n_ref",
+            source_task_id: "cnv1_soft",
+            action: "quick_edit",
+            prompt: "restyle",
+          },
+          pending_task: {
+            task_id: "wb-op-soft-1",
+            action: "quick_edit",
+            status: "running",
+            prompt: "restyle",
+            error: null,
+          },
+        });
+        const ctrl = new WhiteboardCollabController({
+          mintTicket: async () => {
+            throw new Error("unused");
+          },
+        });
+        ctrl.startOptimisticAiActivity({
+          id: "wb-op-soft-1",
+          sourceNodeId: "n_ref",
+          nodeId: "n_gen",
+          workerKind: "image_model",
+          workerLabel: "Image",
+          actionLabel: "restyle",
+          nowMs: BASE_TS,
+        });
+        const cam = { x: 0, y: 0, zoom: 1 };
+        // Transition past the initial reading beat into active working phase
+        ctrl.tick(BASE_TS + 1_200, 0.016, cam);
+        // While reference exists: both AI cursor AND provenance dashed line are present
+        const withRef = ctrl.computeAiFrame(
+          BASE_TS + 1_500,
+          cam,
+          800,
+          600,
+          [refNode, genNode],
+          true
+        );
+        expect(withRef.cursors).toHaveLength(1);
+        expect(withRef.provenanceLines).toHaveLength(1);
+
+        // Reference deleted mid-generation: provenance line disappears cleanly, AI cursor stays anchored on n_gen
+        const withoutRef = ctrl.computeAiFrame(
+          BASE_TS + 1_600,
+          cam,
+          800,
+          600,
+          [genNode],
+          true
+        );
+        expect(withoutRef.cursors).toHaveLength(1);
+        expect(withoutRef.provenanceLines).toHaveLength(0);
+
+        // Reference restored (Cmd+Z undo): provenance line automatically returns
+        const restored = ctrl.computeAiFrame(
+          BASE_TS + 1_700,
+          cam,
+          800,
+          600,
+          [refNode, genNode],
+          true
+        );
+        expect(restored.cursors).toHaveLength(1);
+        expect(restored.provenanceLines).toHaveLength(1);
+      } finally {
         restore();
       }
     });

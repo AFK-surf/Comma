@@ -175,6 +175,36 @@ test "the Chat Sidebar names a file with no name of its own in its Download and 
   debug_assert(saves() == 2, "the picture's Save names it")
 }
 
+test "A file sent alone shows its time outside the pill on hover at either end of a Task" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let row = ctc_msg("reply", "", 120L, [])
+  let file = comma_app_state::ChatFile::{ ..attachment_fixture(0, "Quarterly release and deployment schedule.pdf"), mime: "application/pdf" }
+  let label = msg("ui_file_preview", args=[("fileName", file.name)])
+  for other in [false, true] {
+    let m = ctc_task("t-files", [row])
+    if other {
+      ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([ctc_sender(row.id, "member", actor="user-kai")]))
+    }
+    ctc_fed(m, comma_app_state::MoreFeed::ChatFiles([file]))
+    let stamp = comma_app_state::message_stamp(row.at_ms, m.clock.get(), false, compact=true)
+    for width in [320.0, 760.0] {
+      let t = ui::Tester::tree(fn(root : view::View) {
+        let _ = root.fill()
+        let _ = thread_node(root, [row], [], model=m, thread="t-files", sender=true)
+      }, w=width, h=480.0)
+      t.run_for(400.0)
+      let pill = t.get(view::Role::Button, label=label).rect
+      let (x, y, w, h) = pill
+      let time = ctc_hover_stamp(t, stamp, x + w * 0.5, y + h * 0.5)
+      debug_assert(time.x >= 0.0 && time.x + time.w <= width && time.y >= 0.0 && time.y + time.h <= 480.0, "visible time: \{ctc_r(time)}")
+      debug_assert(ctc_rects_disjoint(time.x, time.y, time.w, time.h, x, y, w, h), "time=\{ctc_r(time)} file=(\{x}, \{y}, \{w}, \{h})")
+      debug_assert(t.get(view::Role::Button, label=label).rect == pill, "hover leaves the file in place")
+      t.dispose()
+    }
+  }
+  ui::set_pointing(None)
+}
+
 test "D3 the card in place of one's own picture that cannot be read is no wider than its column, whole at the column's end" {
   let m = comma_app_state::AppModel::new(tasks=[])
   foi_apps([("app.words", "Words")])

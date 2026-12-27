@@ -191,7 +191,8 @@ test "P-603 point_ask: a question that fails, or whose reply is mixed or says no
       r.answers("a-2", 23, "Two.", if way == "mixed" { "\"m-q2\",\"m-elsewhere\"" } else { "" })
     }
     let st = h.state.untracked()
-    debug_assert(!st.awaiting && !st.mixed_pending && st.draft_text == "" && st.activity_summary is None && h.request == "" && h.turn is None, "\{way}: waits no more")
+    let turn_ok = match way { "failed" | "broken" => h.turn is None; _ => h.turn.is_some() }
+    debug_assert(!st.awaiting && !st.mixed_pending && st.draft_text == "" && st.activity_summary is None && h.request == "" && turn_ok, "\{way}: waits no more")
     debug_assert(r.said() == "> First? | < One. | > Second?" && r.count() == 3L, "\{way}: kept: " + r.said())
     debug_assert(h.drive_status() == (match way { "failed" | "broken" => "error"; "mixed" => "mixed_done"; _ => "missing_source" }), "\{way}: " + h.drive_status())
     // (the answer before it goes back still)

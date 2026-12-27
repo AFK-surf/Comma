@@ -69,12 +69,27 @@ export interface ThreadWhiteboardOpenTarget {
   fileName: string;
   mimeType?: string | undefined;
   size?: number | undefined;
+  blobUuid?: string | null | undefined;
   durationMs?: number | undefined;
   posterPath?: string | undefined;
   resolve?: ((signal?: AbortSignal) => Promise<Blob>) | undefined;
 }
 
-export type ThreadWhiteboardOpenFn = (target: ThreadWhiteboardOpenTarget) => void;
+export interface ThreadWhiteboardMediaCheckTarget {
+  kind: "image" | "video";
+  groupId: string;
+  conversationId: string;
+  messageId: string;
+  attachmentIndex: number;
+  fileName: string;
+  mimeType?: string | undefined;
+  blobUuid?: string | null | undefined;
+}
+
+export type ThreadWhiteboardOpenFn = ((target: ThreadWhiteboardOpenTarget) => void) & {
+  /** Optional per-attachment gate (e.g. External Guest hides "Open in Whiteboard" for unpinned `/task/...` files). */
+  canOpenMedia?: (target: ThreadWhiteboardMediaCheckTarget) => boolean;
+};
 export const ThreadWhiteboardOpenContext = createContext<
   ThreadWhiteboardOpenFn | undefined
 >(undefined);

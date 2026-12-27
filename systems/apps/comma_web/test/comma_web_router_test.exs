@@ -6855,7 +6855,7 @@ defmodule CommaWeb.RouterTest do
     SystemsRuntime.Test.put_env(:comma_core, :point_to_ask_user_ids, [])
     on_exit(&Comma.DesktopFeatureFlags.invalidate/0)
     initial = get.()
-    assert map_size(initial["overrides"]) == 11
+    assert map_size(initial["overrides"]) == 13
     assert Enum.all?(initial["overrides"], fn {_, v} -> is_nil(v) end)
     assert initial["config_defaults"] == initial["effective"]
     assert initial["revision"] == 0

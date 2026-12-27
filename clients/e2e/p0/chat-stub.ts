@@ -143,6 +143,7 @@ export async function startChatSmokeStub({
   workspaceTranscript,
   priorUserMessage,
   sessionEmail = "smoke@comma.local",
+  desktopFlags = {},
   sessionHistory,
   sessionHistoryEvents,
   port: listenPort = 0,
@@ -247,6 +248,8 @@ export async function startChatSmokeStub({
   workspaceTranscript?: readonly ChatSmokeTranscriptMessage[];
   priorUserMessage?: string;
   sessionEmail?: string;
+  /** The account's personal desktop switches, read with the workspace list; the stub keeps what the app writes. */
+  desktopFlags?: Readonly<Record<string, boolean>>;
   streamAssistantReply?: boolean;
   taskAcceptConflictOnce?: boolean;
   taskAssistantMessages?: readonly string[];
@@ -316,6 +319,7 @@ export async function startChatSmokeStub({
       waiter.resolve();
     }
   };
+  let savedDesktopFlags = desktopFlags;
   const failedOnce = new Set<string>();
   let workspaceChatCreated = false;
   let workspaceChatRequestCount = 0;
@@ -537,7 +541,24 @@ export async function startChatSmokeStub({
     }
 
     if (req.method === "GET" && path === "/v1/comma/workspaces") {
-      writeJson(res, { data: [chatSmokeWorkspace, ...additionalWorkspaces] });
+      writeJson(res, {
+        data: [chatSmokeWorkspace, ...additionalWorkspaces],
+        ...savedDesktopFlags,
+      });
+      return;
+    }
+
+    if (req.method === "PUT" && path === "/v1/comma/me/desktop-flags") {
+      savedDesktopFlags = {
+        ...savedDesktopFlags,
+        ...((await readJson(req)) as Record<string, boolean>),
+      };
+      writeJson(res, {
+        ok: true,
+        proactivity_enabled: false,
+        point_to_ask_enabled: false,
+        ...savedDesktopFlags,
+      });
       return;
     }
 

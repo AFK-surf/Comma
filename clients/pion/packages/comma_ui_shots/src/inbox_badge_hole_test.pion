@@ -1,6 +1,6 @@
 // An Inbox badge sits in a hole of Comma's dark avatar (InboxItem.tsx: the avatar masked round the badge, the row's
 // ground showing through). Drawn by the native renderer, nothing of the avatar may show between the badge and the
-// hole's edge: every pixel there is the badge's fill, the hole's colour or a blend of the two. A ring flush with the
+// hole's edge: every pixel there is the badge's colour, the hole's colour or a blend of the two. A ring flush with the
 // badge's ground let a quarter of the avatar through at the badge's edge, a dark seam round it on the light theme.
 
 import "comma_icons"
@@ -103,7 +103,7 @@ fn badge_hole_faults(dark : Bool, badge : comma_ui::InboxBadge, lit : Bool, live
   // (the badge's centre: `-right-[5px] -bottom-[5px] size-[16px]` on the 32 avatar, 13 past its centre each way)
   let cx = (x0 + x1 + 1).to_double() / 2.0 / scale + 13.0
   let cy = (y0 + y1 + 1).to_double() / 2.0 / scale + 13.0
-  let fill = hole_over(comma_ui::inbox_badge_colors(badge.tone).0, hole_over(ground, behind))
+  let fill = hole_over(comma_ui::inbox_badge_color(badge.tone), hole_over(ground, behind))
   let hole = hole_over(ground, behind)
   let tol = 4
   for y in 0..<ph {
@@ -111,7 +111,7 @@ fn badge_hole_faults(dark : Bool, badge : comma_ui::InboxBadge, lit : Bool, live
       let dx = (x.to_double() + 0.5) / scale - cx
       let dy = (y.to_double() + 0.5) / scale - cy
       let r = (dx * dx + dy * dy).sqrt()
-      // (past the 14 glyph, short of the hole's edge at 10: the badge's edge at 8 and the hole round it)
+      // (short of the hole's edge at 10: the badge's edge at 8 and the hole round it)
       if r < 7.4 || r > 9.3 {
         continue
       }
@@ -134,8 +134,8 @@ fn badge_hole_faults(dark : Bool, badge : comma_ui::InboxBadge, lit : Bool, live
 
 test "an Inbox badge shows nothing of the dark avatar round it, light and dark, at rest and lit" {
   host::install()
-  let done = comma_ui::InboxBadge::{ icon: comma_icons::filled_circle_check, tone: comma_ui::InboxBadgeTone::InboxSuccess, spins: false }
-  let running = comma_ui::InboxBadge::{ icon: comma_icons::filled_loader, tone: comma_ui::InboxBadgeTone::InboxGray, spins: true }
+  let done = comma_ui::InboxBadge::{ icon: comma_icons::filled_circle_check, tone: comma_ui::InboxBadgeTone::InboxSuccess, shape: comma_ui::InboxBadgeShape::InboxRound, spins: false }
+  let running = comma_ui::InboxBadge::{ icon: comma_icons::filled_loader, tone: comma_ui::InboxBadgeTone::InboxGray, shape: comma_ui::InboxBadgeShape::InboxBare, spins: true }
   for dark in [false, true] {
     for b in [done, running] {
       for lit in [false, true] {

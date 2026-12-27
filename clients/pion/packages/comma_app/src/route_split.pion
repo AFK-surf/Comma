@@ -1,0 +1,857 @@
+// A page with a sidebar (packages/app components/shell: RouteSplit.tsx, RouteSidebarHandle.tsx, shell.css): the sidebar
+// on the window's chrome, the page's content on a card of its own (the canvas) beside it. Every page that has a sidebar
+// is laid out here, at one width they share, so the canvas stands still from page to page.
+//
+// The reader folds and resizes it at its seam, or folds it from the window bar. Where the canvas asks for more room than
+// the sidebar leaves (`wants`), the sidebar gives way. Where the route is too narrow for both, one of them takes the
+// whole of it: the canvas once it shows something the reader opened (`shows`), the sidebar until then.
+//
+// A fold goes on the rail's spring where the reader or the canvas made it; what the window's width decides lands at
+// once, with the width.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+// ---- What the window knows of its pages' sidebars
+
+// (what the window gives a page: its route's width, the reader's width for the sidebar and whether it is folded)
+#derive(Eq)
+struct SplitGiven {
+  route : Double
+  side : Double
+  folded : Bool
+}
+
+// (what a page says of its two sides, once it is made, and what it was given when it was last shown)
+struct SplitAsks {
+  given : () -> SplitGiven
+  shows : () -> String
+  wants : () -> Double
+  least : () -> Double
+}
+
+///|
+/// A page's sidebar as the window holds it: how far it is folded away and grown, and which side a narrow route shows.
+/// The page draws by it, and the window bar's button folds it by the same.
+pub struct PageSplit {
+  page : comma_app_state::SidebarPage
+  priv model : comma_app_state::AppModel
+  priv dragged : signals::Signal[Option[Double]]
+  // (what the window gives it now, whichever page shows)
+  priv given_now : () -> SplitGiven
+  priv mut asks : Option[SplitAsks]
+  priv made : signals::Signal[Int]
+  // (in a narrow route: the side the reader chose while the canvas showed that)
+  priv chosen : signals::Signal[Option[(String, Bool)]]
+  // (0 open, 1 folded away)
+  priv fold : motion::NodeWay
+  // (how much wider than the reader's width it is)
+  priv grown : motion::NodeWay
+}
+
+///|
+/// The window's pages with sidebars, one `PageSplit` each, and the width they share while its seam is dragged.
+pub struct ShellSplit {
+  priv model : comma_app_state::AppModel
+  priv pages : Array[PageSplit]
+  priv page_now : signals::Signal[Option[comma_app_state::SidebarPage]]
+  // (the right sidebar's way in and out beside the cards; None: a page on its own)
+  priv side : signals::Ref[Option[SideSlide]]
+}
+
+///|
+/// The right sidebar on its way in or out: how far in it is, whether it is open, and the room it takes with its gap.
+pub struct SideSlide {
+  way : motion::NodeWay
+  open : () -> Bool
+  room : () -> Double
+}
+
+///|
+/// The pages' sidebars of a window on `model`.
+pub fn ShellSplit::new(model : comma_app_state::AppModel) -> ShellSplit {
+  let dragged : signals::Signal[Option[Double]] = signals::signal(None)
+  let pages : Array[PageSplit] = []
+  let route_now = signals::computed(fn(_) { model.route_width() })
+  for page in comma_app_state::sidebar_pages {
+    let given = signals::computed(fn(_) { SplitGiven::{ route: route_now.get(), side: dragged.get().unwrap_or(model.page_sidebar_width()), folded: model.page_sidebar_folded(page) } })
+    let p = PageSplit::{
+      page,
+      model,
+      dragged,
+      given_now: fn() { given.get() },
+      asks: None,
+      made: signals::signal(0),
+      chosen: signals::signal(None),
+      fold: motion::NodeWay::new(0.0),
+      grown: motion::NodeWay::new(0.0),
+    }
+    p.fold.put(if signals::untracked(fn() { p.shown(model.route_width()) }) { 0.0 } else { 1.0 })
+    pages.push(p)
+  }
+  ShellSplit::{ model, pages, page_now: signals::signal(signals::untracked(fn() { model.route.get().sidebar_page() })), side: signals::ref_new(None) }
+}
+
+// (told by one reader of the route's, on the window's `root`: all that is drawn by it hears only of another page's)
+fn ShellSplit::follows(self : ShellSplit, root : view::View) -> Unit {
+  root.reacts(fn() { self.model.route.get().sidebar_page() }, fn(p : Option[comma_app_state::SidebarPage]) -> Unit {
+    if p != self.page_now.untracked() {
+      self.page_now.set(p)
+    }
+  })
+}
+
+///|
+/// How far past where it is laid out the main card's trailing edge is drawn in `v`'s frame. The right sidebar takes its
+/// room, or gives it back, in one step, and all the card holds is laid out once, at the width it comes to; the edge and
+/// what stands by it are drawn going there with the sidebar, nothing laid out again.
+pub fn ShellSplit::behind(self : ShellSplit, v : view::View) -> Double {
+  match self.side.v {
+    Some(s) => {
+      let room = (s.room)()
+      if room <= 0.0 {
+        0.0
+      } else {
+        let e = s.way.shown(v)
+        if (s.open)() { room * (1.0 - e) } else { -room * e }
+      }
+    }
+    None => 0.0
+  }
+}
+
+///|
+/// The sidebar of the page the window shows; None on a page without one.
+pub fn ShellSplit::now(self : ShellSplit) -> Option[PageSplit] {
+  match self.page_now.get() {
+    Some(p) => Some(self.pages[p.index()])
+    None => None
+  }
+}
+
+///|
+/// The window's own (`app_frame` gives it to what it holds); a page on its own has its own.
+pub let shell_split : ui::Context[Option[ShellSplit]] = ui::Context::new(fn() { None })
+
+// (a page kept while another shows stays as it was laid out, and hears nothing of what the window gives meanwhile)
+fn PageSplit::given(self : PageSplit) -> SplitGiven {
+  let _ = self.made.get()
+  match self.asks { Some(a) => (a.given)(); None => (self.given_now)() }
+}
+
+///|
+/// The route's width as the page has it.
+pub fn PageSplit::route(self : PageSplit) -> Double {
+  self.given().route
+}
+
+fn PageSplit::shows(self : PageSplit) -> String {
+  let _ = self.made.get()
+  match self.asks { Some(a) => (a.shows)(); None => "" }
+}
+
+fn PageSplit::wants(self : PageSplit) -> Double {
+  let _ = self.made.get()
+  match self.asks { Some(a) => (a.wants)(); None => 0.0 }
+}
+
+fn PageSplit::least(self : PageSplit) -> Double {
+  let _ = self.made.get()
+  match self.asks { Some(a) => (a.least)(); None => 0.0 }
+}
+
+// (the reader's width, or the one a drag on the seam shows before it is let go)
+fn PageSplit::width(self : PageSplit) -> Double {
+  self.given().side
+}
+
+///|
+/// What a route `route` wide allows of the page.
+pub fn PageSplit::room(self : PageSplit, route : Double) -> comma_app_state::SplitRoom {
+  let (w, least) = (self.width(), self.least())
+  comma_app_state::split_room(route, if least > w { least } else { w }, wants=self.wants())
+}
+
+///|
+/// Whether the sidebar stands (in a narrow route: in the canvas's place).
+pub fn PageSplit::shown(self : PageSplit, route : Double) -> Bool {
+  let room = self.room(route)
+  if room.single {
+    let shows = self.shows()
+    match self.chosen.get() {
+      Some((at, side)) if at == shows => side
+      _ => shows == ""
+    }
+  } else {
+    !room.crowded && !self.given().folded
+  }
+}
+
+///|
+/// How wide the sidebar is drawn in `v`'s frame, folded away or not.
+pub fn PageSplit::drawn(self : PageSplit, route : Double, v : view::View) -> Double {
+  if route <= comma_tokens::shell_single_page_width {
+    route
+  } else {
+    comma_app_state::split_side_drawn(route, self.width() + self.grown.shown(v))
+  }
+}
+
+fn unit(v : Double) -> Double {
+  if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn PageSplit::folded_by(self : PageSplit, v : view::View) -> Double {
+  unit(self.fold.shown(v))
+}
+
+///|
+/// The room the sidebar takes of the route in `v`'s frame: none of the canvas's where one of the two shows at a time.
+pub fn PageSplit::taken(self : PageSplit, route : Double, v : view::View) -> Double {
+  if route <= comma_tokens::shell_single_page_width { 0.0 } else { self.drawn(route, v) * (1.0 - self.folded_by(v)) }
+}
+
+///|
+/// How wide the canvas is in `v`'s frame.
+pub fn PageSplit::canvas(self : PageSplit, v : view::View) -> Double {
+  let route = self.route()
+  route - self.taken(route, v)
+}
+
+///|
+/// How wide the canvas is once nothing moves.
+pub fn PageSplit::canvas_at_rest(self : PageSplit) -> Double {
+  let route = self.route()
+  if self.room(route).single || !self.shown(route) {
+    route
+  } else {
+    let (w, least) = (self.width(), self.least())
+    route - comma_app_state::split_side_drawn(route, if least > w { least } else { w })
+  }
+}
+
+///|
+/// The sidebar folded, or brought back; in a narrow route, the other side shown.
+pub fn PageSplit::toggle(self : PageSplit) -> Unit {
+  let route = signals::untracked(fn() { (self.given_now)().route })
+  let room = signals::untracked(fn() { self.room(route) })
+  if room.single {
+    let (at, side) = signals::untracked(fn() { (self.shows(), self.shown(route)) })
+    comma_ui::cause(fn() { self.chosen.set(Some((at, !side))) })
+  } else if !room.crowded {
+    let on = !signals::untracked(fn() { (self.given_now)().folded })
+    split_keep(self.model, self.page.folded_pref(), if on { "true" } else { "false" })
+  }
+}
+
+///|
+/// The canvas shown again where a narrow route has the sidebar over it: a press on the row that is open already, which
+/// brings no new page to do that.
+pub fn PageSplit::reveal(self : PageSplit) -> Unit {
+  let at = signals::untracked(fn() { self.shows() })
+  if at != "" && signals::untracked(fn() { self.room((self.given_now)().route).single }) {
+    comma_ui::cause(fn() { self.chosen.set(Some((at, false))) })
+  }
+}
+
+fn split_keep(m : comma_app_state::AppModel, pref : String, v : String) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(pref, v))))
+}
+
+// ---- What stands at the canvas's trailing edge, as the right sidebar comes and goes
+
+// (how far past where it is laid out the edge of the canvas around a node is drawn in the node's frame:
+// `ShellSplit::behind`; None: a page on its own)
+let canvas_edge : ui::Context[Option[(view::View) -> Double]] = ui::Context::new(fn() { None })
+
+///|
+/// The window's main card's edge, for what is made in `canvas`.
+fn ShellSplit::gives_edge(self : ShellSplit, canvas : view::View) -> Unit {
+  canvas_edge.provide_is(canvas, Some(fn(v : view::View) -> Double { self.behind(v) }))
+}
+
+///|
+/// `node`, at the canvas's trailing edge or at the trailing end of its header, drawn going with the edge as the right
+/// sidebar comes and goes.
+fn goes_with_edge(node : view::View) -> Unit {
+  if signals::untracked(fn() { canvas_edge.get(node) }) is Some(behind) {
+    let _ = node.drawn_off(view::Live::By(fn() { (behind(node), 0.0) }))
+  }
+}
+
+///|
+/// `node`, as wide as the canvas with what it holds in its middle, drawn going to the canvas's new middle as the right
+/// sidebar comes and goes.
+fn goes_with_middle(node : view::View) -> Unit {
+  if signals::untracked(fn() { canvas_edge.get(node) }) is Some(behind) {
+    let _ = node.drawn_off(view::Live::By(fn() { (behind(node) / 2.0, 0.0) }))
+  }
+}
+
+///|
+/// `line`, across the canvas, drawn as far as the canvas's edge as the right sidebar comes and goes.
+fn reaches_edge(line : view::View) -> Unit {
+  if signals::untracked(fn() { canvas_edge.get(line) }) is Some(behind) {
+    let _ = line.ground_drawn(view::Live::By(fn() { wider_by(behind(line)) }))
+  }
+}
+
+fn wider_by(dw : Double) -> view::GroundShape {
+  view::GroundShape::{ dx: 0.0, dy: 0.0, dw, dh: 0.0, corners: None }
+}
+
+// ---- The fold's motion (railFoldSpring.ts, shell.css `.comma-route-sidebar-surface`)
+
+// (how far the rail's edge takes to come out of nothing at each end)
+let rail_line_fade : Double = comma_tokens::space_7xl
+
+let rail_fold_scale : Double = 0.98
+
+let rail_fold_fade_end : Double = 0.4
+
+let rail_fold_rest_px : Double = 0.5
+
+fn rail_fold_alpha(progress : Double) -> Double {
+  unit(1.0 - unit(progress) / rail_fold_fade_end)
+}
+
+///|
+/// The rail fold's spring for a way worth `span` points: at rest within half a point.
+fn rail_fold_spec(span : Double) -> motion::Spec {
+  let k = comma_tokens::motion_rail_fold_stiffness
+  let ratio = comma_tokens::motion_rail_fold_damping / (2.0 * k.sqrt())
+  let travel = if span > 1.0 { span } else { 1.0 }
+  motion::spring(ratio=ratio, stiffness=k, threshold=rail_fold_rest_px / travel)
+}
+
+// ---- The page
+
+///|
+/// A page with a sidebar in `parent`, which it fills: what `sidebar` makes on the chrome, what `canvas` makes on the
+/// page's card, both with all their room (a sidebar keeps the shell's insets itself: `side_insets`). `shows` names what the canvas
+/// shows, "" while nothing is open in it; `wants` the narrowest the canvas may get beside the sidebar where that is more
+/// than its usual least (0: it is not); `least` the least the sidebar asks to be for now (0: none), grown to and back
+/// from, the reader's width as it was. `active`: false while the page is kept but another one shows.
+pub fn route_split(
+  parent : view::View,
+  f : Frame,
+  page : comma_app_state::SidebarPage,
+  sidebar : (view::View, PageSplit) -> Unit,
+  canvas : (view::View, PageSplit) -> Unit,
+  shows~ : () -> String,
+  wants~ : () -> Double = fn() { 0.0 },
+  least~ : () -> Double = fn() { 0.0 },
+  active~ : () -> Bool = fn() { true },
+) -> Unit {
+  let m = f.model
+  let shell = match signals::untracked(fn() { shell_split.get(parent) }) { Some(s) => s; None => ShellSplit::new(m) }
+  let split = shell.pages[page.index()]
+  let label = fn() { msg(page.label_key()) }
+  let _ = parent.box(fn(host : view::View) -> Unit {
+    // (set by one reader of the window's, while the page shows: all that is drawn by it hears of what is new to it alone)
+    let given : signals::Signal[SplitGiven] = signals::signal(signals::untracked(split.given_now))
+    host.reacts(fn() { if active() { (split.given_now)() } else { given.untracked() } }, fn(g : SplitGiven) -> Unit {
+      if g != given.untracked() {
+        given.set(g)
+      }
+    })
+    split.asks = Some(SplitAsks::{ given: fn() { given.get() }, shows, wants, least })
+    split.made.set(split.made.untracked() + 1)
+    let route = host.memo_by(fn() { given.get().route }, fn(a, b) { a == b })
+    let room = host.memo_by(fn() { split.room(route()) }, fn(a, b) { a == b })
+    let shown = host.memo_by(fn() { split.shown(route()) }, fn(a, b) { a == b })
+    let folded = host.memo_by(fn() { given.get().folded }, fn(a, b) { a == b })
+    let _ = host.fill().row(view::Live::Is(true))
+    split_moves(host, split, active, route, room, shown)
+    let going = fn(v : view::View) -> Bool { split.fold.goes(v) }
+    let track = host.box(fn(track : view::View) -> Unit {
+      let _ = track
+      .row(view::Live::Is(true))
+      .width(view::Live::By(fn() { Some(if room().single { if shown() { route() } else { 0.0 } } else { split.taken(route(), track) }) }))
+      .shrink(view::Live::Is(0.0))
+      .min_height(view::Live::Is(Some(0.0)))
+      .clips(view::Live::Is(true))
+      .laid_nowhere(view::Live::By(fn() { !shown() && (room().single || !going(track)) }))
+      // (the track cuts it; the sidebar keeps its width, so no row of it wraps again in a fold)
+      let _ = track.box(fn(side : view::View) -> Unit {
+        let _ = side
+        .width(view::Live::By(fn() { Some(split.drawn(route(), side)) }))
+        .shrink(view::Live::Is(0.0))
+        .min_height(view::Live::Is(Some(0.0)))
+        // (on its way out it takes no press)
+        .presses(view::Live::By(shown))
+        .alpha(view::Live::By(fn() { if room().single { 1.0 } else { rail_fold_alpha(split.fold.shown(side)) } }))
+        .offset(view::Live::By(fn() { (if room().single { 0.0 } else { -comma_tokens::space_md * split.folded_by(side) }, 0.0) }))
+        .scale(view::Live::By(fn() { if room().single { 1.0 } else { 1.0 - (1.0 - rail_fold_scale) * split.folded_by(side) } }), about=view::Pivot::At(0.0, 0.5))
+        .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=label())) }))
+        comma_ui::in_chrome(fn() { sidebar(side, split) })
+      })
+    })
+    // (the rail's edge: from under the window bar to the window's foot, eased out at both ends, there as far as the sidebar
+    // is)
+    let _ = comma_ui::in_chrome(fn() { host.box(fn(line : view::View) -> Unit {
+      let _ = line
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(-comma_tokens::space_xs)))
+      .width(view::Live::Is(Some(comma_tokens::border_width_0_5)))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() { if room().single { if shown() { 1.0 } else { 0.0 } } else { rail_fold_alpha(split.fold.shown(line)) } }))
+      .fades(view::Live::Is((0.0, rail_line_fade, 0.0, rail_line_fade)))
+      let _ = line.box(fn(ink : view::View) -> Unit { let _ = ink.fill().ground(view::Live::By(fn() { comma_ui::colors().border_primary })) })
+    }) })
+    let _ = host.box(fn(card : view::View) -> Unit {
+      let _ = card.fill().min_width(view::Live::Is(Some(0.0))).laid_nowhere(view::Live::By(fn() { room().single && shown() }))
+      let _ = card.lays_anew(view::Live::By(fn() { route() - split.taken(route(), card) }))
+      comma_ui::in_app_theme(fn() {
+        panel_card(card, fn(inner : view::View) {
+          shell.gives_edge(inner)
+          canvas(inner, split)
+        }, behind=fn(v : view::View) { shell.behind(v) })
+      })
+    })
+    // (the seam rides the sidebar's trailing inset, and stops at the route's edge as the sidebar is folded away: where a
+    // reader looks for the way back. The handle under the pointer that pressed it glides off with it: what the pointer is
+    // over is left as it is until the fold rests or the pointer moves)
+    host.opens_steady(fn() { going(host) })
+    host.show(fn() { !room().single && !room().crowded }, at_once=true, fn(seam : view::View) -> Unit {
+      let _ = seam
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+      .width(view::Live::Is(Some(comma_tokens::shell_sidebar_inset_end)))
+      .drawn_off(view::Live::By(fn() {
+        // (the inset it rides goes with the fold, so it comes to rest at the edge with the sidebar, never stopped there)
+        (split.taken(route(), seam) - comma_tokens::shell_sidebar_inset_end * (1.0 - split.folded_by(seam)), 0.0)
+      }))
+      // (made again as it turns: folded it stands over the canvas, open on the chrome)
+      seam.switch_by(folded, fn(hs : view::View, is_folded : Bool) -> Unit {
+        let _ = hs.fill().row(view::Live::Is(true))
+        let make = fn() { split_handle_node(hs, f, split, !is_folded, label, route, rail_content=track, pointer_scope=host, active~) }
+        if is_folded { make() } else { comma_ui::in_chrome(make) }
+      })
+    })
+  })
+}
+
+///|
+/// The shell's insets each side of what a sidebar in `side` holds.
+fn side_insets(side : view::View) -> Unit {
+  let _ = side.padding(view::Live::Is((comma_tokens::shell_sidebar_inset_start, 0.0, comma_tokens::shell_sidebar_inset_end, 0.0)))
+}
+
+// (the fold and the growth driven as what they follow changes: on the spring where the reader or the canvas made it, at
+// once where the route's width did, or motion is reduced, or the page is not the one shown)
+fn split_moves(host : view::View, split : PageSplit, active : () -> Bool, route : () -> Double, room : () -> comma_app_state::SplitRoom, shown : () -> Bool) -> Unit {
+  let now = signals::untracked(fn() { (shown(), room().single, route()) })
+  let before = signals::ref_new(now)
+  split.fold.put(if now.0 { 0.0 } else { 1.0 })
+  host.reacts(fn() { (shown(), room().single, route()) }, fn(st : (Bool, Bool, Double)) -> Unit {
+    let (on, single, rw) = st
+    let was = before.v
+    before.v = st
+    if single != was.1 {
+      split.chosen.set(None)
+    }
+    if on == was.0 {
+      return
+    }
+    let to = if on { 0.0 } else { 1.0 }
+    if single || was.1 || rw != was.2 || ui::reduced_motion() || !signals::untracked(active) {
+      split.fold.put(to)
+    } else {
+      split.fold.go(host, to, rail_fold_spec(signals::untracked(fn() { split.width() })), marks_turn=true)
+    }
+  }, at_start=false)
+  let extra = fn() -> Double { let d = split.least() - split.width(); if d > 0.0 { d } else { 0.0 } }
+  split.grown.put(signals::untracked(extra))
+  let least_was = signals::ref_new(signals::untracked(fn() { split.least() }))
+  host.reacts(fn() { (split.least(), extra()) }, fn(st : (Double, Double)) -> Unit {
+    let (least, to) = st
+    let asked = least != least_was.v
+    least_was.v = least
+    if asked && signals::untracked(fn() { active() && shown() && !room().single }) && !ui::reduced_motion() {
+      // (its value is points themselves)
+      split.grown.go(host, to, rail_fold_spec(1.0), marks_turn=true)
+    } else if !asked || signals::untracked(fn() { split.grown.target() }) != to {
+      split.grown.put(to)
+    }
+  }, at_start=false)
+}
+
+// ---- The seam
+
+let split_handle_hairline_ease : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
+
+let split_handle_region_hint_ms : Double = 3000.0
+
+let split_handle_mouse_idle_ms : Double = 1000.0
+
+let split_handle_hairline_ms : Double = 140.0
+
+let split_handle_drag_slop : Double = 3.0
+
+// (RouteSidebarHandle.tsx: the full-height seam between the sidebar and the canvas. A press folds the sidebar or brings
+// it back; dragged, or by ← and →, it is resized, Home at its usual width; dragged under the fold width it folds, and
+// comes back at the width it had. Its indicator: a hint for three seconds as the mouse comes into an open sidebar, which
+// a press there ends; beside a folded one while the mouse moves in the page, gone a second after it stops)
+fn split_handle_node(
+  parent : view::View,
+  f : Frame,
+  split : PageSplit,
+  expanded : Bool,
+  label : () -> String,
+  route : () -> Double,
+  rail_content~ : view::View,
+  pointer_scope~ : view::View,
+  active~ : () -> Bool,
+) -> Unit {
+  let m = f.model
+  let name = fn() { msg(if expanded { "home_collapse_panel" } else { "home_expand_panel" }, args=[("panel", label())]) }
+  let on_toggle = fn() { split.toggle() }
+  let _ = parent.box(fn(h : view::View) -> Unit {
+    let _ = h
+    .fill()
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .focusable(view::Live::Is(true))
+    .cursor(view::Live::Is(Some(if expanded { view::Cursor::ResizeX } else { view::Cursor::Hand })))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=name(), expanded=expanded)) }))
+    let resizing : signals::Signal[Bool] = signals::signal(false)
+    let down : signals::Signal[Bool] = signals::signal(false)
+    let region_hint : signals::Signal[Bool] = signals::signal(false)
+    let mouse_active : signals::Signal[Bool] = signals::signal(!expanded)
+    let hint_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    let idle_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    // (nothing lies over the page)
+    let interactive = h.memo_by(fn() -> Bool {
+      if !active() {
+        return false
+      }
+      m.settings.get() is None &&
+      m.palette.get() is None &&
+      m.new_task.get() is None &&
+      m.more.route.get() is None &&
+      m.more.onboarding.get() is None &&
+      m.more.reset.get() == comma_app_state::AppReset::Idle &&
+      (match m.more.lost.get() { comma_app_state::LostWorkspace::Lost(_, _, _) => false; _ => true })
+    }, fn(a, b) { a == b })
+    if expanded {
+      let visiting : signals::Ref[Bool] = signals::ref_new(false)
+      let hide_hint = fn() {
+        (hint_cancel.v)()
+        hint_cancel.v = fn() { () }
+        if signals::untracked(fn() { region_hint.get() }) {
+          comma_ui::cause(fn() { region_hint.set(false) })
+        }
+      }
+      let reveal_hint = fn() {
+        visiting.v = true
+        (hint_cancel.v)()
+        if !signals::untracked(fn() { region_hint.get() }) {
+          comma_ui::cause(fn() { region_hint.set(true) })
+        }
+        hint_cancel.v = h.at_moment(h.cause_at() + split_handle_region_hint_ms, fn() {
+          hint_cancel.v = fn() { () }
+          if signals::untracked(fn() { region_hint.get() }) {
+            comma_ui::cause(fn() { region_hint.set(false) })
+          }
+        })
+      }
+      h.reacts(fn() { interactive() && ui::pointing() == ui::Pointing::Mouse && rail_content.pointer_within() }, fn(inside : Bool) -> Unit {
+        if inside {
+          if !visiting.v {
+            reveal_hint()
+          }
+        } else {
+          visiting.v = false
+          hide_hint()
+        }
+      })
+      h.reacts(fn() { h.window_downs() }, fn(_n : Int) -> Unit {
+        if signals::untracked(fn() { interactive() && rail_content.pointer_within() }) {
+          hide_hint()
+        }
+      }, at_start=false)
+    } else {
+      let schedule_idle = fn() {
+        (idle_cancel.v)()
+        idle_cancel.v = h.at_moment(h.cause_at() + split_handle_mouse_idle_ms, fn() {
+          idle_cancel.v = fn() { () }
+          comma_ui::cause(fn() { mouse_active.set(false) })
+        })
+      }
+      schedule_idle()
+      h.reacts(fn() {
+        if interactive() && ui::pointing() == ui::Pointing::Mouse {
+          // (shifted by 16384 before the two are packed: a point outside the page (the window bar, the icon rail) is
+          // still 0 or more; -1 is the pointer out of the window)
+          pointer_scope.pointer_piece(fn(x : Double, y : Double) -> Int {
+            (x.round().to_int() + 16384) * 65536 + (y.round().to_int() + 16384)
+          })
+        } else {
+          -1
+        }
+      }, fn(pos : Int) -> Unit {
+        if pos >= 0 {
+          comma_ui::cause(fn() { mouse_active.set(true) })
+          schedule_idle()
+        }
+      }, at_start=false)
+      // (something laid over the page: the indicator is gone, and no moment of its is waited for under it)
+      h.reacts(interactive, fn(on : Bool) -> Unit {
+        if !on {
+          (idle_cancel.v)()
+          idle_cancel.v = fn() { () }
+          if mouse_active.untracked() {
+            comma_ui::cause(fn() { mouse_active.set(false) })
+          }
+        }
+      })
+    }
+    let _ = h.owns(fn() {
+      (hint_cancel.v)()
+      hint_cancel.v = fn() { () }
+      (idle_cancel.v)()
+      idle_cancel.v = fn() { () }
+    })
+
+    let direct_hover = fn() -> Bool { ui::pointing() == ui::Pointing::Mouse && h.pointed() }
+    let active = fn() -> Bool { h.pressed() || down.get() || resizing.get() }
+    let visible = fn() -> Bool {
+      if expanded {
+        region_hint.get() || direct_hover() || h.focus_shown() || resizing.get()
+      } else {
+        mouse_active.get() || h.focus_shown()
+      }
+    }
+    let grown = fn() -> Bool {
+      h.focus_shown() || (if expanded { direct_hover() || resizing.get() } else { mouse_active.get() && direct_hover() })
+    }
+
+    let bar_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let ring = h.box(fn(ring : view::View) -> Unit {
+      let _ = ring
+      .points(view::Live::Is(false))
+      .padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .edge(view::Live::Is((0.0, 0L)))
+      let bar = ring.box(fn(bar : view::View) -> Unit {
+        let _ = bar
+        .points(view::Live::Is(false))
+        .width(view::Live::Is(Some(comma_tokens::space_xs)))
+        .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .ground(view::Live::Is(0L))
+      })
+      bar_ref.v = Some(bar)
+    })
+
+    // The 5-node hairline gradient overlay and 4 Eased animations are made only once the handle first becomes
+    // visible, grown, focused, or pressed so an idle page mounts zero hidden gradient nodes and zero Eased watchers.
+    let visuals_mounted = signals::ref_new(false)
+    let mount_visuals = fn(initial : Bool) -> Unit {
+      if visuals_mounted.v {
+        return
+      }
+      visuals_mounted.v = true
+      let init_vis = signals::untracked(visible)
+      let init_gro = signals::untracked(grown)
+      let init_act = signals::untracked(active)
+      let fade = comma_ui::Eased::new(if initial && init_vis { 1.0 } else { 0.0 })
+      if !initial && init_vis {
+        fade.go(h, 1.0, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+      }
+      h.reacts(visible, fn(on : Bool) -> Unit {
+        fade.go(h, if on { 1.0 } else { 0.0 }, if on { comma_tokens::ms_feedback_in } else { comma_tokens::ms_feedback_out }, comma_tokens::ease_smooth_out)
+      }, at_start=false)
+
+      let grow = comma_ui::Eased::new(if initial && init_gro { 1.0 } else { 0.0 })
+      if !initial && init_gro {
+        grow.go(h, 1.0, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+      }
+      h.reacts(grown, fn(on : Bool) -> Unit {
+        grow.go(h, if on { 1.0 } else { 0.0 }, if on { comma_tokens::ms_feedback_in } else { comma_tokens::ms_feedback_out }, comma_tokens::ease_smooth_out)
+      }, at_start=false)
+
+      let press = comma_ui::Eased::new(if initial && init_act { 1.0 } else { 0.0 })
+      if !initial && init_act {
+        press.go(h, 1.0, comma_tokens::ms_press_travel, comma_tokens::ease_press_travel)
+      }
+      h.reacts(active, fn(on : Bool) -> Unit {
+        press.go(h, if on { 1.0 } else { 0.0 }, if on { comma_tokens::ms_press_travel } else { comma_tokens::ms_press_recoil }, if on { comma_tokens::ease_press_travel } else { comma_tokens::ease_press_recoil })
+      }, at_start=false)
+
+      let _ = ring.edge(view::Live::By(fn() { if h.focus_shown() { (comma_tokens::border_width_default, comma_ui::colors().border_brand) } else { (0.0, 0L) } }))
+      match bar_ref.v {
+        Some(bar) => {
+          let _ = bar
+          .height(view::Live::By(fn() { Some(comma_tokens::space_3xl + (comma_tokens::space_6xl - comma_tokens::space_3xl) * grow.shown(h)) }))
+          .ground(view::Live::By(fn() {
+            let a = fade.shown(h)
+            if a <= 0.001 {
+              0L
+            } else {
+              let c = comma_ui::colors()
+              comma_ui::alpha(comma_ui::mix(c.fg_quinary_hover, press.shown(h), c.fg_quinary), a)
+            }
+          }))
+        }
+        None => ()
+      }
+
+      if expanded {
+        let hairline_on = fn() { direct_hover() || h.focus_shown() || resizing.get() }
+        let hairline = comma_ui::Eased::new(if initial && signals::untracked(hairline_on) { 1.0 } else { 0.0 })
+        if !initial && signals::untracked(hairline_on) {
+          hairline.go(h, 1.0, split_handle_hairline_ms, split_handle_hairline_ease)
+        }
+        h.reacts(hairline_on, fn(on : Bool) -> Unit {
+          hairline.go(h, if on { 1.0 } else { 0.0 }, split_handle_hairline_ms, split_handle_hairline_ease)
+        }, at_start=false)
+        let _ = h.box(fn(line : view::View) -> Unit {
+          let _ = line
+          .over(view::Live::Is(true), edges=(Some(comma_tokens::shell_sidebar_inset_end / 2.0 - 0.5), Some(comma_tokens::radius_xl), None, Some(comma_tokens::radius_xl)))
+          .width(view::Live::Is(Some(1.0)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .points(view::Live::Is(false))
+          .alpha(view::Live::By(fn() { hairline.shown(h) }))
+          let part = fn(share : Double, ink : () -> Option[paint::LinearGradient]) {
+            let _ = line.box(fn(p : view::View) -> Unit { let _ = p.grow(view::Live::Is(share)).basis(view::Live::Is(Some(0.0))).gradient(view::Live::By(ink)) })
+          }
+          part(0.1, fn() { None })
+          part(0.4, fn() { let c = comma_ui::colors().fg_quinary_hover; Some(paint::linear_gradient(from=comma_ui::alpha(c, 0.0), to=c)) })
+          part(0.4, fn() { let c = comma_ui::colors().fg_quinary_hover; Some(paint::linear_gradient(from=c, to=comma_ui::alpha(c, 0.0))) })
+          part(0.1, fn() { None })
+        })
+      }
+    }
+    let want_visuals = fn() -> Bool { visible() || grown() || active() }
+    if signals::untracked(want_visuals) {
+      mount_visuals(true)
+    } else {
+      h.reacts(want_visuals, fn(on : Bool) -> Unit {
+        if on {
+          mount_visuals(false)
+        }
+      }, at_start=false)
+    }
+
+    if expanded {
+      let bounds = fn() -> (Double, Double) {
+        signals::untracked(fn() {
+          let least = split.least()
+          let lo = if least > comma_tokens::shell_sidebar_min_width { least } else { comma_tokens::shell_sidebar_min_width }
+          let hi = comma_app_state::split_side_most(route(), wants=split.wants())
+          (lo, if hi > lo { hi } else { lo })
+        })
+      }
+      let within = fn(w : Double) -> Double { let (lo, hi) = bounds(); if w < lo { lo } else if w > hi { hi } else { w.round() } }
+      let drawn = fn() -> Double { signals::untracked(fn() { split.drawn(route(), h) }) }
+      let keep = fn(w : Double) {
+        signals::batch(fn() {
+          split_keep(m, comma_app_state::sidebar_width_pref, "\{comma_app_state::page_sidebar_clamped(w).to_int()}")
+          split.dragged.set(None)
+        })
+      }
+      // (the drag's own start, moved along where it meets the widest so that turning back answers at once; its last
+      // width shown)
+      let start : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+      let moved : signals::Ref[Bool] = signals::ref_new(false)
+      let over : signals::Ref[Bool] = signals::ref_new(false)
+      let shown_at : signals::Ref[Option[Double]] = signals::ref_new(None)
+      let end = fn() {
+        comma_ui::cause(fn() {
+          down.set(false)
+          resizing.set(false)
+        })
+        match shown_at.v {
+          Some(w) => keep(w)
+          None => ()
+        }
+        shown_at.v = None
+      }
+      let _ = h.on_drag(fn(d : view::Drag) {
+        match d.kind {
+          view::DragIs::Down => {
+            moved.v = false
+            over.v = false
+            shown_at.v = None
+            start.v = (drawn(), d.wx)
+            comma_ui::cause(fn() { down.set(true) })
+          }
+          view::DragIs::Moved | view::DragIs::Up => {
+            if over.v {
+              return
+            }
+            let (w0, x0) = start.v
+            if !moved.v && (d.wx - x0).abs() >= split_handle_drag_slop {
+              moved.v = true
+              comma_ui::cause(fn() { resizing.set(true) })
+            }
+            if !moved.v {
+              if d.kind == view::DragIs::Up {
+                comma_ui::cause(fn() { down.set(false) })
+                on_toggle()
+              }
+              return
+            }
+            let want = w0 + (d.wx - x0)
+            if want < comma_tokens::shell_sidebar_fold_width {
+              // (it comes back at the width it had before this drag)
+              over.v = true
+              shown_at.v = None
+              signals::batch(fn() {
+                split.dragged.set(None)
+                on_toggle()
+              })
+              end()
+              return
+            }
+            let w = within(want)
+            shown_at.v = Some(w)
+            split.dragged.set(Some(w))
+            if want > w && w >= bounds().1 {
+              start.v = (w, d.wx)
+            }
+            if d.kind == view::DragIs::Up {
+              end()
+            }
+          }
+          view::DragIs::Off => if !over.v { end() }
+        }
+      })
+      let _ = h.on_focused_key(fn(k : view::Key) -> Bool {
+        if k.mods != 0 {
+          return false
+        }
+        if k.code == ui::key_code_enter || k.code == 32 {
+          on_toggle()
+        } else if k.code == ui::key_code_left {
+          keep(within(drawn() - comma_tokens::space_xl))
+        } else if k.code == ui::key_code_right {
+          keep(within(drawn() + comma_tokens::space_xl))
+        } else if k.code == ui::key_code_home {
+          keep(comma_tokens::shell_sidebar_width)
+        } else {
+          return false
+        }
+        true
+      })
+      let _ = h.owns(fn() { if shown_at.v is Some(_) { end() } })
+    } else {
+      let _ = h.on_press(on_toggle)
+      let _ = h.on_focused_key(fn(k : view::Key) -> Bool {
+        if k.mods == 0 && (k.code == ui::key_code_enter || k.code == 32) {
+          on_toggle()
+          true
+        } else {
+          false
+        }
+      })
+    }
+    comma_ui::tooltip_node(f.layer, h, fn() { msg(if expanded { "home_panel_click_to_collapse" } else { "home_panel_click_to_expand" }) }, side=view::Side::Right, supporting=fn() { if expanded { msg("shell_sidebar_drag_to_resize") } else { "" } }, disabled=fn() { resizing.get() })
+  })
+}

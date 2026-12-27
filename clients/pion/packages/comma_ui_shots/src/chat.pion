@@ -41,7 +41,8 @@ fn chat_core_pages() -> Array[(String, Double, Double, Int)] {
 
 fn chat_rich_card_pages() -> Array[(String, Double, Double, Int)] {
   [
-    // Chat rich cards & quota reminder bar (165-169)
+    // Chat rich cards & quota reminder bar (165-169, 1651)
+    ("38-chat-mini-app-building", 1440.0, 900.0, 1651),
     ("38-chat-mini-app-card", 1440.0, 900.0, 165),
     ("38-chat-publish-app-dialog", 1440.0, 900.0, 166),
     ("38-chat-mac-app-cards", 1440.0, 900.0, 167),
@@ -55,7 +56,7 @@ fn chat_rich_card_pages() -> Array[(String, Double, Double, Int)] {
 
 // (a picture of these drawn on a page of its own: whether `which` was one)
 fn chat_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
-  if which >= 165 && which <= 169 {
+  if (which >= 165 && which <= 169) || which == 1651 {
     chat_rich_cards_shot_page(root, which, w, h)
     return true
   }
@@ -285,6 +286,10 @@ fn chat_rich_cards_shot_page(root : view::View, which : Int, w : Double, h : Dou
     category: "",
   }
   let msgs : Array[comma_app_state::Message] = match which {
+    1651 => [
+      comma_app_state::Message::{ id: "u-0", from: "", at_ms: now - 120000L, parts: [comma_app_state::Part::Said("Build a sketchpad app")] },
+      comma_app_state::Message::{ id: "a-0", from: "Comma", at_ms: now - 60000L, parts: [comma_app_state::Part::Markdown("Building your Comma app now — it will open right here once v1 deploys."), comma_app_state::Part::TaskCard("t-sketch")] },
+    ]
     165 | 166 => [
       comma_app_state::Message::{ id: "u-1", from: "", at_ms: now - 120000L, parts: [comma_app_state::Part::Said("Build a Standup Board mini app for the release team.")] },
       comma_app_state::Message::{ id: "a-1", from: "Worker", at_ms: now - 60000L, parts: [comma_app_state::Part::Markdown("I deployed version 3 of Standup Board for your review."), comma_app_state::Part::Card(comma_app_state::Card::MiniApp(mini_live)), comma_app_state::Part::Card(comma_app_state::Card::MiniApp(mini_gone))] },
@@ -302,14 +307,28 @@ fn chat_rich_cards_shot_page(root : view::View, which : Int, w : Double, h : Dou
       comma_app_state::Message::{ id: "a-4", from: "Worker", at_ms: now - 60000L, parts: [comma_app_state::Part::Markdown("Staging promotion is queued. Select any line here and press ⌘L to quote it into your reply.")] },
     ]
   }
-  let m = comma_app_state::AppModel::new(
-    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")),
-    threads=[("t-smoke", msgs)],
-    w~,
-    h~,
-    platform=comma_app_state::Platform::MacOS,
-  )
-  if which == 166 {
+  let m = if which == 1651 {
+    comma_app_state::AppModel::new(
+      chat=msgs,
+      tasks=[
+        comma_app_state::TaskItem::{ id: "t-sketch", title: "Build Sketchpad app", state: comma_app_state::TaskState::InProgress, assignee: "Comma", priority: 1, updated_ms: now - 60000L, report: "" },
+      ],
+      w~,
+      h~,
+      platform=comma_app_state::Platform::MacOS,
+    )
+  } else {
+    comma_app_state::AppModel::new(
+      route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")),
+      threads=[("t-smoke", msgs)],
+      w~,
+      h~,
+      platform=comma_app_state::Platform::MacOS,
+    )
+  }
+  if which == 1651 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMiniApps([("t-sketch", comma_app_state::TaskMiniApp::{ app_id: "app-sketchpad", name: "Sketchpad", latest_version: 0L, group_id: "g-smoke", is_collab: false, review_version: 0L })]))))
+  } else if which == 166 {
     let _ = m.dispatch(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenPublishDialog("a-standup", "Standup Board", 3L, "g-smoke", "t-smoke", 2L)))
   } else if which == 168 {
     let _ = m.dispatch(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(Some(comma_app_state::CreditWarningState::{ threshold: 0, percent: 0, exhaustion_scope: "team_member_cap" }))))

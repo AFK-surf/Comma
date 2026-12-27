@@ -2114,6 +2114,19 @@ defmodule SalixAgent.Tools.Schemas do
   def schema("agent.rebind_runtime"), do: SalixAgent.Tools.AgentManagement.schema(:rebind)
   def schema("agent.archive"), do: SalixAgent.Tools.AgentManagement.schema(:archive)
   def schema("ui.create"), do: SalixAgent.Tools.DynamicUI.schema()
+  def schema("home.space.list"), do: SalixAgent.Tools.HomeWidgets.schema("home.space.list")
+  def schema("home.space.create"), do: SalixAgent.Tools.HomeWidgets.schema("home.space.create")
+  def schema("home.space.update"), do: SalixAgent.Tools.HomeWidgets.schema("home.space.update")
+  def schema("home.space.reorder"), do: SalixAgent.Tools.HomeWidgets.schema("home.space.reorder")
+  def schema("home.space.delete"), do: SalixAgent.Tools.HomeWidgets.schema("home.space.delete")
+  def schema("home.widget.list"), do: SalixAgent.Tools.HomeWidgets.schema("home.widget.list")
+  def schema("home.widget.pin"), do: SalixAgent.Tools.HomeWidgets.schema("home.widget.pin")
+  def schema("home.widget.update"), do: SalixAgent.Tools.HomeWidgets.schema("home.widget.update")
+  def schema("home.widget.remove"), do: SalixAgent.Tools.HomeWidgets.schema("home.widget.remove")
+
+  def schema("home.widget.read_state"),
+    do: SalixAgent.Tools.HomeWidgets.schema("home.widget.read_state")
+
   def schema(name), do: Map.get(@schemas, name)
 
   @doc false

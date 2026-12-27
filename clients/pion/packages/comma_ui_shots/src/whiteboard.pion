@@ -64,6 +64,7 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
       source_conversation_id: "home",
       source_message_id: "m1",
       source_attachment_index: 0,
+      source_blob_uuid: "",
     },
     crop: if scene == "more" {
       comma_board::BoardCrop::{ u0: 0.06, v0: 0.08, u1: 0.94, v1: 0.92 }
@@ -95,6 +96,7 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
       source_conversation_id: "home",
       source_message_id: "m2",
       source_attachment_index: 0,
+      source_blob_uuid: "",
     },
     crop: comma_board::BoardCrop::full(),
     video: None,
@@ -126,6 +128,7 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
         source_conversation_id: "home",
         source_message_id: "",
         source_attachment_index: 0,
+        source_blob_uuid: "",
       },
       comma_board::BoardVideoMeta::{
         duration_ms: 12400,
@@ -158,6 +161,7 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
         source_conversation_id: "home",
         source_message_id: "",
         source_attachment_index: 0,
+        source_blob_uuid: "",
       },
       comma_board::BoardVideoMeta::{
         duration_ms: 12400,

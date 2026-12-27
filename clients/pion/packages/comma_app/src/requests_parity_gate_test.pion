@@ -357,9 +357,13 @@ test "Inbox: requests are rows of the list among the Tasks by time, each a stand
     }
   }
   debug_assert(yesterday, "yesterday's request sits in Yesterday's group")
-  // The row is the list's own: as high as a Task's row beside it, two lines (InboxItem, #7028).
+  // The row is the list's own: as high as a Task's row beside it, two lines (InboxItem, #7028): 58px in legacy shell, 54px in unified shell.
+  let rh_legacy = t.get(view::Role::Button, label="Audit release notes").rect.3
+  debug_assert(rh_legacy >= 57.0 && rh_legacy <= 59.0, "a 58 legacy row: " + rh_legacy.to_string())
+  enable_home_spaces(m)
+  t.run_for(200.0)
   let rh = t.get(view::Role::Button, label="Audit release notes").rect.3
-  debug_assert(rh >= 57.0 && rh <= 59.0, "a 58 row: " + rh.to_string())
+  debug_assert(rh >= 53.0 && rh <= 55.0, "a 54 row: " + rh.to_string())
   // More requests than were read: the button reads the next page.
   t.click(view::Role::Button, label=msg("inbox_load_more_requests"))
   t.run_for(150.0)

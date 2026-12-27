@@ -3,6 +3,9 @@
 // once a newer page took its place; the failure notice with Retry when its page failed or was not ready in 5 s.
 
 import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
 import "ui"
 import "view"
 
@@ -299,7 +302,7 @@ test "declarative UI keeps no hyphenated state key: a hyphen in {expr} is minus"
 
 test "declarative UI draws only views it can: past this client's level or budget is a failure notice, not a web view" {
   debug_assert(parse_declarative_view("{\"version\":4,\"view\":{\"type\":\"text\",\"text\":\"Hi\"}}") is DeclarativeParse::Declarative(_, _), "a level-4 view")
-  debug_assert(parse_declarative_view("{\"version\":5,\"view\":{\"type\":\"text\",\"text\":\"Hi\"}}") is DeclarativeParse::Unshowable(_), "a newer level")
+  debug_assert(parse_declarative_view("{\"version\":6,\"view\":{\"type\":\"text\",\"text\":\"Hi\"}}") is DeclarativeParse::Unshowable(_), "a newer level")
   debug_assert(parse_declarative_view("{\"version\":1,\"html\":\"<p>Hi</p>\",\"script\":\"\"}") is DeclarativeParse::NotDeclarative, "html")
   let deep = StringBuilder()
   for _ in 0..<22 { deep.write_string("{\"type\":\"stack\",\"children\":[") }
@@ -457,6 +460,372 @@ test "declarative UI tabs and segmented options wider than the card go on to a n
     t.dispose()
   }
   set_web_views(None)
+}
+
+// (a view `payload` in a Home tile's box, or as a workspace 520 wide; `opened` counts its `expand`)
+fn du_tile(m : comma_app_state::AppModel, payload : String, size : ViewSize, w : Double, h : Double, themed~ : Bool = false, opened~ : signals::Ref[Int] = signals::ref_new(0)) -> ui::Tester {
+  let widget = comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, state_key: "home-widget" }
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      root.box(fn(box : view::View) -> Unit {
+        let _ = box.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h)))
+        ui_widget_live_node(box, m, fn() { widget }, size=fn() { size }, themed=fn() { themed }, expand=fn() { opened.v = opened.v + 1 })
+      })
+    },
+    w=600.0, h=700.0, theme=comma_ui::ui_theme, platform=0,
+  )
+  t.run_for(50.0)
+  t
+}
+
+let du_home : String = "{\"version\":5,\"state\":{\"choice\":\"a\",\"sure\":3},\"summary\":\"Labels\",\"view\":{\"type\":\"surface\",\"icon\":\"tag\",\"title\":\"Labels\",\"subtitle\":\"Only when opened\",\"children\":[{\"type\":\"metric\",\"label\":\"Left\",\"value\":\"86\",\"when\":\"$size=regular\"},{\"type\":\"text\",\"text\":\"34 are done today\",\"emphasis\":[\"34 are done\"],\"when\":\"$size!=regular\"},{\"type\":\"list\",\"when\":\"$size=large|expanded\",\"items\":[{\"title\":\"Row 1\"},{\"title\":\"Row 2\"},{\"title\":\"Row 3\"},{\"title\":\"Row 4\"},{\"title\":\"Row 5\"},{\"title\":\"Row 6\"},{\"title\":\"Row 7\"},{\"title\":\"Row 8\"},{\"title\":\"Row 9\"}]},{\"type\":\"row\",\"when\":\"$size!=regular\",\"children\":[{\"type\":\"button\",\"label\":\"Open\",\"action\":{\"expand\":true}},{\"type\":\"button\",\"label\":\"Send\",\"when\":\"$size=expanded\",\"action\":{\"request\":\"Saved\\n{$state}\"}}]}]}}"
+
+test "declarative UI lays one view out for each place it is drawn, a tile its host's box itself" {
+  let m = comma_app_state::AppModel::new()
+  let opened : signals::Ref[Int] = signals::ref_new(0)
+  let square = du_tile(m, du_home, ViewSize::Regular, 154.0, 154.0)
+  debug_assert(ux_word_rect(square, "86") is Some(_), "the figure alone in the square")
+  debug_assert(ux_word_rect(square, "34 are done") is None && ux_word_rect(square, "Row 1") is None, "nothing else in the square")
+  debug_assert(ux_word_rect(square, "Only when opened") is None, "a tile's head is one line")
+  square.dispose()
+  let large = du_tile(m, du_home, ViewSize::Large, 320.0, 320.0, opened~)
+  debug_assert(ux_word_rect(large, "34 are done") is Some(_) && ux_word_rect(large, "86") is None, "the sentence in the row")
+  debug_assert(du_press(large, "Open") && opened.v == 1, "a tile opens its workspace")
+  large.dispose()
+  let whole = du_tile(m, du_home, ViewSize::Expanded, 520.0, 700.0)
+  for words in ["Only when opened", "Row 1", "Row 9"] {
+    debug_assert(ux_word_rect(whole, words) is Some(_), "\{words} in the workspace")
+  }
+  debug_assert(whole.query(view::Role::Button, label="Open") is None, "nothing to open in the workspace")
+  whole.dispose()
+}
+
+test "declarative UI drops what a tile has no room for whole, never cut across" {
+  let t = du_tile(comma_app_state::AppModel::new(), du_home, ViewSize::Large, 320.0, 320.0)
+  let foot = t.get(view::Role::Button, label="Open").rect
+  debug_assert(foot.1 + foot.3 <= 320.0 - comma_tokens::space_lg + 0.5, "the button under the list stands in the tile: \{foot.1} + \{foot.3}")
+  let mut shown = 0
+  for i in 1..<10 {
+    match ux_word_rect(t, "Row " + i.to_string()) {
+      Some(r) => {
+        shown += 1
+        debug_assert(shown == i, "the rows kept are the first ones: row \{i}")
+        debug_assert(r.1 + r.3 <= foot.1, "row \{i} whole above the button: \{r.1} + \{r.3}, button from \{foot.1}")
+      }
+      None => ()
+    }
+  }
+  debug_assert(shown >= 4 && shown < 9, "as many rows as fit: \{shown}")
+  t.dispose()
+}
+
+test "declarative UI lays a stack that fills a tile out part by part, and drops the last of them whole" {
+  let lines : Array[String] = []
+  for i in 1..<10 { lines.push("{\"type\":\"text\",\"text\":\"Line \{i}\"}") }
+  for align in ["", ",\"align\":\"center\""] {
+    let payload = "{\"version\":5,\"summary\":\"s\",\"view\":{\"type\":\"surface\",\"title\":\"Lines\",\"children\":[{\"type\":\"stack\"" + align + ",\"children\":[" + lines.join(",") + "]}]}}"
+    let t = du_tile(comma_app_state::AppModel::new(), payload, ViewSize::Regular, 154.0, 154.0)
+    let mut shown = 0
+    for i in 1..<10 {
+      match ux_word_rect(t, "Line \{i}") {
+        Some(r) => {
+          shown += 1
+          debug_assert(shown == i && r.1 + r.3 <= 154.0, "line \{i} whole and in order: to \{r.1 + r.3}")
+        }
+        None => ()
+      }
+    }
+    debug_assert(shown > 1 && shown < 9, "as many lines as fit: \{shown}")
+    t.dispose()
+  }
+}
+
+test "declarative UI keeps a row's title and time whole in the square, whoever comes to it" {
+  let payload = "{\"version\":5,\"summary\":\"s\",\"view\":{\"type\":\"surface\",\"title\":\"Today\",\"children\":[{\"type\":\"list\",\"marker\":\"bar\",\"items\":[{\"title\":\"产品晨会\",\"lead\":\"09:30–10:00\",\"people\":[\"Lin\",\"Kai\",\"Maya\"]},{\"title\":\"Review\",\"lead\":\"2:00 PM\"}]}]}}"
+  let said = fn(size : ViewSize, w : Double) -> Array[(String, Double, Double)] {
+    let t = du_tile(comma_app_state::AppModel::new(), payload, size, w, 154.0)
+    let out : Array[(String, Double, Double)] = []
+    for d in t.drawn() { if d.words != "" && d.alpha > 0.5 { out.push((d.words, d.x, d.w)) } }
+    t.dispose()
+    out
+  }
+  let square = said(ViewSize::Regular, 154.0)
+  for want in [("产品晨会", 4.0 * comma_tokens::type_small.size), ("09:30", 20.0), ("Review", 30.0), ("2:00 PM", 30.0)] {
+    let mut whole = false
+    for s in square { if s.0 == want.0 && s.2 >= want.1 && s.1 + s.2 <= 154.0 { whole = true } }
+    debug_assert(whole, "\{want.0} is whole in the square")
+  }
+  let mut span = false
+  for s in said(ViewSize::Large, 320.0) { if s.0 == "09:30–10:00" { span = true } }
+  debug_assert(span, "the full row has the whole span")
+  let starts = fn(from : String, to : String) { debug_assert(duv_span_start(from) == to, "\{from} starts at \{duv_span_start(from)}") }
+  starts("9:30 - 10:00", "9:30")
+  starts("14:00至15:00", "14:00")
+  starts("2:00 PM", "2:00 PM")
+  starts("Q1–Q2", "Q1–Q2")
+}
+
+test "declarative UI sets a gauge's ends clear of its tips" {
+  let payload = "{\"version\":5,\"summary\":\"s\",\"view\":{\"type\":\"surface\",\"title\":\"Tokyo\",\"children\":[{\"type\":\"gauge\",\"value\":11,\"min\":4,\"max\":12,\"valueText\":\"11°\",\"ends\":[\"4°\",\"12°\"]}]}}"
+  // (its figure stands in the ring's middle: the tips' foot is `(d - w) / 2 * sin 45° + w / 2` under it)
+  for at in [(ViewSize::Regular, 154.0, 34.0), (ViewSize::Chat, 400.0, 47.0)] {
+    let t = du_tile(comma_app_state::AppModel::new(), payload, at.0, at.1, if at.1 > 154.0 { 300.0 } else { 154.0 })
+    match (ux_word_rect(t, "11°"), ux_word_rect(t, "4°")) {
+      (Some(mid), Some(end)) => {
+        debug_assert(end.1 - (mid.1 + mid.3 / 2.0) >= at.2 - 0.5, "clear of the tips: \{end.1 - (mid.1 + mid.3 / 2.0)}")
+        debug_assert(at.1 > 154.0 || end.1 + end.3 <= 154.0 - comma_tokens::space_lg + 0.5, "in the tile: to \{end.1 + end.3}")
+      }
+      _ => debug_assert(false, "the figure and its ends are drawn")
+    }
+    t.dispose()
+  }
+  debug_assert(duv_gauge_tall(false, 64.0, 7.0, true) >= 72.0, "a small one's too")
+}
+
+test "declarative UI draws in the colour of the region it stands in, and in ink where that has none" {
+  let m = comma_app_state::AppModel::new()
+  let drawn = fn(hue : Double, themed : Bool, tone : String) -> Array[Int64] {
+    comma_ui::set_theme(Some(comma_tokens::Theme::{ h: hue, c: 0.015, l: 0.5 }))
+    let payload = "{\"version\":5,\"summary\":\"s\",\"view\":{\"type\":\"surface\",\"title\":\"Release\",\"children\":[{\"type\":\"progress\",\"value\":40" + tone + "}]}}"
+    let t = du_tile(m, payload, ViewSize::Large, 320.0, 154.0, themed~)
+    let grounds : Array[Int64] = []
+    for d in t.drawn() { if d.ground != 0L && d.alpha > 0.0 { grounds.push(d.ground) } }
+    t.dispose()
+    comma_ui::set_theme(None)
+    grounds
+  }
+  let (green, purple) = (comma_tokens::oklch_rgb(0.55, 0.13, 150.0) | 0xFFL, comma_tokens::oklch_rgb(0.55, 0.13, 300.0) | 0xFFL)
+  debug_assert(drawn(150.0, true, "").contains(green) && drawn(300.0, true, "").contains(purple), "the region's hue")
+  debug_assert(!drawn(150.0, false, "").contains(green), "ink where the region has no colour of its own")
+  debug_assert(!drawn(150.0, true, ",\"tone\":\"success\"").contains(green), "a tone says something of its own")
+}
+
+test "declarative UI names a small chart's bars only where they fit, and sets a degree on its figure" {
+  let chart = match json::parse("{\"type\":\"chart\",\"chart\":\"bar\",\"labels\":[\"12/21\",\"12/22\",\"12/23\",\"12/24\",\"12/25\"],\"values\":[1,4,2,3,5]}") { Ok(j) => j; Err(_) => json::Json::Null }
+  debug_assert(duv_micro_chart(chart, ViewSize::Large, 288.0).every, "all of them across the row")
+  debug_assert(!duv_micro_chart(chart, ViewSize::Large, 136.0).every, "the two ends in half of it")
+  debug_assert(duv_tight_unit(" °C ") == "°C" && duv_tight_unit("%") == "%" && duv_tight_unit("km/h") == "", "a degree and a percent stand on their figure")
+}
+
+test "declarative UI is as tall in the full row as what it holds, from one cell to two" {
+  let tall = fn(rows : Int) -> Double {
+    let items : Array[String] = []
+    for i in 0..<rows { items.push("{\"title\":\"Row \{i}\"}") }
+    let payload = "{\"version\":5,\"summary\":\"s\",\"view\":{\"type\":\"surface\",\"title\":\"Rows\",\"children\":[{\"type\":\"list\",\"items\":[" + items.join(",") + "]}]}}"
+    let held : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let widget = comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, state_key: "home-widget" }
+    let t = ui::Tester::tree(
+      fn(root : view::View) {
+        root.box(fn(box : view::View) -> Unit {
+          let _ = box.width(view::Live::Is(Some(320.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(320.0)))
+          held.v = Some(ui_widget_node(box, comma_app_state::AppModel::new(), widget, size=ViewSize::Large))
+        })
+      },
+      w=600.0, h=700.0, theme=comma_ui::ui_theme, platform=0,
+    )
+    t.run_for(50.0)
+    debug_assert(ux_word_rect(t, "Row 0") is Some(_), "the first row of \{rows}")
+    let h = match held.v {
+      Some(n) => n.rect().3
+      None => 0.0
+    }
+    t.dispose()
+    h
+  }
+  debug_assert((tall(2) - 154.0).abs() <= 0.5, "two rows in one cell: \{tall(2)}")
+  let (five, six) = (tall(5), tall(6))
+  debug_assert(five > 154.0 && six > five && six < 320.0, "a row more is a row taller: \{five}, \{six}")
+  debug_assert((tall(20) - 320.0).abs() <= 0.5, "two cells at most: \{tall(20)}")
+}
+
+test "declarative UI sends its whole state, and a new version keeps the answers its keys still hold" {
+  debug_assert(duv_request_words("Saved {choice}\n{$state}", [("choice", DuvVal::VStr("a")), ("sure", DuvVal::VNum(3.0))]) == "Saved a\nchoice: a\nsure: 3", "the state as lines")
+  let kept = duv_restore_state(
+    [("choice", DuvVal::VStr("")), ("sure", DuvVal::VNum(3.0))],
+    [("choice", DuvVal::VStr("b")), ("sure", DuvVal::VStr("high"))],
+  )
+  debug_assert(duv_format_val(duv_state_get(kept, "choice")) == "b", "an answer of the same type kept")
+  debug_assert(duv_format_val(duv_state_get(kept, "sure")) == "3", "one of another type is no answer")
+}
+
+// (a widget whose version `now` says, as a Home tile's host shows it: over a field of the page's, under what fills the
+// page, in what scrolls)
+fn du_live(m : comma_app_state::AppModel, now : signals::Signal[String], size? : signals::Signal[ViewSize]) -> ui::Tester {
+  let size = size.unwrap_or(signals::signal(ViewSize::Expanded))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::scroll_area_node(root, fn(col : view::View) {
+      let _ = col.box(fn(top : view::View) -> Unit { let _ = top.height(view::Live::Is(Some(200.0))).shrink(view::Live::Is(0.0)) })
+      let _ = comma_ui::button_node(col, fn() { "Page button" }, fn() { () })
+      let _ = col.box(fn(box : view::View) -> Unit {
+        let _ = box.width(view::Live::Is(Some(520.0))).shrink(view::Live::Is(0.0))
+        ui_widget_live_node(box, m, fn() { comma_app_state::UiWidget::{ ..du_widget, payload_json: now.get(), state_key: "home-widget" } }, size=fn() { size.get() }, expand=fn() { () })
+      })
+      let _ = col.box(fn(foot : view::View) -> Unit { let _ = foot.height(view::Live::Is(Some(700.0))).shrink(view::Live::Is(0.0)) })
+    })
+  }, w=600.0, h=500.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(50.0)
+  t
+}
+
+fn du_live_view(children : String) -> String {
+  "{\"version\":5,\"state\":{\"n\":0,\"choice\":\"\"},\"summary\":\"s\",\"view\":{\"type\":\"surface\",\"children\":[" + children + "]}}"
+}
+
+fn du_stepper(label : String) -> String {
+  "{\"type\":\"stepper\",\"bind\":\"n\",\"label\":\"" + label + "\",\"min\":0,\"max\":9}"
+}
+
+fn du_focused(t : ui::Tester) -> String {
+  match t.focused() {
+    Some(s) => s.label
+    None => ""
+  }
+}
+
+// (Tab till the control called `label` has the focus)
+fn du_tab_to(t : ui::Tester, label : String) -> Bool {
+  for _ in 0..<20 {
+    if du_focused(t) == label { return true }
+    t.tab()
+  }
+  false
+}
+
+test "declarative UI keeps the control in use, its answer and the page's place as a new version comes" {
+  let now = signals::signal(du_live_view(du_stepper("First")))
+  let size = signals::signal(ViewSize::Expanded)
+  let t = du_live(comma_app_state::AppModel::new(), now, size~)
+  t.wheel(300.0, 300.0, 120.0)
+  t.run_for(300.0)
+  debug_assert(du_tab_to(t, "First +"), "the plus button by Tab: \{du_focused(t)}")
+  t.press("Enter")
+  t.press("Enter")
+  let at = t.get(view::Role::Button, label="Page button").rect.1
+  // (at once: the answer is not saved yet)
+  now.set(du_live_view("{\"type\":\"button\",\"label\":\"New here\",\"action\":{\"request\":\"New\"}}," + du_stepper("First")))
+  t.draw()
+  debug_assert(du_focused(t) == "First +", "the same button under one that is new: \{du_focused(t)}")
+  debug_assert(t.focus_visible_faults().length() == 0, "its ring shown still")
+  debug_assert(ux_word_rect(t, "2") is Some(_), "the answer stays")
+  debug_assert((t.get(view::Role::Button, label="Page button").rect.1 - at).abs() <= 0.5, "the page does not move")
+  t.press("Enter")
+  debug_assert(ux_word_rect(t, "3") is Some(_), "the next press goes on from the answer")
+  now.set(du_live_view("{\"type\":\"button\",\"label\":\"New here\",\"action\":{\"request\":\"New\"}}," + du_stepper("Second")))
+  t.draw()
+  debug_assert(du_focused(t) == "Second +", "the same button called otherwise: \{du_focused(t)}")
+  size.set(ViewSize::Large)
+  t.draw()
+  debug_assert(du_focused(t) == "Second +" && ux_word_rect(t, "3") is Some(_), "in another size: \{du_focused(t)}")
+  now.set(du_live_view("{\"type\":\"text\",\"text\":\"Done\"}"))
+  t.draw()
+  debug_assert(du_focused(t) == "", "a control that is gone leaves the focus nowhere: \{du_focused(t)}")
+  t.dispose()
+}
+
+test "declarative UI takes no focus as a new version comes, and a press held in it ends on what it began on" {
+  let now = signals::signal(du_live_view(du_stepper("First")))
+  let t = du_live(comma_app_state::AppModel::new(), now)
+  debug_assert(du_tab_to(t, "First +") && du_tab_to(t, "Page button"), "the focus out of the widget again")
+  now.set(du_live_view(du_stepper("Second")))
+  t.draw()
+  debug_assert(du_focused(t) == "Page button", "the page keeps its focus: \{du_focused(t)}")
+  let (x, y, w, h) = t.get(view::Role::Button, label="Second +").rect
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.press_at(x + w / 2.0, y + h / 2.0)
+  now.set(du_live_view(du_stepper("Third")))
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Second +") is Some(_), "the version waits for the press")
+  t.release(x + w / 2.0, y + h / 2.0)
+  t.run_for(50.0)
+  debug_assert(t.query(view::Role::Button, label="Third +") is Some(_), "then it comes")
+  debug_assert(ux_word_rect(t, "1") is Some(_), "and the press counted")
+  t.dispose()
+}
+
+test "declarative UI keeps what was folded as a new version comes, and the focus as a choice renames its options" {
+  let parts = fn(note : String) -> String {
+    let fold = fn(body : String) -> String { "{\"type\":\"collapse\",\"title\":\"More\",\"body\":[{\"type\":\"text\",\"text\":\"" + body + "\"}]}" }
+    du_live_view(
+      "{\"type\":\"text\",\"text\":\"" + note + "\"}," + fold("Closed one") + "," + fold("Open one") +
+      ",{\"type\":\"tabs\",\"items\":[{\"id\":\"a\",\"label\":\"Tab A\",\"body\":[{\"type\":\"text\",\"text\":\"Panel A\"}]},{\"id\":\"b\",\"label\":\"Tab B\",\"body\":[{\"type\":\"text\",\"text\":\"Panel B\"}]}]}" +
+      ",{\"type\":\"segmented\",\"bind\":\"choice\",\"options\":[{\"value\":\"x\",\"label\":\"X{choice}\"},{\"value\":\"y\",\"label\":\"Y\"}]}",
+    )
+  }
+  let now = signals::signal(parts("One"))
+  let t = du_live(comma_app_state::AppModel::new(), now)
+  let second = t.all(view::Role::Button, label="More")[1].rect
+  t.tap(second.0 + 10.0, second.1 + second.3 / 2.0)
+  t.run_for(400.0)
+  let tab = t.get(view::Role::Radio, label="Tab B").rect
+  t.tap(tab.0 + tab.2 / 2.0, tab.1 + tab.3 / 2.0)
+  t.run_for(400.0)
+  now.set(parts("Two"))
+  t.draw()
+  debug_assert(ux_word_rect(t, "Two") is Some(_), "the new version")
+  debug_assert(ux_word_rect(t, "Open one") is Some(_) && ux_word_rect(t, "Closed one") is None, "the section opened, and that one alone")
+  debug_assert(ux_word_rect(t, "Panel B") is Some(_), "the tab turned to")
+  debug_assert(du_tab_to(t, "X"), "the options by Tab: \{du_focused(t)}")
+  t.press("Space")
+  t.run_for(50.0)
+  debug_assert(du_focused(t) == "Xx", "the option chosen, called otherwise now: \{du_focused(t)}")
+  t.dispose()
+}
+
+test "declarative UI keeps the focus on a row as its list changes, and a table as far across as it was scrolled" {
+  let rows = du_live_view("{\"type\":\"list\",\"items\":[{\"title\":\"First\",\"when\":\"n\"},{\"title\":\"Add\",\"action\":{\"inc\":\"n\"}},{\"title\":\"Last\"}]}")
+  for size in [ViewSize::Expanded, ViewSize::Large] {
+    let t = du_live(comma_app_state::AppModel::new(), signals::signal(rows), size=signals::signal(size))
+    debug_assert(du_tab_to(t, "Add"), "the row by Tab: \{du_focused(t)}")
+    t.press("Enter")
+    t.run_for(50.0)
+    debug_assert(ux_word_rect(t, "First") is Some(_), "a row more")
+    debug_assert(du_focused(t) == "Add", "the focus on the row pressed: \{du_focused(t)}")
+    t.dispose()
+  }
+  let table = fn(cell : String) -> String {
+    let heads : Array[String] = []
+    let cells : Array[String] = []
+    for i in 0..<12 {
+      heads.push("\"Heading\{i}\"")
+      cells.push("\"" + cell + "\{i}\"")
+    }
+    du_live_view("{\"type\":\"table\",\"columns\":[" + heads.join(",") + "],\"rows\":[[" + cells.join(",") + "]]}")
+  }
+  let now = signals::signal(table("old"))
+  let t = du_live(comma_app_state::AppModel::new(), now)
+  let x_of = fn(words : String) -> Double { match ux_word_rect(t, words) { Some(r) => r.0; None => -1.0 } }
+  let (from, y) = match ux_word_rect(t, "Heading3") { Some(r) => (r.0, r.1); None => (0.0, 0.0) }
+  t.wheel_with(300.0, y + 5.0, 90.0, 0.0, 0)
+  t.run_for(400.0)
+  let at = x_of("Heading3")
+  debug_assert(at < from - 20.0, "scrolled across: \{from} to \{at}")
+  now.set(table("new"))
+  t.draw()
+  debug_assert(ux_word_rect(t, "new3") is Some(_) && (x_of("Heading3") - at).abs() <= 0.5, "still there: \{at} to \{x_of("Heading3")}")
+  t.dispose()
+}
+
+test "declarative UI shows no choice as made while its key is empty" {
+  let of = fn(choice : String) -> Array[String] {
+    let payload = "{\"version\":4,\"state\":{\"choice\":\"" + choice + "\"},\"summary\":\"s\",\"view\":{\"type\":\"segmented\",\"bind\":\"choice\",\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}]}}"
+    let t = du_tile(comma_app_state::AppModel::new(), payload, ViewSize::Expanded, 520.0, 200.0)
+    let on : Array[String] = []
+    for l in ["A", "B"] {
+      if t.get(view::Role::Radio, label=l).check == Some(view::Check::On) { on.push(l) }
+    }
+    t.dispose()
+    on
+  }
+  debug_assert(of("") == [], "nothing chosen yet")
+  debug_assert(of("b") == ["B"], "the answer given")
+}
+
+test "declarative UI reads $size as where it is drawn, and emphasis as whole phrases" {
+  debug_assert(duv_eval_when(Some("$size=large|expanded"), [], size=ViewSize::Expanded), "one of two")
+  debug_assert(!duv_eval_when(Some("$size != regular | large"), [], size=ViewSize::Large), "none of two")
+  debug_assert(duv_eval_when(Some("$size=chat"), []), "a message unless told")
+  debug_assert(duv_emphasis_runs("v2 beat v2.1 today", ["v2", "v2.1"]) == [("v2", true), (" beat ", false), ("v2.1", true), (" today", false)], "the longest phrase first")
+  debug_assert(duv_emphasis_runs("仓库 16 分钟前更新", ["16 分钟前"]) == [("仓库 ", false), ("16 分钟前", true), ("更新", false)], "between wide characters")
 }
 
 test "generated UI stands `lg` under the bubble above it, and `lg` over the words after it" {

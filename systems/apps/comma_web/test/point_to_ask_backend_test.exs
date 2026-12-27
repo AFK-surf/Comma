@@ -253,7 +253,14 @@ defmodule CommaWeb.PointToAskBackendTest do
     off = %{"proactivity_enabled" => false, "point_to_ask_enabled" => false}
     assert {:ok, _} = Flags.update_policy(%{"expected_revision" => 0, "overrides" => off})
     assert %{status: 200, body: effective} = put_flags(f, both)
-    assert effective == %{"ok" => true, "point_to_ask_enabled" => true, "proactivity_enabled" => false}
+
+    assert effective == %{
+             "ok" => true,
+             "point_to_ask_enabled" => true,
+             "proactivity_enabled" => false,
+             "home_spaces_enabled" => false
+           }
+
     assert workspace_flags(f) == {true, false}
 
     assert {:ok, _} =
@@ -270,6 +277,34 @@ defmodule CommaWeb.PointToAskBackendTest do
     SystemsRuntime.Test.put_env(:comma_core, :proactivity_enabled, true)
     assert %{status: 200, body: %{"proactivity_enabled" => true}} = put_flags(f, off)
     assert workspace_flags(f) == {true, true}
+  end
+
+  @tag :personal_flags
+  test "home_spaces_enabled gates /home/* endpoints with 403 until enabled", f do
+    alias Comma.DesktopFeatureFlags, as: Flags
+    on_exit(&Flags.invalidate/0)
+    SystemsRuntime.Test.put_env(:comma_core, :home_spaces_enabled, false)
+    Flags.invalidate()
+
+    headers = [{"authorization", "Bearer " <> f.session["token"]}]
+    layout_path = "/v1/comma/workspaces/#{f.workspace.id}/home/layout"
+
+    # Default off -> /v1/comma/workspaces reports false and /home/layout returns 403
+    assert %{status: 200, body: %{"home_spaces_enabled" => false}} =
+             RouterClient.request!(:get, "/v1/comma/workspaces", headers: headers)
+
+    assert %{status: 403, body: %{"error" => "home_spaces_unavailable"}} =
+             RouterClient.request!(:get, layout_path, headers: headers)
+
+    # Personal opt-in via PUT /v1/comma/me/desktop-flags unlocks /home/layout
+    assert %{status: 200, body: %{"ok" => true, "home_spaces_enabled" => true}} =
+             put_flags(f, %{"home_spaces_enabled" => true})
+
+    assert %{status: 200, body: %{"home_spaces_enabled" => true}} =
+             RouterClient.request!(:get, "/v1/comma/workspaces", headers: headers)
+
+    assert %{status: 200, body: %{"spaces" => [_ | _]}} =
+             RouterClient.request!(:get, layout_path, headers: headers)
   end
 
   test "Point-to-Ask defaults on independent of config and Proactivity", f do
@@ -684,7 +719,12 @@ defmodule CommaWeb.PointToAskBackendTest do
       "authority" => %{"integrity" => "command", "principal" => "comma_user|#{f.user["id"]}"}
     }
 
-    dispatch_via_provenance = fn activation_sources, origins, explicit_source, text, passive ->
+    dispatch_via_provenance = fn activation_sources,
+                                 origins,
+                                 explicit_source,
+                                 text,
+                                 passive,
+                                 reply_to ->
       args =
         %{
           "connect_id" => "internal",
@@ -694,6 +734,9 @@ defmodule CommaWeb.PointToAskBackendTest do
         }
         |> then(fn m ->
           if explicit_source, do: Map.put(m, "source_message_id", explicit_source), else: m
+        end)
+        |> then(fn m ->
+          if reply_to, do: Map.put(m, "reply_to_message_id", reply_to), else: m
         end)
 
       call =
@@ -726,16 +769,81 @@ defmodule CommaWeb.PointToAskBackendTest do
     end
 
     # 1) Pure B -> [msg_b]
-    r1 = dispatch_via_provenance.([src_b], [owner_origin.(src_b, msg_b)], nil, "Answer B", [])
+    r1 =
+      dispatch_via_provenance.([src_b], [owner_origin.(src_b, msg_b)], nil, "Answer B", [], nil)
 
-    # 2) Same-person Home A+B with explicit call targeting [B] -> activation union yields [msg_a, msg_b]
+    # 2) Same-person Home A+B without explicit reply_to_message_id -> activation union yields [msg_a, msg_b]
     r2 =
       dispatch_via_provenance.(
         [src_a, src_b],
         [owner_origin.(src_a, msg_a), owner_origin.(src_b, msg_b)],
         src_b,
         "Answer AB narrowed",
-        []
+        [],
+        nil
+      )
+
+    # 2b) Same-person Home A+B with explicit reply_to_message_id targeting active msg_b -> narrows to [msg_b]
+    r2b =
+      dispatch_via_provenance.(
+        [src_a, src_b],
+        [owner_origin.(src_a, msg_a), owner_origin.(src_b, msg_b)],
+        nil,
+        "Separate answer for B",
+        [],
+        msg_b
+      )
+
+    # 2c) Same-person Home A+B with explicit reply_to_message_id targeting historical message (not in active batch) -> preserves [msg_a, msg_b]
+    r2c =
+      dispatch_via_provenance.(
+        [src_a, src_b],
+        [owner_origin.(src_a, msg_a), owner_origin.(src_b, msg_b)],
+        nil,
+        "Reply to prior answer",
+        [],
+        r1
+      )
+
+    # 2d) Proactive Home message + plain Home B in same batch:
+    # explicit reply_to_message_id inherits proactive metadata only for the targeted message.
+    user_ptp =
+      participants
+      |> Enum.find(&(&1["actor_type"] == "user"))
+      |> Map.fetch!("participant_id")
+
+    {:ok, %{"message_id" => msg_proactive}} =
+      SalixIM.ConversationServer.append_group_conversation_message(f.group, f.home_id, %{
+        "actor_type" => "user",
+        "user_id" => f.user["id"],
+        "participant_id" => user_ptp,
+        "content" => "Handle proactive card",
+        "metadata" => %{
+          "proactive_owner" => "mail_card",
+          "mail_source" => "gmail:thread-1"
+        }
+      })
+
+    {:ok, src_proactive} = ConversationSourceIdentity.encode(f.home_id, msg_proactive, ptp)
+
+    r2d_proactive =
+      dispatch_via_provenance.(
+        [src_proactive, src_b],
+        [owner_origin.(src_proactive, msg_proactive), owner_origin.(src_b, msg_b)],
+        nil,
+        "Reply to proactive card",
+        [],
+        msg_proactive
+      )
+
+    r2d_plain =
+      dispatch_via_provenance.(
+        [src_proactive, src_b],
+        [owner_origin.(src_proactive, msg_proactive), owner_origin.(src_b, msg_b)],
+        src_proactive,
+        "Reply to plain B",
+        [],
+        msg_b
       )
 
     # 3) External Slack + Home B with explicit call targeting [B] -> omitted (never partial [msg_b])
@@ -745,7 +853,19 @@ defmodule CommaWeb.PointToAskBackendTest do
         [slack_origin, owner_origin.(src_b, msg_b)],
         src_b,
         "Answer Mixed",
-        []
+        [],
+        nil
+      )
+
+    # 3a) External Slack + Home B even with explicit reply_to_message_id -> still omitted (fail-closed)
+    r3a =
+      dispatch_via_provenance.(
+        [foreign_src, src_b],
+        [slack_origin, owner_origin.(src_b, msg_b)],
+        src_b,
+        "Answer Mixed explicit reply_to",
+        [],
+        msg_b
       )
 
     # 3b) Passive no_wake proactive context + Home B -> passive excluded, yields [msg_b]
@@ -757,7 +877,8 @@ defmodule CommaWeb.PointToAskBackendTest do
         [owner_origin.(src_b, msg_b)],
         src_b,
         "Answer B with passive proactive context",
-        [passive_src]
+        [passive_src],
+        nil
       )
 
     # 3c) Passive context + external active Slack + Home B -> still omitted (fail-closed)
@@ -767,7 +888,8 @@ defmodule CommaWeb.PointToAskBackendTest do
         [slack_origin, owner_origin.(src_b, msg_b)],
         src_b,
         "Answer Mixed with passive context",
-        [passive_src]
+        [passive_src],
+        nil
       )
 
     {:ok, snap} = Conversations.get(f.user, f.session, f.group, f.home_id)
@@ -775,7 +897,16 @@ defmodule CommaWeb.PointToAskBackendTest do
 
     assert by_id[r1]["metadata"]["source_message_ids"] == [msg_b]
     assert by_id[r2]["metadata"]["source_message_ids"] == [msg_a, msg_b]
+    assert by_id[r2b]["metadata"]["source_message_ids"] == [msg_b]
+    assert by_id[r2c]["metadata"]["source_message_ids"] == [msg_a, msg_b]
+    assert by_id[r2d_proactive]["metadata"]["source_message_ids"] == [msg_proactive]
+    assert by_id[r2d_proactive]["metadata"]["proactive_owner"] == "mail_card"
+    assert by_id[r2d_proactive]["metadata"]["mail_source"] == "gmail:thread-1"
+    assert by_id[r2d_plain]["metadata"]["source_message_ids"] == [msg_b]
+    assert Map.has_key?(by_id[r2d_plain]["metadata"], "proactive_owner") == false
+    assert Map.has_key?(by_id[r2d_plain]["metadata"], "mail_source") == false
     assert Map.has_key?(by_id[r3]["metadata"], "source_message_ids") == false
+    assert Map.has_key?(by_id[r3a]["metadata"], "source_message_ids") == false
     assert by_id[r3b]["metadata"]["source_message_ids"] == [msg_b]
     assert Map.has_key?(by_id[r3c]["metadata"], "source_message_ids") == false
 

@@ -767,7 +767,7 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
       |> Enum.uniq_by(& &1["id"])
       |> Enum.take(40)
       |> Enum.map(fn event ->
-        {attendee_count, others} = outlook_other_attendees(event, mailbox)
+        {attendee_count, others, structured_attendees} = outlook_other_attendees(event, mailbox)
         summary = others |> Enum.join(", ") |> String.slice(0, 240)
         clean_body = SalixMeet.CalendarPreparation.strip_legacy_block(event["bodyPreview"])
         {meeting_platform, meeting_url} = outlook_meeting_link(event, clean_body)
@@ -780,6 +780,12 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
         |> Map.put("organizerSelf", organizer_self)
         |> then(&if(summary != "", do: Map.put(&1, "attendeesSummary", summary), else: &1))
         |> then(
+          &if(structured_attendees != [],
+            do: Map.put(&1, "attendees", structured_attendees),
+            else: &1
+          )
+        )
+        |> then(
           &if(is_binary(meeting_url),
             do:
               &1
@@ -790,7 +796,7 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
         )
         |> RecommendationSourceContext.attach(~w(bodyPreview location))
         |> Map.take(
-          ~w(id subject start end webUrl attendeeCount attendeesSummary meetingUrl meetingPlatform organizerSelf context)
+          ~w(id subject start end webUrl attendeeCount attendeesSummary attendees meetingUrl meetingPlatform organizerSelf context)
         )
         |> RecommendationSourceQuote.put(
           title: event["subject"],
@@ -842,6 +848,8 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
         address = get_in(attendee, ["emailAddress", "address"]) || ""
 
         is_map(attendee) and String.downcase(address) != self and
+          attendee["type"] != "resource" and
+          attendee["resource"] != true and
           get_in(attendee, ["status", "response"]) != "declined"
       end)
 
@@ -867,8 +875,32 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
         end
       end)
 
-    {length(eligible), summary_entries}
+    structured_attendees =
+      eligible
+      |> Enum.flat_map(fn attendee ->
+        name = sanitize_attendee_text(get_in(attendee, ["emailAddress", "name"]), 120)
+        email = sanitize_attendee_text(get_in(attendee, ["emailAddress", "address"]), 254)
+
+        entry =
+          %{}
+          |> then(&if(name != "", do: Map.put(&1, "name", name), else: &1))
+          |> then(&if(email != "", do: Map.put(&1, "email", email), else: &1))
+
+        if entry == %{}, do: [], else: [entry]
+      end)
+      |> Enum.take(4)
+
+    {length(eligible), summary_entries, structured_attendees}
   end
+
+  defp sanitize_attendee_text(value, max_len) when is_binary(value) do
+    value
+    |> String.replace(~r/[\x00-\x1F\x7F]+/u, " ")
+    |> String.trim()
+    |> String.slice(0, max_len)
+  end
+
+  defp sanitize_attendee_text(_, _), do: ""
 
   defp outlook_organizer_self?(event, mailbox) when is_binary(mailbox) do
     organizer = get_in(event, ["organizer", "emailAddress", "address"])

@@ -204,7 +204,7 @@ internal object InboxContext {
             val where = context.getString(R.string.inbox_collab_in, title)
             return InboxItem(
                 avatar = InboxAvatar.Person(faceName, if (isSelf) self?.avatar else face?.avatar),
-                badge = InboxBadge(R.drawable.ic_tab_people_group_fill, InboxBadgeTone.BRAND),
+                badge = InboxBadge(R.drawable.ic_tab_people_group_fill, InboxBadgeTone.PURPLE),
                 title = said, unread = unread,
                 eyebrow = speaker,
                 time = age, pinned = pinned,
@@ -255,10 +255,10 @@ internal object InboxContext {
 
     /** A Task's status as a badge: its filled glyph in its colour. In progress turns while motion is on. */
     fun statusBadge(bucket: TaskStatusBucket): InboxBadge = when (bucket) {
-        TaskStatusBucket.IN_PROGRESS -> InboxBadge(R.drawable.ic_inbox_badge_loader, InboxBadgeTone.GRAY, spins = true)
-        TaskStatusBucket.NEEDS_REVIEW -> InboxBadge(R.drawable.ic_inbox_badge_bubble_alert, InboxBadgeTone.WARNING)
-        TaskStatusBucket.DONE -> InboxBadge(R.drawable.ic_inbox_badge_circle_check, InboxBadgeTone.SUCCESS)
-        TaskStatusBucket.CANCELLED -> InboxBadge(R.drawable.ic_inbox_badge_circle_x, InboxBadgeTone.ERROR)
+        TaskStatusBucket.IN_PROGRESS -> InboxBadge(R.drawable.ic_inbox_badge_loader, InboxBadgeTone.GRAY, InboxBadgeShape.BARE, spins = true)
+        TaskStatusBucket.NEEDS_REVIEW -> InboxBadge(R.drawable.ic_inbox_badge_exclamation_circle, InboxBadgeTone.WARNING, InboxBadgeShape.ROUND)
+        TaskStatusBucket.DONE -> InboxBadge(R.drawable.ic_inbox_badge_circle_check, InboxBadgeTone.SUCCESS, InboxBadgeShape.ROUND)
+        TaskStatusBucket.CANCELLED -> InboxBadge(R.drawable.ic_inbox_badge_circle_x, InboxBadgeTone.ERROR, InboxBadgeShape.ROUND)
         TaskStatusBucket.LOOPS -> InboxBadge(R.drawable.ic_inbox_badge_infinity, InboxBadgeTone.BRAND)
         TaskStatusBucket.ARCHIVED -> InboxBadge(R.drawable.ic_inbox_badge_archive, InboxBadgeTone.GRAY)
     }

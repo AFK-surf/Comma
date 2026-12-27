@@ -1,0 +1,116 @@
+// The window's chrome round Home, Inbox, People and Drive (route_split.pion): the app and the Space each light and dark,
+// the page's sidebar standing and folded, on a Mac's window (its lights drawn where the system puts them). 1440 × 900 at
+// 2x, over the fixture.
+//
+//   shell-split-<page>-app-<mode>-space-<mode>.png    shell-split-<page>-folded-<mode>.png    shell-split-home-right-sidebar.png
+//   shell-split-drive-filter-<mode>.png    shell-split-drive-filter-open.png: with this computer's node
+//   shell-split-windows-inbox[-right-sidebar]-<mode>.png, shell-split-windows-<page>-folded.png: a window whose buttons are
+//   the app's to draw
+//   shell-split-[windows-]<tasks|tasks-list|task|plugins|apps>[-narrow].png: the pages with no sidebar
+//   shell-split-motion-app-<mode>.mp4 (COMMA_SHOTS_FILM=1): Drive's own sidebar folded and brought back twice, its right
+//   sidebar opened and closed, and a fold beside the open one
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "comma_i18n"
+import "film"
+import "signals"
+import "view"
+
+// (a Mac's window: room kept for its lights, and they in it)
+let shot_lights : signals::Ref[Bool] = signals::ref_new(false)
+
+fn shell_split_lights(root : view::View) -> Unit {
+  let _ = root.box(fn(row : view::View) -> Unit {
+    let _ = row.over(view::Live::Is(true), edges=(Some(comma_ui::tw(5.0)), Some(comma_ui::tw(4.0)), None, None)).points(view::Live::Is(false)).row(view::Live::Is(true)).gap(view::Live::Is(comma_ui::tw(2.0)))
+    for c in [0xFF5F57FFL, 0xFEBC2EFFL, 0x28C840FFL] {
+      let _ = row.box(fn(d : view::View) -> Unit {
+        let _ = d.width(view::Live::Is(Some(comma_ui::tw(3.0)))).height(view::Live::Is(Some(comma_ui::tw(3.0)))).radius(view::Live::Is(comma_ui::tw(1.5))).ground(view::Live::Is(c))
+      })
+    }
+  })
+}
+
+fn shell_split_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let (w, h) = (1440.0, 900.0)
+  let mut failed = 0
+  let one_in = fn(name : String, which : Int, app_dark : Bool, space_dark : Bool, script : String, windows : Bool, w : Double) -> Unit {
+    if !wanted(name) {
+      return
+    }
+    comma_app::set_locale(comma_i18n::Locale::En)
+    comma_ui::set_dark(Some(app_dark))
+    comma_ui::set_chrome_mode(if space_dark { comma_ui::ScopeMode::ScopeDark } else { comma_ui::ScopeMode::ScopeLight })
+    shot_lights.v = !windows
+    let path = "\{dir}/\{name}.png"
+    let ok = film::picture(fn(root : view::View) {
+      app_page(root, which, w, h)
+      if !windows { shell_split_lights(root) }
+    }, path~, w~, h~, scale=2.0, platform=if windows { 3 } else { 0 }, inset=windows, dark=app_dark, script~, at=1500.0, theme=comma_ui::ui_theme)
+    shot_lights.v = false
+    comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok {
+      failed += 1
+    }
+  }
+  let one = fn(name : String, which : Int, app_dark : Bool, space_dark : Bool, script : String, windows : Bool) -> Unit { one_in(name, which, app_dark, space_dark, script, windows, w) }
+  let mode = fn(dark : Bool) { if dark { "dark" } else { "light" } }
+  for p in [("home", 2), ("inbox", 11), ("people", 25), ("drive", 17)] {
+    for app_dark in [false, true] {
+      for space_dark in [false, true] {
+        one("shell-split-\{p.0}-app-\{mode(app_dark)}-space-\{mode(space_dark)}", p.1, app_dark, space_dark, "", false)
+      }
+    }
+  }
+  let folds = fn(panel : String) -> String { "tap " + comma_app::msg("home_collapse_panel", args=[("panel", panel)]) + "\nmove 700 1200\nwait 1200" }
+  for p in [("home", 2, comma_app::msg("home_greet_panel")), ("inbox", 11, comma_app::msg("nav_inbox")), ("people", 25, comma_app::msg("nav_people")), ("drive", 220, comma_app::msg("nav_drive"))] {
+    for app_dark in [false, true] {
+      one("shell-split-\{p.0}-folded-\{mode(app_dark)}", p.1, app_dark, app_dark, folds(p.2), false)
+    }
+    one("shell-split-windows-\{p.0}-folded", p.1, false, false, folds(p.2), true)
+  }
+  // (Drive with this computer's node: its filter with Transfer and Add files, and its menu)
+  for app_dark in [false, true] {
+    one("shell-split-drive-filter-\{mode(app_dark)}", 220, app_dark, app_dark, "", false)
+  }
+  one("shell-split-drive-filter-open", 220, false, false, "tap " + comma_app::msg("drive_filters") + "\nwait 600", false)
+  one("shell-split-home-right-sidebar", 2, false, false, "tap " + comma_app::msg("settings_toggle_right_sidebar") + "\nmove 700 1200\nwait 1200", false)
+  for app_dark in [false, true] {
+    one("shell-split-windows-inbox-\{mode(app_dark)}", 11, app_dark, app_dark, "", true)
+    one("shell-split-windows-inbox-right-sidebar-\{mode(app_dark)}", 11, app_dark, app_dark, "tap " + comma_app::msg("settings_toggle_right_sidebar") + "\nmove 700 1200\nwait 1200", true)
+  }
+  for p in [("tasks", 3), ("tasks-list", 60), ("task", 4), ("plugins", 21), ("apps", 23)] {
+    for windows in [false, true] {
+      let on = if windows { "windows-" } else { "" }
+      one("shell-split-\{on}\{p.0}", p.1, false, false, "", windows)
+      one_in("shell-split-\{on}\{p.0}-narrow", p.1, false, false, "", windows, 900.0)
+    }
+  }
+  for app_dark in [false, true] {
+    let name = "shell-split-motion-app-\{mode(app_dark)}"
+    if !comma_ui_shots_film() || !wanted(name) {
+      continue
+    }
+    comma_app::set_locale(comma_i18n::Locale::En)
+    comma_ui::set_dark(Some(app_dark))
+    comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeLight)
+    shot_lights.v = true
+    // (by where the buttons are, which their names say of the sidebars too)
+    let side = "tapxy 1416 22\nwait 900\n"
+    let fold = "tapxy 90 22\nwait 1300\ntapxy 90 22\nwait 1300\n"
+    let out = "\{dir}/\{name}.mp4"
+    let ok = film::film(fn(root : view::View) {
+      app_page(root, 220, w, h)
+      shell_split_lights(root)
+    }, script=fold + fold + side + side + side + fold, out~, w~, h~, scale=2.0, dark=app_dark, fps=120, prepare="wait 800", theme=comma_ui::ui_theme)
+    shot_lights.v = false
+    comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+    film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+    if !ok {
+      failed += 1
+    }
+  }
+  failed
+}

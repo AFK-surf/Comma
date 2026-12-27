@@ -10,20 +10,115 @@
  * Zero `eval`, zero DOM dependency, fully deterministic.
  */
 
-export type ViewTone = "neutral" | "brand" | "success" | "warning" | "error";
+import { viewDrawing } from "./viewDraw";
+
+/** What the drawings come to; the frame runtime gets the same functions. */
+export const {
+  isTileSize,
+  formatFiniteNumber,
+  chartDomain,
+  niceStep,
+  chartTicks,
+  monotonePath,
+  isMicroChart,
+  microChart,
+  dotRows,
+  segmentShares,
+  gaugePath,
+  gaugeTall,
+  formatFigure,
+  isCurrencySign,
+  levelFigures,
+  tightUnit,
+  groupsFigure,
+  textEms,
+  figureSize,
+  VIEW_ROOM,
+  stacksValues,
+  liesUnderWords,
+  figureWords,
+  partTone,
+  iconTone,
+  rowMarks,
+  facePile,
+} = viewDrawing();
+
+export type ViewTone = "neutral" | "brand" | "info" | "success" | "warning" | "error";
 export type ViewGap = "xs" | "sm" | "md" | "lg";
 export type ViewAlign = "start" | "center" | "end" | "stretch";
 export type ViewJustify = "start" | "between" | "end";
-export type ViewTextRole = "title" | "heading" | "body" | "caption" | "mono";
+export type ViewTextRole = "title" | "heading" | "body" | "caption" | "label" | "mono";
 export type ViewStateScalar = string | number | boolean | null;
 export type ViewState = Record<string, ViewStateScalar>;
+
+/**
+ * Where a view is drawn: a Home tile (`regular`, a square of one cell, or
+ * `large`, the full row and one to two cells high), its opened workspace
+ * (`expanded`) or a chat message (`chat`). The host names it and a
+ * `when` reads it as `$size`; it is never part of the saved state.
+ */
+export const VIEW_SIZES = ["regular", "large", "expanded", "chat"] as const;
+export type ViewSize = (typeof VIEW_SIZES)[number];
+
+export type ViewDensity = "compact" | "comfortable";
+
+/** The glyphs a view can name; every renderer draws all of them. */
+export const VIEW_ICONS = [
+  "sun",
+  "moon",
+  "cloud",
+  "partly-cloudy",
+  "rain",
+  "snow",
+  "clock",
+  "calendar",
+  "location",
+  "bell",
+  "check",
+  "info",
+  "tag",
+  "train",
+  "airplane",
+  "car",
+  "shopping-bag",
+] as const;
+
+/** The services an `icon` can name instead: each is drawn as its own logo, in its colours. */
+export const VIEW_BRANDS = [
+  "github",
+  "linear",
+  "slack",
+  "notion",
+  "figma",
+  "stripe",
+  "google",
+  "gmail",
+  "google-calendar",
+  "google-drive",
+  "google-meet",
+  "zoom",
+  "microsoft-teams",
+  "outlook",
+  "telegram",
+  "wechat",
+  "feishu",
+  "dropbox",
+  "hubspot",
+] as const;
+export type ViewGlyph = (typeof VIEW_ICONS)[number];
+export type ViewBrand = (typeof VIEW_BRANDS)[number];
+export type ViewIcon = ViewGlyph | ViewBrand;
+
+/** Where a thing stands: each has one glyph and one colour everywhere. */
+export type ViewStatus = "done" | "active" | "waiting" | "failed" | "todo";
 
 export type ViewAction =
   | { set: Record<string, ViewStateScalar> }
   | { toggle: string }
   | { inc: string; by?: number; min?: number; max?: number }
   | { request: string }
-  | { openUrl: string };
+  | { openUrl: string }
+  | { expand: true };
 
 export type ViewDelta = {
   value: string;
@@ -52,11 +147,41 @@ export type ViewChartSeries = {
   tone?: ViewTone;
 };
 
+/** One share of a `progress` bar that is made of several. */
+export type ViewSegment = {
+  label: string;
+  value: number;
+  /** What its key says instead of the value. */
+  valueText?: string;
+  tone?: ViewTone;
+};
+
 export type ViewTabItem = {
   id: string;
   label: string;
   badge?: string;
   body: ViewNode[];
+};
+
+export type ViewListItem = {
+  title: string;
+  subtitle?: string;
+  /** Short text at the row's start, such as a time of day. */
+  lead?: string;
+  icon?: ViewIcon;
+  /** Its glyph leads the row, or ends it where an icon or a bar leads. */
+  status?: ViewStatus;
+  /** Who it is about, by name: a lone face leads the row, several end it. */
+  people?: string[];
+  /** The row's dot when nothing else leads it, its icon, its bar and its badge. */
+  tone?: ViewTone;
+  /** Short text at the row's end. */
+  meta?: string;
+  /** An ISO time shown at the row's end as how long ago. */
+  at?: string;
+  badge?: string;
+  when?: string;
+  action?: ViewAction;
 };
 
 export type ViewDiffSegment = { kind: "same" | "add" | "del"; text: string };
@@ -121,10 +246,31 @@ export type ViewNode =
       subtitle?: string;
       meta?: string;
       badge?: string;
+      /** Its glyph stands in the badge, or in the head alone. */
+      status?: ViewStatus;
+      /** Whose it is, by name: their faces stand in the head. */
+      people?: string[];
       tone?: ViewTone;
       source?: string;
       observedAt?: string;
+      icon?: ViewIcon;
+      /** Compact by default in a tile, comfortable elsewhere. */
+      density?: ViewDensity;
       children: ViewNode[];
+    })
+  | (BaseNode & {
+      type: "inset";
+      gap?: ViewGap;
+      children: ViewNode[];
+    })
+  | (BaseNode & {
+      type: "list";
+      /**
+       * What each row starts with: its icon or a dot in its tone, an upright
+       * bar in its tone, or its number.
+       */
+      marker?: "dot" | "bar" | "number";
+      items: ViewListItem[];
     })
   | (BaseNode & { type: "divider" })
   | (BaseNode & {
@@ -134,10 +280,14 @@ export type ViewNode =
       tone?: ViewTone;
       muted?: boolean;
       bold?: boolean;
+      /** The most lines it takes before it ends in an ellipsis, 1 to 6. */
+      lines?: number;
+      /** Phrases of the text set in ink among its quiet words. */
+      emphasis?: string[];
     })
   | (BaseNode & {
       type: "metric";
-      label: string;
+      label?: string;
       value: string | number;
       unit?: string;
       delta?: ViewDelta;
@@ -146,14 +296,32 @@ export type ViewNode =
   | (BaseNode & {
       type: "badge";
       label: string;
+      status?: ViewStatus;
       tone?: ViewTone;
     })
   | (BaseNode & {
       type: "progress";
       label?: string;
-      value: number | string;
+      /** Left out where `segments` say what fills it. */
+      value?: number | string;
       max?: number;
       valueText?: string;
+      tone?: ViewTone;
+      /** The bar in this many equal pieces, 2 to 12. */
+      steps?: number;
+      segments?: ViewSegment[];
+    })
+  | (BaseNode & {
+      type: "gauge";
+      value: number | string;
+      min?: number;
+      max?: number;
+      /** The figure in it, the value in percent of its range when left out. */
+      valueText?: string;
+      label?: string;
+      /** The words at the scale's two ends. */
+      ends?: string[];
+      style?: "ring" | "arc";
       tone?: ViewTone;
     })
   | (BaseNode & {
@@ -168,11 +336,19 @@ export type ViewNode =
     })
   | (BaseNode & {
       type: "chart";
-      chart: "bar" | "line";
+      /** `dots`: a dot per value, filled by its share of the most. */
+      chart: "bar" | "line" | "dots";
       title?: string;
       unit?: string;
       labels: string[];
       values?: number[];
+      /** Where each bar starts, for a bar that spans a range. */
+      from?: number[];
+      /** The full height: each bar stands in a track as tall. */
+      max?: number;
+      /** The label of the point that matters now. */
+      highlight?: string;
+      tone?: ViewTone;
       series?: ViewChartSeries[];
     })
   | (BaseNode & {
@@ -385,17 +561,25 @@ export function sanitizeState(raw: unknown): ViewState {
   return result;
 }
 
+/**
+ * What was kept over a view's own `state`: a widget keeps its answers while its
+ * view is written anew. A kept value of another type than the view now starts
+ * the key with is no answer to it, so the view's own stands.
+ */
+export function restoreState(base: ViewState, kept: ViewState): ViewState {
+  const result = { ...base };
+  for (const [key, value] of Object.entries(kept)) {
+    const now = Object.hasOwn(base, key) ? base[key] : null;
+    if (now === null || value === null || typeof now === typeof value)
+      result[key] = value;
+  }
+  return result;
+}
+
 export function formatScalar(value: ViewStateScalar | undefined): string {
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") return formatFiniteNumber(value);
   return typeof value === "string" ? value : "";
-}
-
-export function formatFiniteNumber(n: number): string {
-  if (!Number.isFinite(n)) return "0";
-  // Strip IEEE-754 floating-point dust (e.g., 0.1 + 0.2 -> 0.3, -0 -> 0).
-  const cleaned = Number(n.toPrecision(12));
-  return Object.is(cleaned, -0) ? "0" : String(cleaned);
 }
 
 function toNumeric(value: ViewStateScalar | undefined): number {
@@ -414,17 +598,29 @@ export function isTruthyScalar(value: ViewStateScalar | undefined): boolean {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+const SIZE_WHEN_RE = /^\$size\s*(!=|=)([\s\S]*)$/;
+
 /**
  * Evaluates a `when` condition string against state:
  * - `"key"` (truthy)
  * - `"!key"` (falsy)
  * - `"key=value"` (stringified equality)
  * - `"key!=value"` (stringified inequality)
+ * - `"$size=large|expanded"`, `"$size!=regular"` (where the view is drawn)
  */
-export function evaluateWhen(when: string | undefined, state: ViewState): boolean {
+export function evaluateWhen(
+  when: string | undefined,
+  state: ViewState,
+  size: ViewSize = "chat"
+): boolean {
   if (when === undefined) return true;
   const trimmed = when.trim();
   if (trimmed.length === 0 || trimmed.length > 80) return true;
+  const sized = SIZE_WHEN_RE.exec(trimmed);
+  if (sized) {
+    const named = sized[2]!.split("|").some((name) => name.trim() === size);
+    return sized[1] === "!=" ? !named : named;
+  }
   const neqIdx = trimmed.indexOf("!=");
   if (neqIdx > 0) {
     const key = trimmed.slice(0, neqIdx).trim();
@@ -446,6 +642,32 @@ export function evaluateWhen(when: string | undefined, state: ViewState): boolea
   }
   if (!isValidStateKey(trimmed)) return false;
   return isTruthyScalar(readState(state, trimmed));
+}
+
+/**
+ * What a tile's surface lays out: its children, or what a stack holds that stands
+ * alone at this size, so what the tile has no room for goes part by part. A
+ * stack's own `align` stays with each of them.
+ */
+export function tileParts(
+  nodes: readonly ViewNode[],
+  size: ViewSize
+): readonly ViewNode[] {
+  const sized = (node: ViewNode) => SIZE_WHEN_RE.test(node.when?.trim() ?? "");
+  const standing = nodes.filter(
+    (node) => !sized(node) || evaluateWhen(node.when, {}, size)
+  );
+  const only = standing[0];
+  if (standing.length !== 1 || only?.type !== "stack") return nodes;
+  if (only.when !== undefined && !sized(only)) return nodes;
+  const { align } = only;
+  if (!align || align === "stretch") return tileParts(only.children, size);
+  return only.children.map((child) => ({
+    type: "stack",
+    align,
+    ...(child.when === undefined ? {} : { when: child.when }),
+    children: [child],
+  }));
 }
 
 type Token =
@@ -753,7 +975,18 @@ export type ActionOutcome = {
   stateChanged: boolean;
   request?: string;
   openUrl?: string;
+  expand?: true;
 };
+
+/**
+ * The state as text a person can read and an agent can parse: one `key: value`
+ * line per key, as `{$state}` in a `request` puts it into the chat.
+ */
+export function describeState(state: ViewState): string {
+  return Object.entries(state)
+    .map(([key, value]) => `${key}: ${formatScalar(value)}`)
+    .join("\n");
+}
 
 /**
  * Pure reducer for declarative button actions.
@@ -807,7 +1040,12 @@ export function applyViewAction(action: ViewAction, state: ViewState): ActionOut
     };
   }
   if ("request" in action && typeof action.request === "string") {
-    const text = interpolateTemplate(action.request, state).trim().slice(0, 4000);
+    const text = action.request
+      .split("{$state}")
+      .map((part) => interpolateTemplate(part, state))
+      .join(describeState(state))
+      .trim()
+      .slice(0, 4000);
     return text.length > 0
       ? { nextState: state, stateChanged: false, request: text }
       : { nextState: state, stateChanged: false };
@@ -819,7 +1057,54 @@ export function applyViewAction(action: ViewAction, state: ViewState): ActionOut
       openUrl: action.openUrl,
     };
   }
+  if ("expand" in action && action.expand === true)
+    return { nextState: state, stateChanged: false, expand: true };
   return { nextState: state, stateChanged: false };
+}
+
+/** Whether the action has anywhere to go: only a tile opens into a workspace. */
+export const showsAction = (action: ViewAction | undefined, size: ViewSize): boolean =>
+  !action || !("expand" in action) || isTileSize(size);
+
+/**
+ * The most lines a text takes: what its author says, else what a tile has room
+ * for. Undefined: all of them.
+ */
+export function textLines(
+  lines: number | undefined,
+  size: ViewSize
+): number | undefined {
+  if (typeof lines === "number" && lines >= 1) return Math.min(6, Math.trunc(lines));
+  return isTileSize(size) ? (size === "large" ? 3 : 2) : undefined;
+}
+
+/**
+ * `text` cut where a phrase of `emphasis` stands in it. At one place the longest
+ * phrase wins, and every occurrence counts.
+ */
+export function emphasisRuns(
+  text: string,
+  emphasis: readonly string[] | undefined
+): Array<{ text: string; strong: boolean }> {
+  const phrases = (emphasis ?? [])
+    .filter((phrase) => phrase.length > 0)
+    .toSorted((a, b) => b.length - a.length);
+  const runs: Array<{ text: string; strong: boolean }> = [];
+  let plain = 0;
+  let i = 0;
+  while (i < text.length) {
+    const hit = phrases.find((phrase) => text.startsWith(phrase, i));
+    if (!hit) {
+      i++;
+      continue;
+    }
+    if (i > plain) runs.push({ text: text.slice(plain, i), strong: false });
+    runs.push({ text: hit, strong: true });
+    i += hit.length;
+    plain = i;
+  }
+  if (plain < text.length) runs.push({ text: text.slice(plain), strong: false });
+  return runs;
 }
 
 /** The next value of a stepper or `inc`: clamped, without floating-point dust. */
@@ -878,91 +1163,4 @@ export function isSafeSvgShape(shape: unknown): shape is ViewSvgShape {
     default:
       return false;
   }
-}
-
-const sig12 = (n: number) => (n === 0 ? 0 : Number(n.toPrecision(12)));
-
-/**
- * A chart's value range `[base, top]`: from zero, or, for values that sit close
- * together far above it (the least over 65% of the most), from a floor 40% of
- * their spread under the least, so a run of 12.0 to 12.8 rises and falls
- * instead of standing as equal blocks. Pion: `duv_chart_domain`.
- */
-export function chartDomain(values: readonly number[]): [number, number] {
-  const finite = values.filter((v) => Number.isFinite(v));
-  if (finite.length === 0) return [0, 1];
-  const lo = Math.min(...finite);
-  const hi = Math.max(...finite);
-  let base = lo < 0 ? lo : 0;
-  if (lo > 0 && hi > lo && lo / hi > 0.65) base = lo - (hi - lo) * 0.4;
-  const top = hi > base ? hi : base + 1;
-  return [sig12(base), sig12(top)];
-}
-
-/** A round step near `raw`: 1, 2, 2.5 or 5 times a power of ten. */
-export function niceStep(raw: number): number {
-  if (!Number.isFinite(raw) || raw <= 0) return 1;
-  const p = 10 ** Math.floor(Math.log10(raw));
-  const f = raw / p;
-  const n = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
-  return n * p;
-}
-
-/** A chart's grid values in `[base, top]`: round steps above the base, about three. */
-export function chartTicks(base: number, top: number): number[] {
-  const step = niceStep((top - base) / 3);
-  const out: number[] = [];
-  for (let k = Math.ceil(base / step), i = 0; i < 12; k++, i++) {
-    const v = sig12(k * step);
-    if (v > top + step * 0.001) break;
-    if (v > base + step * 0.001 || (base === 0 && v === 0)) out.push(v);
-  }
-  return out;
-}
-
-const pathNumber = (v: number) => String(Math.round(v * 100) / 100);
-
-/**
- * A smooth SVG path through `points` (x rising) that never overshoots them,
- * as d3's `curveMonotoneX` draws. Pion: `duv_monotone_path`.
- */
-export function monotonePath(points: ReadonlyArray<readonly [number, number]>): string {
-  const n = points.length;
-  const f = pathNumber;
-  if (n === 0) return "";
-  const [x0, y0] = points[0]!;
-  let d = `M${f(x0)} ${f(y0)}`;
-  if (n === 1) return d;
-  if (n === 2) return `${d} L${f(points[1]![0])} ${f(points[1]![1])}`;
-  const slope: number[] = [];
-  for (let i = 0; i < n - 1; i++) {
-    const dx = points[i + 1]![0] - points[i]![0];
-    slope.push(dx === 0 ? 0 : (points[i + 1]![1] - points[i]![1]) / dx);
-  }
-  const m: number[] = [slope[0]!];
-  for (let i = 1; i < n - 1; i++)
-    m.push(slope[i - 1]! * slope[i]! <= 0 ? 0 : (slope[i - 1]! + slope[i]!) / 2);
-  m.push(slope[n - 2]!);
-  for (let i = 0; i < n - 1; i++) {
-    if (slope[i] === 0) {
-      m[i] = 0;
-      m[i + 1] = 0;
-    } else {
-      const a = m[i]! / slope[i]!;
-      const b = m[i + 1]! / slope[i]!;
-      const s = a * a + b * b;
-      if (s > 9) {
-        const t = 3 / Math.sqrt(s);
-        m[i] = t * a * slope[i]!;
-        m[i + 1] = t * b * slope[i]!;
-      }
-    }
-  }
-  for (let i = 0; i < n - 1; i++) {
-    const [xa, ya] = points[i]!;
-    const [xb, yb] = points[i + 1]!;
-    const h = (xb - xa) / 3;
-    d += ` C${f(xa + h)} ${f(ya + m[i]! * h)} ${f(xb - h)} ${f(yb - m[i + 1]! * h)} ${f(xb)} ${f(yb)}`;
-  }
-  return d;
 }

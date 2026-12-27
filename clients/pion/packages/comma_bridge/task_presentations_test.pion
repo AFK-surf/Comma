@@ -1,0 +1,145 @@
+// P-734: the wire order, the output cards in the thread, and what copying a message takes.
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+fn tp_ref(id : String, block~ : Bool = false, kind~ : String = "agent_task", gone~ : Bool = false) -> String {
+  let style = if block { "" } else { ",\"presentation\":\"inline\"" }
+  let lost = if gone { ",\"unavailable\":true" } else { "" }
+  "{\"type\":\"conversation_ref\",\"kind\":\"" + kind + "\",\"conversation_id\":\"" + id + "\",\"title\":\"Title " + id + "\"" + style + lost + "}"
+}
+
+fn tp_words(s : String) -> String { "{\"type\":\"text\",\"text\":\"" + s + "\"}" }
+
+fn tp_row(id : String, content : Array[String], actor~ : String = "agent", extra~ : String = "") -> comma_core::ChatRow {
+  let wire = "{\"kind\":\"message\",\"message_id\":\"" + id + "\",\"actor_type\":\"" + actor + "\",\"content\":[" + content.join(",") + "]" + extra + "}"
+  let j = match json::parse(wire) { Ok(v) => v; Err(_) => abort(wire) }
+  match comma_protocol::decode_message(j, "$") {
+    Ok(m) => comma_core::ChatRow::Message(m)
+    Err(_) => abort(wire)
+  }
+}
+
+fn tp_cards(m : comma_app_state::Message) -> Array[String] {
+  let out : Array[String] = []
+  for p in m.parts {
+    match p { comma_app_state::Part::TaskCard(id) => out.push(id); _ => () }
+  }
+  out
+}
+
+fn tp_mentions(m : comma_app_state::Message) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  for p in m.parts {
+    match p { comma_app_state::Part::TaskMention(b, id, a) => out.push((b, id, a)); _ => () }
+  }
+  out
+}
+
+test "P-734: a person's two or three Tasks retain each target, the names between them and the original Copy on send and on echo" {
+  let two = "[Mia](comma:share/u-mia) [Alpha](comma:task/a) then /new-task [Bravo](comma:task/b)"
+  for third in [false, true] {
+    let raw = two + (if third { "[Charlie](comma:task/c)" } else { "" }) + " now"
+    let pending = comma_core::ChatRow::Outgoing(comma_core::PendingSend::{ client_request_id: "sending", text: raw, status: comma_core::SendStatus::Sending, created_at: 1700000000000L, message_type: None })
+    let rows = thread_rows_of([pending, tp_row("echo", [tp_words(raw)], actor="user"), tp_row("reply", [tp_words("See "), tp_ref("a")])])
+    debug_assert(rows.length() == 3 && rows[0].parts == rows[1].parts, "unchanged on arrival")
+    let want = [("@Mia ", "a", ""), (" then /new-task ", "b", if third { "" } else { " now" })]
+    if third { want.push(("", "c", " now")) }
+    debug_assert(tp_mentions(rows[0]) == want && tp_cards(rows[1]).is_empty(), "all targets, in order, no output")
+    debug_assert(comma_app::message_copy_words(rows[1]) == raw && rows[0].copy_body() == Some(raw), "raw links survive Copy")
+    debug_assert(tp_cards(rows[2]) == ["a"], "a person's own mention never consumes the agent's first output")
+  }
+}
+
+test "P-734: inline references stay in the sentence, outputs are distinct, explicit outputs always lead and always show" {
+  let a = tp_ref("a")
+  let b = tp_ref("b")
+  let rows = thread_rows_of([
+    tp_row("first", [tp_words("Start **here** "), a, tp_words(" then "), a, tp_words(".")]),
+    tp_row("again", [tp_words("Revisit "), a, tp_words(" please")]),
+    tp_row("mixed", [b, tp_words(" with "), a, tp_ref("c", block=true), tp_ref("c", block=true), tp_ref("a", block=true)]),
+    tp_row("list", [tp_words("Now "), b, tp_words(", "), a, tp_words(", "), tp_ref("d"), b]),
+    tp_row("old", [tp_ref("d"), tp_ref("c"), b]),
+    tp_row("few", [tp_words("Only "), b, b, a]),
+  ])
+  debug_assert(rows.length() == 6, "all six messages")
+  debug_assert(tp_mentions(rows[0]) == [("Start **here** ", "a", ""), (" then ", "a", ".")], "both occurrences and surrounding Markdown")
+  debug_assert(tp_cards(rows[0]) == ["a"] && tp_cards(rows[1]).is_empty(), "one card in the whole exchange")
+  debug_assert(tp_mentions(rows[1]) == [("Revisit ", "a", " please")], "second mention still in prose")
+  debug_assert(comma_app::message_copy_words(rows[0]) == "Start **here** Title a then Title a.", "copy names in place")
+  debug_assert(tp_cards(rows[2]) == ["c", "a", "b"], "explicit outputs first, even when seen")
+  debug_assert(tp_cards(rows[3]) == ["b", "a", "d"] && tp_cards(rows[4]) == ["d", "c", "b"], "three distinct inline Tasks, in mention order even if all are known")
+  debug_assert(tp_cards(rows[5]).is_empty() && tp_mentions(rows[5]).length() == 3, "occurrences do not count toward the threshold")
+  debug_assert(tp_cards(thread_rows_of([tp_row("elsewhere", [a])])[0]) == ["a"], "history is local to a transcript")
+}
+
+test "P-734: a repeated bare list or paragraph presents Tasks again, an annotated list, quote and ordinary Markdown never do" {
+  let a = tp_ref("a")
+  let b = tp_ref("b")
+  let rows = thread_rows_of([
+    tp_row("start", [tp_ref("a", block=true), tp_ref("b", block=true)]),
+    tp_row("bullet", [tp_words("Plan\\n\\n- **"), a, tp_words("**\\n- "), b]),
+    tp_row("one", [tp_words("1. "), b]),
+    tp_row("paragraph", [a, tp_words("、 "), b, tp_words("。")]),
+    tp_row("annotated", [tp_words("- "), a, tp_words("\\n- "), b, tp_words(" needs review")]),
+    tp_row("quote", [tp_words("> - "), a]),
+    tp_row("literal", [tp_words("[Label](comma:task/new)")]),
+    tp_row("alone", [b]),
+  ])
+  debug_assert(rows.length() == 8, "all messages")
+  debug_assert(tp_cards(rows[1]) == ["a", "b"] && tp_cards(rows[2]) == ["b"] && tp_cards(rows[3]) == ["a", "b"], "short bare lists and a pair")
+  for i in 4..<8 { debug_assert(tp_cards(rows[i]).is_empty(), "no output for " + rows[i].id) }
+}
+
+test "P-734: revoked, malformed and non-Task inline elements are inert, neither disclosed nor remembered" {
+  let rows = thread_rows_of([
+    tp_row("bad", [tp_words("See "), tp_ref("secret", gone=true), tp_ref("person", kind="user_chat"), tp_ref(""), tp_ref("secret", block=true, gone=true), tp_ref("person", block=true, kind="user_chat")]),
+    tp_row("valid", [tp_words("Available "), tp_ref("secret"), tp_ref("person")]),
+    tp_row("platform", [tp_ref("outer")], extra=",\"platform_message\":{\"provider\":\"telegram\",\"role\":\"assistant\",\"content\":[" + tp_words("Inside ") + "," + tp_ref("inner") + "]}"),
+    tp_row("quick", [tp_words("Launch"), tp_ref("q")], actor="user", extra=",\"metadata\":{\"message_type\":\"quick_chat\"}"),
+    tp_row("after", [tp_words("Following "), tp_ref("q")]),
+  ])
+  debug_assert(rows.length() == 5 && tp_cards(rows[0]).is_empty(), "no cards from invalid refs")
+  debug_assert(tp_mentions(rows[0]) == [("See ", "", ""), ("", "", ""), ("", "", "")], "inert placeholders, no target")
+  let copy = comma_app::message_copy_words(rows[0])
+  debug_assert(copy.contains(comma_app::msg("chat_ref_task_unavailable")) && !copy.contains("secret") && !copy.contains("person"), "no hidden names in Copy")
+  debug_assert(tp_cards(rows[1]) == ["secret", "person"], "invalid references never consume a first announcement")
+  debug_assert(tp_mentions(rows[2]) == [("Inside ", "inner", "")] && tp_cards(rows[2]) == ["inner"], "the platform's content wins")
+  debug_assert(tp_cards(rows[3]) == ["q"] && tp_cards(rows[4]).is_empty(), "a Quick Chat announces its Task")
+}
+
+test "P-734: pending summaries keep the wire title, fetch each valid Task just once and never query an unavailable reference" {
+  let (h, _, b) = summary_fixture_boot()
+  let user = summary_fixture_chat("g_ws_p", tp_words("[A](comma:task/a) [B](comma:task/b) [A](comma:task/a)"), actor="user")
+  let agent = summary_fixture_chat("g_ws_p", [tp_words("Read "), tp_ref("b"), tp_ref("c"), tp_ref("c", block=true), tp_ref("x", gone=true), tp_ref("y", kind="user_chat")].join(","))
+  let chat = comma_core::ChatView::{ ..agent, rows: [user.rows[0], agent.rows[0]] }
+  let messages = thread_rows_of(chat.rows)
+  b.record_task_ref_snapshots(Some(chat), messages~)
+  b.record_task_ref_snapshots(Some(chat), messages~)
+  let snapshots = b.model.more.task_ref_snapshots.get()
+  debug_assert(snapshots.length() == 2 && comma_app_state::resolve_task_ref([], snapshots, "b", "?").title == "Title b", "show the reference's name while loading")
+  let asked = summary_fixture_asked(h)
+  debug_assert(asked == summary_fixture_path + comma_protocol::enc("b,c,a") + ";", "one batch in source order: " + asked)
+}
+
+test "P-734: Quick Chat announces only structured Tasks and preserves the targets in the person's own text" {
+  let rows = thread_rows_of([
+    tp_row("quick", [tp_words("[Alpha](comma:task/a) and [Bravo](comma:task/b)"), tp_ref("a", gone=true)], actor="user", extra=",\"metadata\":{\"message_type\":\"quick_chat\"}"),
+    tp_row("next", [tp_words("Started "), tp_ref("a"), tp_words(" and "), tp_ref("b")]),
+  ])
+  debug_assert(tp_mentions(rows[0]).length() == 2 && tp_cards(rows[0]).is_empty() && tp_cards(rows[1]) == ["a", "b"], "user-authored text cannot promote a revoked output")
+}
+
+test "P-734: a private fence spans text and inline Tasks, including on Copy, without consuming a public announcement" {
+  let rows = thread_rows_of([
+    tp_row("doc", [tp_words("Shown "), tp_ref("a"), tp_words(" before ```comma:trace\\nhide "), tp_ref("private"), tp_words(" other\\n``` after "), tp_ref("b"), tp_words(" end")]),
+    tp_row("suffix", [tp_words("Read "), tp_ref("b"), tp_words(" here[[comma-protocol]]internal "), tp_ref("private"), tp_words(" more private")]),
+    tp_row("later", [tp_words("Now "), tp_ref("private")]),
+  ])
+  debug_assert(tp_mentions(rows[0]) == [("Shown ", "a", ""), (" before  after ", "b", " end")] && tp_cards(rows[0]) == ["a", "b"], "private element never rendered")
+  debug_assert(comma_app::message_copy_words(rows[0]) == "Shown Title a before  after Title b end", "copy only public words")
+  debug_assert(comma_app::message_copy_words(rows[1]) == "Read Title b here" && tp_cards(rows[1]).is_empty(), "marker hides the entire suffix")
+  debug_assert(tp_cards(rows[2]) == ["private"], "still the first public announcement")
+}

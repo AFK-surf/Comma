@@ -1380,6 +1380,15 @@ button.comma-worker-session-item:hover .comma-worker-session-dot {
   align-items: flex-end;
 }
 
+/* Whiteboard "Send to Chat" images sit right-aligned above the user bubble
+   as compact quote-style rounded previews instead of full-size image blocks. */
+.comma-chat-attachments[data-quote-compact="true"] .chat-panel-image-group {
+  --chat-panel-image-group-single-max-width: 84px;
+  --chat-panel-image-group-single-max-height: 84px;
+  --chat-panel-image-group-card-width: 80px;
+  --chat-panel-image-group-card-expanded-width: 80px;
+}
+
 .comma-chat-attachment-row {
   display: flex;
   max-width: 100%;

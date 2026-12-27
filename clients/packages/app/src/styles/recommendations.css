@@ -542,8 +542,10 @@ button.comma-recommendation-task-card {
   padding: var(--spacing-xxs);
 }
 
-[data-theme="Dark mode"] .comma-recommendations-empty-logos > * {
-  background: var(--color-bg-tertiary);
+.comma-recommendations-empty-logos > * {
+  @variant dark {
+    background: var(--color-bg-tertiary);
+  }
 }
 
 /* Not `* + *`: a sibling combinator over universal compounds makes Chromium
@@ -558,10 +560,10 @@ button.comma-recommendation-task-card {
   color: var(--color-alpha-black-90);
 }
 
-[data-theme="Dark mode"]
-  .comma-recommendations-empty-logos
-  svg[data-provider-logo="github"] {
-  color: var(--color-alpha-white-90);
+.comma-recommendations-empty-logos svg[data-provider-logo="github"] {
+  @variant dark {
+    color: var(--color-alpha-white-90);
+  }
 }
 
 .comma-recommendations-empty-copy {

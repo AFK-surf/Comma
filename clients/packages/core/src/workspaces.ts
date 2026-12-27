@@ -67,18 +67,21 @@ const TERMINAL = new Set([401, 403, 404]);
 const desktopFlagPatch = z.union([
   z.strictObject({ proactivity_enabled: z.boolean() }),
   z.strictObject({ point_to_ask_enabled: z.boolean() }),
+  z.strictObject({ home_spaces_enabled: z.boolean() }),
 ]);
 
 const desktopFlagsResponse = z.object({
   ok: z.literal(true),
   proactivity_enabled: z.boolean(),
   point_to_ask_enabled: z.boolean(),
+  home_spaces_enabled: z.boolean().optional(),
 });
 
 const workspacesPageSchema = pageSchema(workspaceSchema).extend({
   can_create_team_workspace: z.boolean().optional().catch(undefined),
   proactivity_enabled: z.boolean().optional().catch(undefined),
   point_to_ask_enabled: z.boolean().optional().catch(undefined),
+  home_spaces_enabled: z.boolean().optional().catch(undefined),
 });
 
 /** Whether a workspace can have plugins and the onboarding's calls: ready (or from before workspaces had a status). */
@@ -164,6 +167,7 @@ export class Workspaces {
   #desktopFlagsRevision = 0;
   #proactivityFor: Account | null = null;
   #pointToAskFor: Account | null = null;
+  #homeSpacesFor: Account | null = null;
   /** A switch (`workspace.select`) under way: the workspace it goes to, and what reads that workspace meanwhile. */
   #switching: { workspace: string; watches: Watch[] } | null = null;
 
@@ -275,6 +279,7 @@ export class Workspaces {
         this.#accountKey = key;
         this.#pointToAskFor = null;
         this.#proactivityFor = null;
+        this.#homeSpacesFor = null;
         this.#endSwitch();
         this.#listFailure = null;
         this.#bootstrap = { status: "preparing" };
@@ -498,14 +503,21 @@ export class Workspaces {
     flags: {
       proactivity_enabled?: boolean | undefined;
       point_to_ask_enabled?: boolean | undefined;
+      home_spaces_enabled?: boolean | undefined;
     }
   ): boolean {
     const proactivity = flags.proactivity_enabled === true ? account : null;
     const pointToAsk = flags.point_to_ask_enabled === true ? account : null;
-    if (this.#proactivityFor === proactivity && this.#pointToAskFor === pointToAsk)
+    const homeSpaces = flags.home_spaces_enabled === true ? account : null;
+    if (
+      this.#proactivityFor === proactivity &&
+      this.#pointToAskFor === pointToAsk &&
+      this.#homeSpacesFor === homeSpaces
+    )
       return false;
     this.#proactivityFor = proactivity;
     this.#pointToAskFor = pointToAsk;
+    this.#homeSpacesFor = homeSpaces;
     return true;
   }
 
@@ -535,6 +547,7 @@ export class Workspaces {
       ...(this.#proactivityFor === account
         ? { proactivityEnabled: true as const }
         : {}),
+      ...(this.#homeSpacesFor === account ? { homeSpacesEnabled: true as const } : {}),
       ...(lost ? { lost } : {}),
     };
   }

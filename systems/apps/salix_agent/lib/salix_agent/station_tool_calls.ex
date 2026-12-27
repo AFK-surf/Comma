@@ -92,7 +92,7 @@ defmodule SalixAgent.StationToolCalls do
 
       %{
         "name" => name,
-        "description" => description(entry),
+        "description" => description(entry, ctx),
         "input_schema" => ToolDisclosure.entry_schema(entry) || %{}
       }
     end)
@@ -102,7 +102,10 @@ defmodule SalixAgent.StationToolCalls do
   # appended to its summary for this Group (`ToolDisclosure`: the authorized
   # target Groups of `group.search_conversations`, an Inspector policy), so the
   # station's agent reads what a round in Salix reads.
-  defp description(%{"name" => name} = entry) do
+  defp description(%{"name" => "ui.create"}, ctx),
+    do: SalixAgent.Tools.DynamicUI.description(SalixAgent.HomeSpaces.enabled?(ctx))
+
+  defp description(%{"name" => name} = entry, _ctx) do
     summary = to_string(entry["summary"] || "")
 
     case Tools.find_entry(name) do

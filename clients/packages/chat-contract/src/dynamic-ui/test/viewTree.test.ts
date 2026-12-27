@@ -4,16 +4,40 @@ import {
   chartDomain,
   chartTicks,
   checkViewBudget,
+  emphasisRuns,
   evaluateNumericExpr,
   evaluateWhen,
+  figureSize,
+  facePile,
+  figureWords,
+  partTone,
+  rowMarks,
+  formatFigure,
   formatFiniteNumber,
+  gaugePath,
+  gaugeTall,
   interpolateTemplate,
   isDeclarativeViewPayload,
   isSafeHttpsUrl,
+  levelFigures,
+  liesUnderWords,
+  microChart,
   resolveNumericValue,
+  restoreState,
   sanitizeState,
+  segmentShares,
+  showsAction,
+  stacksValues,
+  textLines,
+  tileParts,
+  type ViewNode,
   type ViewState,
 } from "../viewTree";
+
+const marks = (item: Parameters<typeof rowMarks>[0], marker?: "bar" | "number") => {
+  const { lead, numbered, endStatus, endFaces } = rowMarks(item, marker);
+  return [lead, numbered, endStatus, endFaces];
+};
 
 describe("dynamic-ui viewTree expression & action engine", () => {
   it("evaluates bounded arithmetic expressions and strips IEEE-754 dust", () => {
@@ -174,5 +198,274 @@ describe("dynamic-ui viewTree expression & action engine", () => {
     expect(Object.keys(state)).toEqual(["a", "b", "bagel_count"]);
     expect(evaluateNumericExpr("a-b", state)).toBe(3);
     expect(interpolateTemplate("{bagel_count * 75}", state)).toBe("525");
+  });
+
+  it("reads $size as where the view is drawn, and as a chat message unless told", () => {
+    expect(evaluateWhen("$size=large", {}, "large")).toBe(true);
+    expect(evaluateWhen("$size = large | expanded", {}, "expanded")).toBe(true);
+    expect(evaluateWhen("$size=large|expanded", {}, "regular")).toBe(false);
+    expect(evaluateWhen("$size!=regular|large", {}, "large")).toBe(false);
+    expect(evaluateWhen("$size!=regular", {}, "large")).toBe(true);
+    expect(evaluateWhen("$size=chat", {})).toBe(true);
+    // State can never stand for the size.
+    expect(evaluateWhen("$size=regular", { $size: "regular" }, "large")).toBe(false);
+  });
+
+  it("puts the whole state into a request as lines, and opens a workspace only from a tile", () => {
+    const state = { choice: "a", sure: 3, note: null, done: true };
+    expect(applyViewAction({ request: "Save {choice}\n{$state}" }, state).request).toBe(
+      "Save a\nchoice: a\nsure: 3\nnote: \ndone: true"
+    );
+    expect(applyViewAction({ expand: true }, state)).toEqual({
+      nextState: state,
+      stateChanged: false,
+      expand: true,
+    });
+    expect(showsAction({ expand: true }, "regular")).toBe(true);
+    expect(showsAction({ expand: true }, "expanded")).toBe(false);
+    expect(showsAction({ expand: true }, "chat")).toBe(false);
+    expect(showsAction({ request: "Go" }, "chat")).toBe(true);
+  });
+
+  it("keeps answers across a new version unless their key now holds another type", () => {
+    expect(
+      restoreState(
+        { choice: "", sure: 3, seen: false, extra: null },
+        { choice: "b", sure: "high", seen: true, extra: "kept", gone: 1 }
+      )
+    ).toEqual({ choice: "b", sure: 3, seen: true, extra: "kept", gone: 1 });
+  });
+
+  it("limits a text's lines by its author, else by the tile", () => {
+    expect(textLines(undefined, "regular")).toBe(2);
+    expect(textLines(undefined, "large")).toBe(3);
+    expect(textLines(undefined, "chat")).toBeUndefined();
+    expect(textLines(1, "chat")).toBe(1);
+    expect(textLines(9, "large")).toBe(6);
+  });
+
+  it("cuts a sentence at its emphasised phrases, the longest first", () => {
+    expect(emphasisRuns("v2 beat v2.1 today", ["v2", "v2.1"])).toEqual([
+      { text: "v2", strong: true },
+      { text: " beat ", strong: false },
+      { text: "v2.1", strong: true },
+      { text: " today", strong: false },
+    ]);
+    expect(emphasisRuns("仓库 16 分钟前更新", ["16 分钟前"])).toEqual([
+      { text: "仓库 ", strong: false },
+      { text: "16 分钟前", strong: true },
+      { text: "更新", strong: false },
+    ]);
+    expect(emphasisRuns("plain", [""])).toEqual([{ text: "plain", strong: false }]);
+  });
+
+  it("says a figure as it is read: its sign first, thousands apart, a year whole", () => {
+    expect(figureWords(72000, "$")).toEqual({ value: "$72,000", unit: "" });
+    expect(figureWords(-1200, "€")).toEqual({ value: "-€1,200", unit: "" });
+    expect(figureWords("~86,500", "$")).toEqual({ value: "~$86,500", unit: "" });
+    expect(figureWords(7500, "orders")).toEqual({ value: "7,500", unit: "orders" });
+    expect(figureWords("20–25", "%")).toEqual({ value: "20–25%", unit: "" });
+    expect(figureWords(2026, "")).toEqual({ value: "2026", unit: "" });
+    expect(figureWords(2026, "年")).toEqual({ value: "2026", unit: "年" });
+    // One sign, and none on words.
+    expect(figureWords("$1,200", "$")).toEqual({ value: "$1,200", unit: "" });
+    expect(figureWords("82%", "%")).toEqual({ value: "82%", unit: "" });
+    for (const word of ["N/A", "—"])
+      for (const unit of ["$", "%"])
+        expect(figureWords(word, unit)).toEqual({ value: word, unit: "" });
+    expect(formatFigure(156278.5)).toBe("156,278.5");
+  });
+
+  it("leads a row with one mark and ends it with the others", () => {
+    const [status, lone, two] = ["done", ["Lin"], ["Lin", "Mei"]] as const;
+    expect(marks({ icon: "github", status, people: [...lone] })).toEqual([
+      "icon",
+      false,
+      true,
+      true,
+    ]);
+    expect(marks({ status, people: [...two], tone: "error" })).toEqual([
+      "status",
+      false,
+      false,
+      true,
+    ]);
+    expect(marks({ people: [...lone], tone: "info" })[0]).toBe("face");
+    expect(marks({ people: [...two], tone: "info" })).toEqual([
+      "dot",
+      false,
+      false,
+      true,
+    ]);
+    // Beside a bar or a number no face leads; a status takes the number's place.
+    expect(marks({ status, people: [...lone] }, "bar")).toEqual([
+      undefined,
+      false,
+      true,
+      true,
+    ]);
+    expect(marks({}, "number")).toEqual([undefined, true, false, false]);
+    expect(marks({ status }, "number").slice(0, 2)).toEqual(["status", false]);
+  });
+
+  it("takes a part's own tone before its status's, and counts the faces left over", () => {
+    expect(partTone({ status: "failed" })).toBe("error");
+    expect(partTone({ status: "failed", tone: "warning" })).toBe("warning");
+    expect(facePile(["A", "B", "C"])).toEqual({ shown: ["A", "B", "C"], more: 0 });
+    expect(facePile(["A", "B", "C", "D"])).toEqual({ shown: ["A", "B"], more: 2 });
+  });
+
+  it("sets a figure as large as its room lets it stand on one line", () => {
+    expect(figureSize("11°", "", 122, 36)).toBe(36);
+    const long = figureSize("¥156,300", "", 122, 36);
+    expect(long).toBeLessThan(36);
+    expect(figureSize("¥156,300", "", 288, 36)).toBe(36);
+    // The type never passes what its place allows, and never leaves the steps.
+    expect(figureSize("4", "", 288, 24)).toBe(24);
+    expect(figureSize("a sentence that no tile has room for", "", 122, 36)).toBe(15);
+  });
+
+  it("draws a micro chart from its marked point and its bars' own starts", () => {
+    const labels = ["a", "b", "c"];
+    const line = microChart(
+      { type: "chart", chart: "line", labels, values: [10, 30, 20], highlight: "b" },
+      "regular"
+    );
+    expect(line.mark).toBe(1);
+    expect(line.series).toEqual([[0, 1, 0.5]]);
+    // Without a named point a line's latest and a bar chart's highest matter.
+    expect(
+      microChart({ type: "chart", chart: "line", labels, values: [1, 3, 2] }, "large")
+        .mark
+    ).toBe(2);
+    const bars = microChart(
+      { type: "chart", chart: "bar", labels, values: [1, 4, 2] },
+      "large"
+    );
+    expect(bars.mark).toBe(1);
+    expect(bars.series).toEqual([[0.25, 1, 0.5]]);
+    const ranges = microChart(
+      { type: "chart", chart: "bar", labels, from: [0, 5, 2], values: [5, 10, 4] },
+      "large"
+    );
+    expect(ranges.starts).toEqual([0, 0.5, 0.2]);
+    expect(ranges.series).toEqual([[0.5, 1, 0.4]]);
+    // Bars against a goal do not pick a winner.
+    expect(
+      microChart(
+        { type: "chart", chart: "bar", labels, values: [1, 4, 2], max: 8 },
+        "large"
+      )
+    ).toMatchObject({ mark: -1, series: [[0.125, 0.5, 0.25]] });
+  });
+
+  it("names every bar only where the names fit the room the chart stands in", () => {
+    const labels = ["12/21", "12/22", "12/23", "12/24", "12/25"];
+    const every = (room?: number) =>
+      microChart(
+        { type: "chart", chart: "bar", labels, values: [1, 4, 2, 3, 5] },
+        "large",
+        room
+      ).every;
+    expect(every()).toBe(true);
+    expect(every(136)).toBe(false);
+  });
+
+  it("lays a stack that fills a tile out part by part", () => {
+    const [one, two]: ViewNode[] = [
+      { type: "text", text: "one" },
+      { type: "text", text: "two", when: "$size=large" },
+    ];
+    const only = (extra: object): ViewNode[] => [
+      { type: "stack", children: [one!, two!], when: "$size!=expanded", ...extra },
+      { type: "text", text: "opened", when: "$size=expanded" },
+    ];
+    expect(tileParts(only({}), "large")).toEqual([one, two]);
+    // An author's alignment stays, and a part keeps its own condition.
+    expect(tileParts(only({ align: "center" }), "large")).toMatchObject([
+      { align: "center", children: [one] },
+      { align: "center", children: [two], when: "$size=large" },
+    ]);
+    // One the state may hide is a part of its own.
+    const hidden = only({ when: "open" });
+    expect(tileParts(hidden, "large")).toBe(hidden);
+  });
+
+  it("sets figures on one line only where nothing else stands in their row", () => {
+    const figure: ViewNode = { type: "metric", label: "Commits", value: 3 };
+    const chart: ViewNode = {
+      type: "chart",
+      chart: "line",
+      labels: ["a"],
+      values: [1],
+    };
+    const captioned: ViewNode = { ...figure, caption: "today" };
+    expect(levelFigures([figure, figure], () => true)).toBe(true);
+    expect(levelFigures([figure, chart], () => true)).toBe(false);
+    expect(levelFigures([figure, chart], (node) => node !== chart)).toBe(true);
+    expect(levelFigures([figure, captioned], () => true)).toBe(false);
+  });
+
+  it("shares a bar out and leaves the rest of its whole empty", () => {
+    const parts = [
+      { label: "a", value: 5 },
+      { label: "b", value: 2 },
+    ];
+    expect(segmentShares(parts, 10)).toEqual({ shares: [0.5, 0.2], rest: 0.3 });
+    expect(segmentShares(parts).rest).toBe(0);
+    // Parts past the whole fill it; nothing at all leaves it empty.
+    expect(segmentShares(parts, 5).shares.reduce((a, b) => a + b)).toBeCloseTo(1);
+    expect(segmentShares([{ label: "a", value: 0 }]).rest).toBe(1);
+  });
+
+  it("runs a gauge from its start to its value", () => {
+    // A half round of 100 with a stroke of 10: from the left foot over the top.
+    const half = gaugePath("arc", 100, 10, 0.5).end;
+    expect(half[0]).toBeCloseTo(50);
+    expect(half[1]).toBeCloseTo(5);
+    const past = gaugePath("arc", 100, 10, 3).end;
+    expect(past[0]).toBeCloseTo(95);
+    expect(past[1]).toBeCloseTo(50);
+    const ring = gaugePath("ring", 100, 10, 0.5).end;
+    expect(ring[0]).toBeCloseTo(50);
+    expect(ring[1]).toBeCloseTo(5);
+  });
+
+  it("keeps a line for a gauge's ends under its tips, whatever its size", () => {
+    for (const [d, w] of [
+      [64, 7],
+      [92, 10],
+      [128, 12],
+    ] as const) {
+      const tips = gaugePath("ring", d, w, 1).end[1] + w / 2;
+      expect(gaugeTall("ring", d, w, true) - tips).toBeGreaterThanOrEqual(16);
+    }
+    // A tile has no more room for a ring with its ends than for one without.
+    expect(gaugeTall("ring", 92, 10, true)).toBeLessThanOrEqual(96);
+  });
+
+  it("puts a value under its label once one of them is a sentence", () => {
+    expect(stacksValues([{ label: "Flour", value: "200 g" }])).toBe(false);
+    expect(
+      stacksValues([
+        { label: "Flour", value: "200 g" },
+        { label: "Then", value: "Walk the lantern-lit lane, then eat near the river." },
+      ])
+    ).toBe(true);
+  });
+
+  it("keeps a filled shape from hiding the words on it", () => {
+    const box = {
+      type: "rect",
+      x: 0,
+      y: 0,
+      width: 40,
+      height: 20,
+      fill: true,
+    } as const;
+    const words = { type: "text", x: 20, y: 12, text: "Pump" } as const;
+    expect(liesUnderWords(box, [box, words])).toBe(true);
+    expect(liesUnderWords(box, [box, { ...words, x: 60 }])).toBe(false);
+    expect(liesUnderWords({ ...box, fill: false }, [box, words])).toBe(false);
   });
 });

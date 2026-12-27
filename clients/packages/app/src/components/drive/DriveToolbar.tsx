@@ -102,17 +102,20 @@ function DriveFilterPanel({
  * filtered whenever either policy is off its default, so a pinned origin or a
  * strict read is never silently in force.
  */
-function DriveFilterMenu({
+export function DriveFilterMenu({
   devices,
   onSelectDevice,
   onSelectVersionPolicy,
   originDeviceId,
+  trailing = false,
   versionPolicy,
 }: {
   devices: readonly DriveDevice[];
   onSelectDevice: (deviceId: string) => void;
   onSelectVersionPolicy: (policy: DriveVersionPolicy) => void;
   originDeviceId: string;
+  /** At the row's end, beside the file buttons: drawn as one of them, its menu opening inward. */
+  trailing?: boolean;
   versionPolicy: DriveVersionPolicy;
 }) {
   const messages = useCommaMessages();
@@ -133,19 +136,23 @@ function DriveFilterMenu({
     <MenuTrigger>
       <AriaButton
         aria-label={messages.drive_filters()}
-        className={cx(
-          taskToolbarIconButtonClassName,
-          isFiltered && "bg-tertiary text-primary"
-        )}
+        className={
+          trailing
+            ? cx(driveSecondaryButton, "size-7 p-0! data-[filtered=true]:bg-tertiary")
+            : cx(
+                taskToolbarIconButtonClassName,
+                isFiltered && "bg-tertiary text-primary"
+              )
+        }
         data-filtered={isFiltered ? "true" : "false"}
         data-testid="drive-filter-trigger"
       >
-        <Filter2Icon />
+        <Filter2Icon {...(trailing ? { className: "size-4 text-quaternary" } : {})} />
       </AriaButton>
       <MenuPopover
         closeSubmenusOnPointerLeave
         offset={spacing.xs}
-        placement="bottom start"
+        placement={trailing ? "bottom end" : "bottom start"}
       >
         <Menu
           aria-label={messages.drive_filters()}
@@ -261,8 +268,6 @@ export function DriveToolbar({
   versionPolicy: DriveVersionPolicy;
   writable: boolean;
 }) {
-  const messages = useCommaMessages();
-
   return (
     <div className={cx("flex min-w-0 items-center justify-between gap-md", className)}>
       <div className="flex min-w-0 items-center gap-md">
@@ -288,52 +293,80 @@ export function DriveToolbar({
         ) : null}
       </div>
       <div className="flex shrink-0 items-center gap-md">
-        <button
-          className={cx(toolbarSecondaryButton, "pl-md pr-lg")}
-          data-testid="drive-transfer-toggle"
-          onClick={onToggleTransfers}
-          ref={transferToggleRef}
-          type="button"
-        >
-          <ArrowTopBottomIcon aria-hidden className="size-4 text-quaternary" />
-          <span className="px-xxs whitespace-nowrap">
-            {messages.drive_toolbar_transfer()}
-          </span>
-        </button>
-        {/* Add files is a small menu: a folder brings its whole tree along,
-            files land in the folder the list is showing. */}
-        <MenuTrigger>
-          <AriaButton
-            className={cx(toolbarPrimaryButton, "pe-sm")}
-            data-testid="drive-add-files"
-            isDisabled={!writable}
-          >
-            <span className="px-xxs whitespace-nowrap">
-              {messages.drive_toolbar_add_files()}
-            </span>
-            <ChevronDownSmallIcon aria-hidden className="size-4 text-current" />
-          </AriaButton>
-          <MenuPopover
-            className="min-w-52 motion-reduce:animate-none"
-            placement="bottom end"
-          >
-            <Menu
-              aria-label={messages.drive_toolbar_add_files()}
-              onAction={(key) => {
-                if (key === "upload-folder") onUploadFolder();
-                else onUploadFiles();
-              }}
-            >
-              <MenuItem icon={<FolderUploadIcon />} id="upload-folder">
-                {messages.drive_add_menu_upload_folder()}
-              </MenuItem>
-              <MenuItem icon={<CloudUploadIcon />} id="upload-files">
-                {messages.drive_add_menu_upload_files()}
-              </MenuItem>
-            </Menu>
-          </MenuPopover>
-        </MenuTrigger>
+        <DriveFileActions
+          onToggleTransfers={onToggleTransfers}
+          onUploadFiles={onUploadFiles}
+          onUploadFolder={onUploadFolder}
+          transferToggleRef={transferToggleRef}
+          writable={writable}
+        />
       </div>
     </div>
+  );
+}
+
+/** What moves files in and out of the folder the list shows. */
+export function DriveFileActions({
+  onToggleTransfers,
+  onUploadFiles,
+  onUploadFolder,
+  transferToggleRef,
+  writable,
+}: {
+  onToggleTransfers: () => void;
+  onUploadFiles: () => void;
+  onUploadFolder: () => void;
+  transferToggleRef?: Ref<HTMLButtonElement> | undefined;
+  writable: boolean;
+}) {
+  const messages = useCommaMessages();
+  return (
+    <>
+      <button
+        className={cx(toolbarSecondaryButton, "pl-md pr-lg")}
+        data-testid="drive-transfer-toggle"
+        onClick={onToggleTransfers}
+        ref={transferToggleRef}
+        type="button"
+      >
+        <ArrowTopBottomIcon aria-hidden className="size-4 text-quaternary" />
+        <span className="px-xxs whitespace-nowrap">
+          {messages.drive_toolbar_transfer()}
+        </span>
+      </button>
+      {/* Add files is a small menu: a folder brings its whole tree along,
+          files land in the folder the list is showing. */}
+      <MenuTrigger>
+        <AriaButton
+          className={cx(toolbarPrimaryButton, "pe-sm")}
+          data-testid="drive-add-files"
+          isDisabled={!writable}
+        >
+          <span className="px-xxs whitespace-nowrap">
+            {messages.drive_toolbar_add_files()}
+          </span>
+          <ChevronDownSmallIcon aria-hidden className="size-4 text-current" />
+        </AriaButton>
+        <MenuPopover
+          className="min-w-52 motion-reduce:animate-none"
+          placement="bottom end"
+        >
+          <Menu
+            aria-label={messages.drive_toolbar_add_files()}
+            onAction={(key) => {
+              if (key === "upload-folder") onUploadFolder();
+              else onUploadFiles();
+            }}
+          >
+            <MenuItem icon={<FolderUploadIcon />} id="upload-folder">
+              {messages.drive_add_menu_upload_folder()}
+            </MenuItem>
+            <MenuItem icon={<CloudUploadIcon />} id="upload-files">
+              {messages.drive_add_menu_upload_files()}
+            </MenuItem>
+          </Menu>
+        </MenuPopover>
+      </MenuTrigger>
+    </>
   );
 }

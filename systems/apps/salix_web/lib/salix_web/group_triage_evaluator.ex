@@ -172,6 +172,7 @@ defmodule SalixWeb.GroupTriageEvaluator do
       ONLY when "messages" explicitly states a durable team fact or decision
       worth recording into shared Swarm knowledge. Each item must have:
       {"kind":"project_fact"|"decision","subject":"...","value":"<= 200 chars concise summary","confidence":"explicit"|"inferred","source_message_ids":["<id from messages>"]}.
+      Use "decision" ONLY for lasting team working rules/norms (keep subject+value telegraphic, ideally <=240 UTF-8 bytes); put single-project/platform/UI choices, repo kickoffs, and PR/ticket progress in "project_fact".
       Discussion or transient chatter alone is not durable knowledge; omit
       "context_candidates" when nothing durable was stated.
 

@@ -1,6 +1,6 @@
 // The shell's geometry (packages/app/src/components/shellGeometry.ts, the left rail's width from LeftRail.tsx, the
-// right sidebar's from RightSidebar.tsx, the window bar's from WindowBar.tsx / window-chrome.css): the hard widths
-// where Home's rails fold (no hysteresis), the Chat Sidebar's bounds, whether the rail keeps its column, and the rail
+// right sidebar's from RightSidebar.tsx, the window bar's from WindowBar.tsx / window-chrome.css): the hard width
+// where Home's thread leaves the chat's side, the Chat Sidebar's bounds, whether the rail keeps its column, and the rail
 // fold's spring (railFoldSpring.ts over @comma/ui/motion, motionRailFold 275 / 30).
 
 import "comma_tokens"
@@ -48,11 +48,11 @@ pub let home_layout_gutter : Double = 16.0
 pub let home_content_min_width : Double = home_chat_min_width + home_layout_gutter * 2.0
 
 ///|
-/// shellGeometry.ts commaHomeRailMinWidth.
+/// shellGeometry.ts commaHomeRailMinWidth (legacy shell, when home_spaces_enabled is false).
 pub let home_rail_min_width : Double = 240.0
 
 ///|
-/// shellGeometry.ts commaHomeGreetPreferredMinWidth.
+/// shellGeometry.ts commaHomeGreetPreferredMinWidth (legacy shell).
 pub let home_greet_preferred_min_width : Double = 300.0
 
 ///|
@@ -60,23 +60,23 @@ pub let home_greet_preferred_min_width : Double = 300.0
 pub let home_tasks_preferred_width : Double = 300.0
 
 ///|
-/// shellGeometry.ts commaHomeGreetFoldWidth: below it no rail fits beside the chat (681).
+/// shellGeometry.ts commaHomeGreetFoldWidth: below it no rail fits beside the chat (681, legacy shell).
 pub let home_greet_fold_width : Double = home_content_min_width + home_rail_min_width + home_layout_gutter
 
 ///|
-/// shellGeometry.ts commaHomeTasksFoldWidth: below it only one rail fits (997).
+/// shellGeometry.ts commaHomeTasksFoldWidth: below it only one rail fits (997, legacy shell).
 pub let home_tasks_fold_width : Double = home_greet_fold_width + home_greet_preferred_min_width + home_layout_gutter
 
 ///|
-/// shellGeometry.ts commaInboxConversationRailWidth.
+/// shellGeometry.ts commaInboxConversationRailWidth (legacy shell).
 pub let inbox_conversation_rail_width : Double = 320.0
 
 ///|
-/// shellGeometry.ts commaDriveSpaceRailWidth.
+/// shellGeometry.ts commaDriveSpaceRailWidth (legacy shell).
 pub let drive_space_rail_width : Double = 320.0
 
 ///|
-/// Which of Home's rails are out of the layout (true: folded).
+/// Which of Home's rails are out of the layout (true: folded; legacy shell).
 #derive(Eq)
 pub struct RailFolds {
   greet : Bool
@@ -84,7 +84,7 @@ pub struct RailFolds {
 }
 
 ///|
-/// Both rails in (commaHomeRailFoldsOpen).
+/// Both rails in (commaHomeRailFoldsOpen, legacy shell).
 pub let rail_folds_open : RailFolds = RailFolds::{ greet: false, tasks: false }
 
 ///|
@@ -97,13 +97,18 @@ pub fn merge_rail_folds(folds : RailFolds, collapsed : RailFolds) -> RailFolds {
 }
 
 ///|
-/// shellGeometry.ts commaHomeThreadSidebarWidth: Home's Router thread sidebar rides the trailing rail at this width
-/// when the route can hold it.
+/// shellGeometry.ts commaHomeThreadSidebarWidth: Home's Router thread stands beside the chat at this width when the
+/// canvas can hold it.
 pub let home_thread_sidebar_width : Double = 380.0
 
 ///|
-/// shellGeometry.ts commaHomeThreadSidebarMinWidth: the narrowest a reader may drag Home's thread (the right sidebar's,
-/// the Inbox's and Drive's floor).
+/// shellGeometry.ts commaHomeThreadCanvasWidth: the narrowest canvas that holds the chat and a thread beside it. A route
+/// that has not even this shows the thread over the chat.
+pub let home_thread_canvas_width : Double = home_content_min_width + home_layout_gutter + home_thread_sidebar_width
+
+///|
+/// shellGeometry.ts commaHomeThreadSidebarMinWidth: the narrowest a reader may drag Home's thread (the right
+/// sidebar's floor).
 pub let home_thread_sidebar_min_width : Double = chat_sidebar_min_width
 
 ///|
@@ -130,10 +135,17 @@ pub fn clamp_home_thread_width(width : Double, max_width : Double) -> Double {
 }
 
 ///|
-/// shellGeometry.ts commaHomeThreadDockMaxWidth: the widest Home's thread may get beside the chat as the layout lays the
+/// shellGeometry.ts commaHomeThreadDockMaxWidth: the widest Home's thread may get beside the chat in a canvas
+/// `canvas` wide: the chat keeps its 393 floor and both gutters.
+pub fn home_thread_dock_max_width(canvas : Double) -> Double {
+  clamp_home_thread_width((canvas - home_content_min_width - home_layout_gutter).floor(), home_thread_sidebar_max_width)
+}
+
+///|
+/// Legacy shell commaHomeThreadDockMaxWidth: the widest Home's thread may get beside the chat as the layout lays the
 /// trailing rail out: the chat keeps its 393 floor and both gutters, and an open Greeting (`greet_width`, its preferred
 /// width; None while it is out of the layout) keeps its column.
-pub fn home_thread_dock_max_width(route_width : Double, greet_width : Option[Double]) -> Double {
+pub fn legacy_home_thread_dock_max_width(route_width : Double, greet_width : Option[Double]) -> Double {
   let fold_inset = home_content_min_width + home_layout_gutter
   let greet_track = match greet_width {
     Some(g) => {
@@ -183,9 +195,8 @@ pub fn normalize_home_thread_width(raw : String) -> Double {
 }
 
 ///|
-/// resolveHomeRailFolds: each rail folds exactly at the route width where it can no longer hold its 240 floor beside
-/// the chat column's, and comes back the moment it fits (no hysteresis). `tasks_first` (the Chat Sidebar open): Tasks
-/// keeps its column and Greeting yields first. `previous` comes back itself when nothing changed.
+/// resolveHomeRailFolds (legacy shell): each rail folds exactly at the route width where it can no longer hold its 240
+/// floor beside the chat column's, and comes back the moment it fits (no hysteresis).
 pub fn resolve_rail_folds(
   previous : RailFolds,
   route_width : Double,
@@ -213,12 +224,7 @@ pub fn resolve_rail_folds(
 }
 
 ///|
-/// resolveHomeRailFolds as bc46b027b2 has it, while Home's Router thread is its trailing rail (Router threads on): each
-/// rail folds exactly at the route width where it can no longer hold its floor beside the
-/// chat column's, and comes back the moment it fits (no hysteresis). `tasks_first` (the Chat Sidebar open, or Home's
-/// thread the trailing rail): the trailing rail keeps its column and Greeting yields first. `tasks_min_width`: the
-/// narrowest the trailing rail may get beside the chat (a Tasks rail 240; Home's thread holds its 380 or leaves the
-/// layout as a drawer over the chat, taking no room from Greeting). `previous` comes back itself when nothing changed.
+/// resolveHomeRailFolds while Home's Router thread is its trailing rail (legacy shell).
 pub fn resolve_thread_rail_folds(
   previous : RailFolds,
   route_width : Double,
@@ -245,7 +251,7 @@ pub fn resolve_thread_rail_folds(
 }
 
 ///|
-/// commaHomeGreetMaxWidth: the widest Greeting a drag may reach, the chat keeping its 393 beside Tasks as it rests.
+/// commaHomeGreetMaxWidth (legacy shell): the widest Greeting a drag may reach, the chat keeping its 393 beside Tasks.
 pub fn greet_max_width(route_width : Double, greet_width : Double, tasks_shut : Bool, tasks_width : Double, tasks_clearance : Double) -> Double {
   let spare = route_width - home_content_min_width - home_layout_gutter
   let want = if tasks_shut {

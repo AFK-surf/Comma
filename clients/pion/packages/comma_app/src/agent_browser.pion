@@ -67,6 +67,7 @@ pub fn agent_browser_trigger_node(parent : view::View, m : comma_app_state::AppM
     }
     let _ = plain_button(slot, fn() { msg("chat_browser_open") }, fn() {
       m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
+      shown_in_main_window(slot)
     }, fn(b : view::View) {
       let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
       let _ = b

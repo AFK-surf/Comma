@@ -157,6 +157,14 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
     instant.set(true)
     open.set(false)
   }
+  // (what it says as it goes is what it said while it stood: a press that closes it may be what changes the name)
+  let last_said : signals::Ref[String] = signals::ref_new("")
+  let said = fn() -> String {
+    if open.get() {
+      last_said.v = label()
+    }
+    last_said.v
+  }
   let holder_mounted : signals::Ref[Bool] = signals::ref_new(false)
   let ensure_holder = fn() {
     if holder_mounted.v {
@@ -164,6 +172,8 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
     }
     holder_mounted.v = true
     signals::untracked(fn() {
+      // (a surface of its own over what it is opened from: off the chrome's ink, as light or dark as it)
+      let back_in = leave_chrome()
       let h = layer.holder(anchor)
       escape_closes(h, fn() { open.get() }, fn() {
         forget()
@@ -174,8 +184,9 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
         let at = match beside { Some(b) => b; None => anchor }
         let _ = t.beside(at.id(), side=side, along=view::Along::Middle, offset=gap, padding=comma_tokens::space_md, piece?=beside_piece)
         let keys = match shortcut_by { Some(f) => f(); None => shortcut }
-        tooltip_bubble(t, e, label, shortcut=keys, supporting=supporting, more_rows=more_rows, instant_open=fn() { instant.get() && open.get() }, instant_close=fn() { instant.get() && !open.get() })
+        tooltip_bubble(t, e, said, shortcut=keys, supporting=supporting, more_rows=more_rows, instant_open=fn() { instant.get() && open.get() }, instant_close=fn() { instant.get() && !open.get() })
       })
+      back_in()
     })
   }
   let open_now = fn(no_motion : Bool) {
@@ -292,12 +303,15 @@ pub fn pointer_tip_node(layer : Layer, anchor : view::View, label : () -> String
     }
     holder_mounted.v = true
     signals::untracked(fn() {
+      // (a surface of its own over what it is opened from: off the chrome's ink, as light or dark as it)
+      let back_in = leave_chrome()
       let h = layer.holder(anchor)
       h.show(fn() { open.get() }, fn(t : view::View) -> Unit {
         let e = opening(t, fn() { open.get() }, comma_tokens::ms_tooltip_enter, comma_tokens::ms_tooltip_exit)
         let _ = t.beside(anchor.id(), side=view::Side::Left, along=view::Along::Middle, offset=14.0, padding=comma_tokens::space_md, at_pointer=true)
         tooltip_bubble(t, e, label)
       })
+      back_in()
     })
   }
   anchor.reacts(fn() { (ui::pointing() == ui::Pointing::Mouse && anchor.pointed(), anchor.pressed()) }, fn(w : (Bool, Bool)) -> Unit {
@@ -1017,6 +1031,8 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
       }
     }
   }
+  // (a surface of its own over what it is opened from: off the chrome's ink, as light or dark as it)
+  let back_in = leave_chrome()
   let h = layer.holder(anchor)
   let subs : Array[SubmenuGroup] = []
   h.reacts(fn() { open.get() }, fn(o : Bool) {
@@ -1130,6 +1146,7 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
       None => ()
     }
   })
+  back_in()
 }
 
 ///|
@@ -1160,6 +1177,8 @@ fn PopupWidth::px(self : PopupWidth) -> Double {
 /// over it).
 pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], body : (view::View) -> Unit, label~ : String = "Popup", width~ : PopupWidth = PopupWidth::PopupMd, ground_first~ : Bool = false, px? : Double, offset~ : Double = comma_tokens::space_md, menu_surface~ : Bool = false, shadow~ : () -> Array[comma_tokens::ShadowLayer] = fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) }, side~ : view::Side = view::Side::Bottom, along~ : view::Along = view::Along::Start) -> Unit {
   let close = fn() { cause(fn() { open.set(false) }) }
+  // (a surface of its own over what it is opened from: off the chrome's ink, as light or dark as it)
+  let back_in = leave_chrome()
   let h = layer.holder(anchor)
   escape_closes(h, fn() { open.get() }, close)
   h.show(fn() { open.get() }, fn(c : view::View) { closes_outside(c, close, close_label(label)) })
@@ -1183,6 +1202,7 @@ pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Boo
       body(inner)
     })
   })
+  back_in()
 }
 
 ///|
@@ -1239,6 +1259,8 @@ pub fn latched[T](open : () -> Bool, read : () -> T) -> () -> T {
 pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, description_more~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions? : (view::View) -> Unit, width~ : Double = comma_tokens::dialog_width_default, width_on_open? : () -> Double, dismissable~ : Bool = true, dismiss_while~ : () -> Bool = fn() { true }, owner? : view::View, close_button~ : Bool = false, close_label~ : () -> String = fn() { "Close dialog" }, enter_by? : () -> Option[(() -> Unit, () -> Bool)], escape_by? : () -> Option[() -> Unit], on_closed~ : () -> Unit = fn() { () }, compose? : (view::View) -> Unit) -> Unit {
   let close = fn() { if dismissable && signals::untracked(dismiss_while) { cause(fn() { open.set(false) }) } }
   let open_gen = signals::ref_new(0)
+  // (over the whole window: the app's own theme, whatever part of it asks)
+  let back_in = enter_app_theme()
   // (with an owner, in a box of the layer's own that lives with it (not a page's scoped holder: what the dialog opens
   // floats over it in the layer, as it always has); else in the layer itself, as long as the window)
   let host = match owner {
@@ -1403,6 +1425,7 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
       }
     })
   })
+  back_in()
 }
 
 // A dialog's Enter (Dialog.tsx useDialogEnterShortcut): the actions wearing the return keycap made in it, in the order

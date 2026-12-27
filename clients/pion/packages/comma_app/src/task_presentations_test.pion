@@ -1,0 +1,231 @@
+// P-734: the parts of the same messages chat receives from the bridge, exercised in the real thread.
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn multi_said() -> comma_app_state::Message {
+  let raw = UMT_MIA + " [Draft](comma:task/t-a) /computer-use [Check](comma:task/t-b) + [Send](comma:task/t-c)."
+  ctc_msg("cr-many", "", 0L, [
+    comma_app_state::Part::TaskMention("@Mia Chen ", "t-a", ""),
+    comma_app_state::Part::TaskMention(" /computer-use ", "t-b", ""),
+    comma_app_state::Part::TaskMention(" + ", "t-c", "."),
+    comma_app_state::Part::CopyBody(raw),
+  ])
+}
+
+fn multi_tasks() -> Array[comma_app_state::TaskItem] {
+  [acd_task("t-a", "Draft"), acd_task("t-b", "Check"), acd_task("t-c", "Send")]
+}
+
+test "P-734: three capsules, member and skill icons share one right-aligned bubble and wrap without overlapping" {
+  let m = mention_home()
+  let row = multi_said()
+  let tool = umt_glyph("WindowCursorIcon")
+  let t = umt_page(row, m)
+  for width in [640.0, 224.0] {
+    t.resize(width, 600.0)
+    t.run_for(300.0)
+    let bubbles = ctc_grounds(t, comma_ui::colors().bg_brand_solid)
+    debug_assert(bubbles.length() == 1 && (bubbles[0].x + bubbles[0].w - width).abs() < 0.5, "one right edge at \{width}: \{ctc_r(bubbles[0])}")
+    let b = bubbles[0]
+    let shown = "Mia Chen Draft Computer use Check + Send."
+    debug_assert(umt_text(t) == shown && message_shown_words(m, row) == shown, "all the words, once: \{umt_text(t)}")
+    debug_assert(umt_icons(t).length() == 2 && umt_icons(t)[0].x == t.run_rects("Mia Chen")[0].0, "member kept before the first capsule")
+    umt_icon_at(t, tool, "Computer use")
+    let chips : Array[(Double, Double, Double, Double)] = []
+    for label in ["Draft", "Check", "Send"] {
+      let rs = t.run_rects(label)
+      debug_assert(rs.length() == 1 && rs[0].2 > 0.0 && rs[0].3 > 0.0, "unbroken " + label)
+      let (x, y, w, h) = rs[0]
+      debug_assert(x >= b.x && x + w <= b.x + b.w && y >= b.y && y + h <= b.y + b.h, label + " inside its bubble")
+      for r in chips { debug_assert(ctc_rects_disjoint(x, y, w, h, r.0, r.1, r.2, r.3), "capsules do not overlap") }
+      for d in umt_icons(t) { debug_assert(ctc_rects_disjoint(x, y, w, h, d.x, d.y, d.w, d.h), "an icon clears every capsule") }
+      chips.push(rs[0])
+    }
+    if width == 224.0 { debug_assert(chips[2].1 > chips[0].1, "wrap at narrow width") }
+  }
+  debug_assert(message_copy_words(row) == UMT_MIA + " [Draft](comma:task/t-a) /computer-use [Check](comma:task/t-b) + [Send](comma:task/t-c).", "Copy preserves every target")
+  t.dispose()
+}
+
+test "P-734: each capsule in one user message opens its own hover card, menu and sidebar tab" {
+  for pair in [("Draft", "t-a"), ("Check", "t-b"), ("Send", "t-c")] {
+    let (label, id) = pair
+    let m = comma_app_state::AppModel::new(chat=[multi_said()], tasks=multi_tasks())
+    let (t, fx) = tmn_page(m)
+    let (left, top, w, h) = t.run_rects(label)[0]
+    let (x, y) = (left + w / 2.0, top + h / 2.0)
+    t.move_to(x, y)
+    t.run_for(300.0)
+    debug_assert(tmn_card(t, label) && tmn_count(fx, tmn_show(id)) == 1, "hover " + id)
+    for other in multi_tasks() {
+      if other.id != id { debug_assert(tmn_count(fx, tmn_show(other.id)) == 0, "only the hovered Task") }
+    }
+    t.right_click(x, y)
+    t.run_for(300.0)
+    let r = t.get(view::Role::MenuItem, label=msg("chat_task_open_sidebar")).rect
+    debug_assert(r.1 > y && tmn_count(fx, tmn_leave(id)) == 1, "menu replaces preview " + id)
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    t.tap(x, y)
+    t.run_for(400.0)
+    let tabs = m.sidebar.tabs.get()
+    debug_assert(tabs.length() == 1 && tabs[0].id() == "task:" + id, "open just " + id)
+    tmn_end(t)
+  }
+}
+
+test "P-734: Retry remains attached to the one failed send with all three Tasks" {
+  let m = ctc_task("t-retry", [multi_said()])
+  let fx = effects_of(m)
+  ctc_fed(m, comma_app_state::MoreFeed::Change("send:cr-many", "failed:http_500"))
+  let t = page(m)
+  t.run_for(400.0)
+  let b = ctc_grounds(t, comma_ui::colors().bg_brand_solid)[0]
+  let buttons = t.all(view::Role::Button, label=msg("common_retry"))
+  debug_assert(buttons.length() == 1 && buttons[0].rect.1 >= b.y + b.h, "one Retry below the bubble")
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::RetrySend("t-retry", "cr-many"))), "original send")
+  t.dispose()
+}
+
+test "P-734: a repeated agent Task is clickable between the words both times, with just one output card" {
+  let first = ctc_msg("first", "Comma", 1L, [comma_app_state::Part::TaskMention("Start ", "t-a", " today."), comma_app_state::Part::TaskCard("t-a")])
+  let again = ctc_msg("again", "Comma", 2L, [comma_app_state::Part::TaskMention("Review ", "t-a", " tomorrow.")])
+  let m = comma_app_state::AppModel::new(tasks=multi_tasks(), chat=[first, again])
+  let (t, fx) = tmn_page(m)
+  let chips : Array[(Double, Double, Double, Double)] = []
+  for n in t.all(view::Role::Button, label="Draft") { if n.rect.3 <= 23.0 { chips.push(n.rect) } }
+  debug_assert(chips.length() == 2 && tmn_said(t, "Draft") == 3, "two chips and one output in the thread: \{chips.length()}/\{tmn_said(t, "Draft")}")
+  for i, pair in [("Start", "today."), ("Review", "tomorrow.")] {
+    let a = t.run_rects(pair.0)[0]
+    let b = t.run_rects(pair.1)[0]
+    let (x, y, w, h) = chips[i]
+    debug_assert(a.0 + a.2 <= x + 0.5 && x + w <= b.0 + 0.5 && a.1 < y + h && y < b.1 + b.3 && w > 0.0, "the capsule occupies the gap in " + pair.0)
+  }
+  let (x, y, w, h) = chips[1]
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_for(300.0)
+  debug_assert(tmn_card(t, "Draft") && tmn_count(fx, tmn_show("t-a")) == 1, "second occurrence has its own hover card")
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_for(400.0)
+  debug_assert(m.sidebar.tabs.get()[0].id() == "task:t-a", "opens its Task")
+  tmn_end(t)
+}
+
+test "P-734: a bare agent list yields a single compact output; a list with commentary keeps all its chips" {
+  for note in ["", " needs review"] {
+    let p = ctc_msg("many", "Comma", 1L, [
+      comma_app_state::Part::TaskMention("Plan\n\n- **", "t-a", ""),
+      comma_app_state::Part::TaskMention("**\n- ", "t-b", ""),
+      comma_app_state::Part::TaskMention(note + "\n- ", "t-c", ""),
+      comma_app_state::Part::TaskCard("t-a"),
+      comma_app_state::Part::TaskCard("t-b"),
+      comma_app_state::Part::TaskCard("t-c"),
+    ])
+    let m = comma_app_state::AppModel::new(tasks=multi_tasks(), chat=[p])
+    let t = umt_page(p, m)
+    let lists = t.all(view::Role::List, label=msg("tasks_title"))
+    debug_assert(lists.length() == 1 && t.run_rects("Plan").length() == 1, "intro and one compact list")
+    let box = lists[0].rect
+    let mut bottom = box.1
+    for task in multi_tasks() {
+      let buttons = t.all(view::Role::Button, label=task.title)
+      debug_assert(buttons.length() == (if note == "" { 1 } else { 2 }), "only a bare list is redundant: " + task.title + note)
+      let r = buttons[buttons.length() - 1].rect
+      debug_assert(r.1 >= bottom && r.1 + r.3 <= box.1 + box.3, "compact rows in order, no overlap")
+      bottom = r.1 + r.3
+    }
+    if note != "" { debug_assert(!t.run_rects("needs review").is_empty(), "keeps explanatory words") }
+    let active = home_running_tasks(m, [multi_said(), p])
+    debug_assert(active.length() == 3 && active[0].1 == 1 && active[1].1 == 1 && active[2].1 == 1, "Home counts each agent announcement once and ignores user chips")
+    t.dispose()
+  }
+}
+
+test "P-734: adjacent links to the same Task have independent hover targets, with their own titles before load" {
+  let row = ctc_msg("same", "", 1L, [
+    comma_app_state::Part::TaskMention("Read ", "t-a", ""),
+    comma_app_state::Part::TaskMention("", "t-a", "."),
+    comma_app_state::Part::CopyBody("Read [First](comma:task/t-a)[Second](comma:task/t-a)."),
+  ])
+  debug_assert(outline_words(row) == "Read FirstSecond." && message_plain_words(row) == "Read FirstSecond.", "both authored names in outline and selection")
+  for label in ["First", "Second"] {
+    let m = comma_app_state::AppModel::new(chat=[row], tasks=[])
+    let (t, fx) = tmn_page(m)
+    let (left, top, w, h) = t.run_rects(label)[0]
+    let (x, y) = (left + w / 2.0, top + h / 2.0)
+    t.move_to(x, y)
+    t.run_for(300.0)
+    debug_assert(tmn_card(t, label) && tmn_count(fx, tmn_show("t-a")) == 1, "only this occurrence: " + label)
+    t.tap(x, y)
+    t.run_for(400.0)
+    debug_assert(m.sidebar.tabs.get().length() == 1 && m.sidebar.tabs.get()[0].id() == "task:t-a", "no occurrence suffix in the id")
+    tmn_end(t)
+  }
+}
+
+test "P-734: Quick Chat keeps the person's one bubble and its Task output" {
+  let row = multi_said()
+  row.parts.push(comma_app_state::Part::TaskCard("t-b"))
+  let m = comma_app_state::AppModel::new(tasks=multi_tasks(), chat=[row])
+  let t = umt_page(row, m)
+  t.resize(640.0, 600.0)
+  t.run_for(300.0)
+  let bubbles = ctc_grounds(t, comma_ui::colors().bg_brand_solid)
+  debug_assert(bubbles.length() == 1 && (bubbles[0].x + bubbles[0].w - 640.0).abs() < 0.5, "the message stays on the right")
+  debug_assert(t.run_rects("Send").length() == 1 && t.run_rects("Check").length() == 1, "the body keeps both links")
+  let cards = t.all(view::Role::Button, label="Check")
+  debug_assert(cards.length() == 1 && cards[0].rect.1 >= bubbles[0].y + bubbles[0].h && ctc_count_words(t, "Check") == 1, "one separate output below the bubble")
+  t.dispose()
+}
+
+test "P-734: unavailable agent chips are passive, with labels in text selection, Copy and reply" {
+  let lost = msg("chat_ref_task_unavailable")
+  let row = ctc_msg("lost", "Comma", 1L, [
+    comma_app_state::Part::TaskMention("See **this** ", "", " here."),
+    comma_app_state::Part::Pieces("See **this**  here.", [("See **this** ", false), (lost, true), (" here.", false)]),
+  ])
+  let m = comma_app_state::AppModel::new(tasks=multi_tasks(), chat=[row])
+  let t = umt_page(row, m)
+  debug_assert(t.all(view::Role::Button, label=lost).is_empty() && ctc_count_words(t, lost) == 1, "visible, passive placeholder")
+  debug_assert(message_copy_words(row) == "See **this** " + lost + " here.", "copy keeps Markdown")
+  debug_assert(message_shown_words(m, row) == "See this " + lost + " here." && reply_words(row) == "See this " + lost + " here.", "visible text and reply")
+  t.dispose()
+}
+
+test "P-734: only a fully covered bare multi-chip paragraph disappears, and single-chip prose stays" {
+  for both in [false, true] {
+    let row = ctc_msg("bare", "Comma", 1L, [
+      comma_app_state::Part::TaskMention("Start\n\n**", "t-a", ""),
+      comma_app_state::Part::TaskMention("**、 ", "t-b", ""),
+      comma_app_state::Part::TaskMention("。\n\n", "t-c", ""),
+      comma_app_state::Part::TaskCard("t-a"),
+    ])
+    if both { row.parts.push(comma_app_state::Part::TaskCard("t-b")) }
+    let m = comma_app_state::AppModel::new(tasks=multi_tasks(), chat=[row])
+    let t = umt_page(row, m)
+    debug_assert(t.run_rects("Start").length() == 1 && ctc_count_words(t, "Send") == 1, "keeps the introduction and the lone chip")
+    debug_assert(ctc_count_words(t, "Draft") == (if both { 1 } else { 2 }) && ctc_count_words(t, "Check") == 1, "a partial presentation keeps the entire paragraph")
+    t.dispose()
+  }
+}
+
+test "P-734: an ordinary Markdown link stays a link, a structured element inside inline or fenced code still opens" {
+  for block in [false, true] {
+    let open = if block { "\n\n```text\nbefore " } else { " `before " }
+    let close = if block { " after\n```\n" } else { " after`" }
+    let row = ctc_msg("code", "Comma", 1L, [
+      comma_app_state::Part::TaskMention("[Guide](https://example.com) [literal](comma-inline:0)" + open, "t-a", close),
+    ])
+    let m = comma_app_state::AppModel::new(tasks=multi_tasks(), chat=[row])
+    let t = umt_page(row, m)
+    debug_assert(t.all(view::Role::Button, label="Draft").length() == 1 && ctc_count_words(t, "Draft") == 1, "only the typed reference gets a chip")
+    debug_assert(t.run_rects("Guide").length() == 1 && t.run_rects("literal").length() == 1, "both authored links intact")
+    let shown = umt_text(t)
+    debug_assert(shown.contains("before") && shown.contains("after") && !shown.contains(task_marker), "both sides, no marker: " + shown)
+    t.dispose()
+  }
+}

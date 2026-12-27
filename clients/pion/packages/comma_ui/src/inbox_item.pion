@@ -18,29 +18,77 @@ pub enum InboxBadgeTone {
   InboxWarning
   InboxError
   InboxOrange
+  InboxPurple
+  InboxPink
 }
 
 ///|
-/// A tone's fill and glyph colour (`badgeToneClasses`: `bg-utility-<tone>-50`, `text-utility-<tone>-700`).
-pub fn inbox_badge_colors(tone : InboxBadgeTone) -> (Int64, Int64) {
+/// A tone's solid colour, a badge's own (`badgeToneClasses`: `text-fg-<tone>-primary`, gray, brand and orange
+/// `text-utility-<tone>-700`).
+pub fn inbox_badge_color(tone : InboxBadgeTone) -> Int64 {
   let c = colors()
   match tone {
-    InboxBadgeTone::InboxGray => (c.utility_gray_50, c.utility_gray_700)
-    InboxBadgeTone::InboxBrand => (c.utility_brand_50, c.utility_brand_700)
-    InboxBadgeTone::InboxSuccess => (c.utility_success_50, c.utility_success_700)
-    InboxBadgeTone::InboxWarning => (c.utility_warning_50, c.utility_warning_700)
-    InboxBadgeTone::InboxError => (c.utility_error_50, c.utility_error_700)
-    InboxBadgeTone::InboxOrange => (c.utility_orange_50, c.utility_orange_700)
+    InboxBadgeTone::InboxGray => c.utility_gray_700
+    InboxBadgeTone::InboxBrand => c.utility_brand_700
+    InboxBadgeTone::InboxSuccess => c.fg_success_primary
+    InboxBadgeTone::InboxWarning => c.fg_warning_primary
+    InboxBadgeTone::InboxError => c.fg_error_primary
+    InboxBadgeTone::InboxOrange => c.utility_orange_700
+    InboxBadgeTone::InboxPurple => c.utility_purple_700
+    InboxBadgeTone::InboxPink => c.utility_pink_700
   }
 }
 
 ///|
-/// What a badge on an Inbox avatar shows: its glyph, its tone, and whether it turns (a running Task's loader,
+/// How a badge's glyph makes the badge (InboxItemBadgeShape), always one solid shape, never a round glyph in a second disc.
+#derive(Eq)
+pub enum InboxBadgeShape {
+  /// A glyph of any shape, small on a disc of the tone.
+  InboxDisc
+  /// A round filled glyph, the badge whole, its sign cut out of it.
+  InboxRound
+  /// A glyph with no ground at all: a loader's spokes.
+  InboxBare
+}
+
+///|
+/// What a badge on an Inbox avatar shows: its glyph, its tone, its shape, and whether it turns (a running Task's loader,
 /// `.comma-task-status-spin`).
 pub struct InboxBadge {
   icon : comma_icons::Icon
   tone : InboxBadgeTone
+  shape : InboxBadgeShape
   spins : Bool
+}
+
+// (a badge's glyph in `d`, the badge's 16 box. On a disc: `size-[10px]` in `bg-primary`'s colour. Round: its round
+// fills 21 of its 24 box, so `size-[18.286px]` is 16 across, over `bg-primary` 12 across, which its sign shows. Bare:
+// `size-[14px]`)
+fn inbox_badge_glyph(d : view::View, b : InboxBadge) -> Unit {
+  let ink = fn() { inbox_badge_color(b.tone) }
+  let i = match b.shape {
+    InboxBadgeShape::InboxDisc => icon_node(d, b.icon, 10.0, fn() { colors().bg_primary })
+    InboxBadgeShape::InboxBare => icon_node(d, b.icon, tw(3.5), ink)
+    InboxBadgeShape::InboxRound => {
+      let side = tw(4.0) * 24.0 / 21.0
+      let mut glyph = d
+      let _ = d.box(fn(r : view::View) -> Unit {
+        let _ = r.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+        let inset = (side - tw(3.0)) / 2.0
+        let _ = r.box(fn(sign : view::View) -> Unit {
+          let _ = sign
+          .over(view::Live::Is(true), edges=(Some(inset), Some(inset), Some(inset), Some(inset)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .ground(view::Live::By(fn() { colors().bg_primary }))
+        })
+        glyph = icon_node(r, b.icon, side, ink)
+      })
+      glyph
+    }
+  }
+  if b.spins {
+    task_status_spin(i)
+  }
 }
 
 ///|
@@ -61,10 +109,10 @@ fn over_ground(top : Int64, bottom : Int64) -> Int64 {
 }
 
 ///|
-/// An InboxItem in `parent` (`flex w-full items-center gap-lg overflow-hidden rounded-xl px-lg py-md text-sm leading-5
+/// An InboxItem in `parent` (`flex w-full items-center gap-lg overflow-hidden rounded-md px-lg py-sm text-sm leading-5
 /// tracking-[-0.14px]`), on `ground` (the row's own fill: selected or under the pointer, `bg-sidebar-bg-item`) over
 /// `behind` (what is under the row). `avatar` draws who it is from in its `size-8` slot; `badge` sits on its corner
-/// (`absolute -right-xs -bottom-xs size-[16px] rounded-full`, its glyph `size-[12px]`) in a hole cut out of the avatar
+/// (`absolute -right-[5px] -bottom-[5px] size-[16px]`, solid: `inbox_badge_glyph`) in a hole cut out of the avatar
 /// (`circle_at_calc(100%_-_5px)…transparent_9.5px,#000_10px`), so what is behind the row shows round it. The title
 /// (`truncate`, unread `font-medium text-primary`, read `font-normal text-secondary`) follows the unread dot (`size-2
 /// rounded-full bg-brand-solid` in its track); the second line (`gap-xxs` under it, `flex items-center gap-lg`) is
@@ -99,6 +147,7 @@ pub fn inbox_item_node(
   quiet~ : () -> Bool = fn() { false },
   title_ink? : () -> Int64,
   time_lead? : (view::View) -> Unit,
+  unified~ : Bool = true,
 ) -> view::View {
   let role = with_tracking(with_line(comma_tokens::type_small, tw(5.0)), -0.14 / comma_tokens::type_small.size)
   // (`text-xs leading-4`)
@@ -107,7 +156,7 @@ pub fn inbox_item_node(
   // (two lines: the footer takes the subtitle's place when there is none)
   let footer_second = !layered && !subtitle_shown && footer is Some(_)
   // (`py-[10px]` for a row of three)
-  let pad_y = if layered { 10.0 } else { comma_tokens::space_md }
+  let pad_y = if layered { 10.0 } else if unified { comma_tokens::space_sm } else { comma_tokens::space_md }
   let time_look = words_in(role, tabular=true)
   let time_node = fn(at : view::View) {
     let _ = at.box(fn(w : view::View) -> Unit {
@@ -152,7 +201,7 @@ pub fn inbox_item_node(
     .lines_up(view::Live::Is(Some(if layered { view::Along::Start } else { view::Along::Middle })))
     .gap(view::Live::Is(comma_tokens::space_lg))
     .padding(view::Live::Is((comma_tokens::space_lg, pad_y, comma_tokens::space_lg, pad_y)))
-    .radius(view::Live::Is(comma_tokens::radius_xl))
+    .radius(view::Live::Is(if unified { comma_tokens::radius_md } else { comma_tokens::radius_xl }))
     .clips(view::Live::Is(true))
     .min_width(view::Live::Is(Some(0.0)))
     .ground(view::Live::By(ground))
@@ -171,7 +220,6 @@ pub fn inbox_item_node(
       avatar(slot)
       match badge {
         Some(b) => {
-          let (fill, glyph) = (fn() { inbox_badge_colors(b.tone).0 }, fn() { inbox_badge_colors(b.tone).1 })
           let _ = slot.box(fn(d : view::View) -> Unit {
             // (`-right-[5px] -bottom-[5px]`; the hole round it: 2 wider than the badge, in whatever is behind the row)
             let _ = d
@@ -181,11 +229,8 @@ pub fn inbox_item_node(
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .lies_along(view::Live::Is(view::Lies::Middle))
             .points(view::Live::Is(false))
-            seat_node(d, comma_tokens::space_xxs, fn() { over_ground(ground(), behind()) }, fill~)
-            let g = icon_node(d, b.icon, tw(3.5), glyph)
-            if b.spins {
-              task_status_spin(g)
-            }
+            seat_node(d, comma_tokens::space_xxs, fn() { over_ground(ground(), behind()) }, fill=fn() { if b.shape == InboxBadgeShape::InboxDisc { inbox_badge_color(b.tone) } else { 0L } })
+            inbox_badge_glyph(d, b)
           })
         }
         None => ()
@@ -193,8 +238,7 @@ pub fn inbox_item_node(
       // (a badge that changes as what it says does (a Task's status), on the row that stays)
       match badge_by {
         Some(bf) => {
-          let fill = fn() { match bf() { Some(b) => inbox_badge_colors(b.tone).0; None => 0L } }
-          let glyph = fn() { match bf() { Some(b) => inbox_badge_colors(b.tone).1; None => 0L } }
+          let fill = fn() { match bf() { Some(b) if b.shape == InboxBadgeShape::InboxDisc => inbox_badge_color(b.tone); _ => 0L } }
           let _ = slot.box(fn(d : view::View) -> Unit {
             let _ = d
             .over(view::Live::Is(true), edges=(None, None, Some(-5.0), Some(-5.0)))
@@ -207,12 +251,7 @@ pub fn inbox_item_node(
             seat_node(d, comma_tokens::space_xxs, fn() { over_ground(ground(), behind()) }, fill~)
             d.switch_by(fn() { match bf() { Some(b) => Some((b.icon.svg, b.spins)); None => None } }, fn(g : view::View, k : Option[(String, Bool)]) -> Unit {
               match (k, signals::untracked(bf)) {
-                (Some(_), Some(b)) => {
-                  let i = icon_node(g, b.icon, tw(3.5), glyph)
-                  if b.spins {
-                    task_status_spin(i)
-                  }
-                }
+                (Some(_), Some(b)) => inbox_badge_glyph(g, b)
                 _ => ()
               }
             })
@@ -242,11 +281,15 @@ pub fn inbox_item_node(
       let _ = lines.box(fn(top : view::View) -> Unit {
         // (`flex min-w-0 flex-1 items-center overflow-clip` round the dot and the title)
         let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
-        // (the dot's track: 0 wide in the flow, the dot over its start; the title moved by the track's width)
+        // (the dot's track: 0 wide in the flow, the dot over its start; the title steps aside for it by the dot's width and
+        // comes back as it is read, `--task-list-item-dot-duration`: moved as drawn, no row laid out again for it)
+        let dot = eased_by(top, unread, comma_tokens::css_task_list_item_dot_duration, comma_tokens::css_task_list_item_dot_easing)
         let _ = top.box(fn(track : view::View) -> Unit {
-          let _ = track.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(if unread() { comma_tokens::css_task_list_item_dot_width } else { 0.0 }) })).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-          track.show(fn() { unread() }, fn(d : view::View) -> Unit {
-            let _ = d.width(view::Live::Is(Some(tw(2.0)))).height(view::Live::Is(Some(tw(2.0)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { colors().bg_brand_solid }))
+          let _ = track.shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          track.show(fn() { unread() || dot.shown(track) > 0.0 }, at_once=true, fn(d : view::View) -> Unit {
+            let _ = d.width(view::Live::Is(Some(tw(2.0)))).height(view::Live::Is(Some(tw(2.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { colors().bg_brand_solid }))
+            .alpha(view::Live::By(fn() { dot.shown(d) }))
+            .scale(view::Live::By(fn() { 0.5 + 0.5 * dot.shown(d) }), about=view::Pivot::At(0.0, 0.5))
           })
         })
         // (the title as a TitleSwap (`identity={titleIdentity}`): renamed for the same row, the new title swaps in)
@@ -262,6 +305,8 @@ pub fn inbox_item_node(
         }
         let w = title_swap_node(top, title, fn() { words_in(role, weight=if unread() { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1) }, ink, identity=title_identity)
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+        .margin(view::Live::By(fn() { (0.0, 0.0, if unread() { comma_tokens::css_task_list_item_dot_width } else { 0.0 }, 0.0) }))
+        .offset(view::Live::By(fn() { (comma_tokens::css_task_list_item_dot_width * dot.shown(w), 0.0) }))
       })
       if !(layered && !subtitle_shown) {
         let _ = lines.box(fn(bottom : view::View) -> Unit {

@@ -52,6 +52,28 @@ struct MessageExtras: View {
                     )
                     .frame(maxWidth: 560, alignment: .leading)
                     .padding(.trailing, message.isUser ? 0 : 12)
+                    if taskPresentation.mode == .cards {
+                        let existingMiniAppIDs = Set(message.miniApps.map(\.appID))
+                        ForEach(taskPresentation.tasks) { item in
+                            if let summary = taskSummary?(item.conversationID),
+                               let miniApp = summary.miniApp,
+                               !existingMiniAppIDs.contains(miniApp.appID) {
+                                if miniApp.latestVersion > 0 {
+                                    let card = MiniAppCardValue(
+                                        appID: miniApp.appID,
+                                        version: miniApp.latestVersion,
+                                        name: miniApp.name.isEmpty ? String(localized: "Comma App") : miniApp.name,
+                                        summary: "",
+                                        conversationID: item.conversationID
+                                    )
+                                    MiniAppChatCard(app: card) { openMiniApp?(card) }
+                                        .disabled(openMiniApp == nil)
+                                } else if summary.bucket == .inProgress {
+                                    MiniAppBuildingCard(name: miniApp.name, status: summary.progressLabel)
+                                }
+                            }
+                        }
+                    }
                 }
                 ForEach(message.dynamicUIs) { ui in
                     if let store, let workspace {

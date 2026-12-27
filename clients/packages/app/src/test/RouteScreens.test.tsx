@@ -11,6 +11,7 @@ import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { Toaster } from "@comma/ui/components/toast";
 import { createContext, useContext, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { HomeSpacesScope } from "../components/homeSpacesFlag";
 import { HomeRoute } from "../components/RouteScreens";
 import {
   getWorkspaceCapabilities,
@@ -1063,6 +1064,27 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
 
     await user.click(screen.getByTestId("fp-greeting-subtitle"));
     expect(screen.getByTestId("fp-deck-sheet")).toBeVisible();
+    expect(
+      within(screen.getByTestId("fp-deck-sheet")).getByTestId("fp-deck-hemisphere")
+    ).toBeInTheDocument();
+  });
+
+  it("puts Greeting in the page's sidebar in Home Spaces, and still opens the decision deck from it", async () => {
+    const user = userEvent.setup();
+    const core = createScriptedCore({ owns: () => true });
+    render(<HomeSpacesScope enabled>{homeUi()}</HomeSpacesScope>, {
+      wrapper: ({ children }) => core.wrap(children),
+    });
+    const sidebar = screen.getByTestId("home-sidebar");
+    const chat = screen.getByTestId("fp-router-hemisphere");
+    expect(sidebar).toContainElement(screen.getByTestId("fp-greeting-subtitle"));
+    expect(sidebar).not.toContainElement(chat);
+    expect(
+      sidebar.compareDocumentPosition(chat) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
+
+    await user.click(screen.getByTestId("fp-greeting-subtitle"));
     expect(
       within(screen.getByTestId("fp-deck-sheet")).getByTestId("fp-deck-hemisphere")
     ).toBeInTheDocument();

@@ -1,0 +1,1753 @@
+// Tests for PR2 M2 (T9): macOS menu bar call capsule flying into and out of the status item.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// Evaluate cubic-bezier(0.42, 0, 0.58, 1) at normalized time u in [0, 1] via Newton's method.
+fn fly_test_ease_in_out(u : Double) -> Double {
+  if u <= 0.0 { return 0.0 }
+  if u >= 1.0 { return 1.0 }
+  let x1 = 0.42
+  let x2 = 0.58
+  let mut t = u
+  for _i in 0..<12 {
+    let mt = 1.0 - t
+    let x = 3.0 * mt * mt * t * x1 + 3.0 * mt * t * t * x2 + t * t * t
+    let dx = 3.0 * mt * mt * x1 + 6.0 * mt * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2)
+    if dx.abs() < 1e-12 { break }
+    t = t - (x - u) / dx
+    if t < 0.0 { t = 0.0 } else if t > 1.0 { t = 1.0 }
+  }
+  // y1 = 0, y2 = 1 -> y(t) = 3(1-t)t^2 + t^3
+  let mt = 1.0 - t
+  3.0 * mt * t * t + t * t * t
+}
+
+fn fly_test_spring_crit(elapsed_ms : Double, delay_ms : Double, stiffness : Double, threshold : Double) -> Double {
+  let dt = elapsed_ms - delay_ms
+  if dt <= 0.0 { return 0.0 }
+  let w = stiffness.sqrt()
+  let s = dt / 1000.0
+  let rem = (1.0 + w * s) * (-w * s).exp()
+  if rem <= threshold { 1.0 } else { 1.0 - rem }
+}
+
+fn fly_test_cap_rect(wid : Int) -> Option[(Double, Double, Double, Double, Double)] {
+  let mut found : Option[(Double, Double, Double, Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => {
+        tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+          if c.ground == comma_tokens::palette_base_black && c.w >= 18.0 && c.h >= 18.0 && a > 0.01 {
+            found = Some((x, y, c.w * s, c.h * s, a))
+          }
+        })
+      }
+      None => ()
+    }
+  })
+  found
+}
+
+fn fly_test_plate_rect(wid : Int) -> Option[(Double, Double, Double, Double, Double)] {
+  // Returns (x, y, w, h, radius) for the plate face box holding the shadow & macOS glass backdrop.
+  let mut found : Option[(Double, Double, Double, Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => {
+        tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+          if c.ground == 0L && c.radius >= 10.5 && c.w >= 18.0 && c.h >= 18.0 && c.w <= TRAY_CALL_W + 0.5 && c.h <= TRAY_CALL_H + 0.5 && c.words == "" && a > 0.01 {
+            found = Some((x, y, c.w * s, c.h * s, c.radius * s))
+          }
+        })
+      }
+      None => ()
+    }
+  })
+  found
+}
+
+fn fly_test_avatar_info(wid : Int) -> Option[(Double, Double, Double, Double)] {
+  // Returns (cx, cy, drawn_disc_diameter, alpha) for the flying Router logo mark.
+  let mut found : Option[(Double, Double, Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => {
+        tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+          if tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && c.tint != 0L && a > 0.01 {
+            let box_side = c.w * s
+            let disc = box_side * TRAY_CHAT_ICON_DISC_SHARE
+            found = Some((x + box_side * 0.5, y + box_side * 0.5, disc, a))
+          }
+        })
+      }
+      None => ()
+    }
+  })
+  found
+}
+
+fn fly_test_word_full(wid : Int, text : String) -> Option[(Double, Double, Double, Double, Double, Double, Double)] {
+  // Returns (x, y, w, h, alpha, scale, ink_alpha) keeping max alpha.
+  let mut best : Option[(Double, Double, Double, Double, Double, Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => {
+        tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+          if c.words == text {
+            let ink_a = (c.ink & 0xFFL).to_double() / 255.0
+            match best {
+              Some(prev) if prev.4 >= a => ()
+              _ => best = Some((x, y, c.w, c.h, a, s, ink_a))
+            }
+          }
+        })
+      }
+      None => ()
+    }
+  })
+  best
+}
+
+fn fly_test_mute_btn_info(wid : Int) -> Option[(Double, Double, Double, Double)] {
+  // Mute button (unmuted): white 36x36 circle inside capsule (right half: x > 180).
+  let mut found : Option[(Double, Double, Double, Double)] = None
+  let white = comma_ui::colors().text_white
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => {
+        tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+          if c.w == TRAY_CALL_BTN && c.h == TRAY_CALL_BTN && c.ground == white && x > 160.0 {
+            let d = c.w * s
+            found = Some((x + d * 0.5, y + d * 0.5, d, a))
+          }
+        })
+      }
+      None => ()
+    }
+  })
+  found
+}
+
+fn fly_test_shell_alpha_scale(wid : Int) -> Option[(Double, Double)] {
+  // Read scale and alpha from `cap` (unscaled child of `shell`, so `s == shell.scale`).
+  let mut found : Option[(Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => {
+        tr.each_drawn_scaled(fn(c : view::Content, _x : Double, _y : Double, a : Double, s : Double) {
+          if c.ground == comma_tokens::palette_base_black && c.w >= 18.0 && c.h >= 18.0 {
+            found = Some((s, a))
+          }
+        })
+      }
+      None => ()
+    }
+  })
+  found
+}
+
+fn fly_test_chevron_alpha(wid : Int) -> Double {
+  let mut best = 0.0
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => {
+        tr.each_drawn(fn(c : view::Content, _x : Double, y : Double, a : Double) {
+          if c.w == TRAY_CHAT_CHEVRON_SIZE && c.h == TRAY_CHAT_CHEVRON_SIZE && y < 30.0 && a > best {
+            best = a
+          }
+        })
+      }
+      None => ()
+    }
+  })
+  best
+}
+
+test "tray chat call fly F-a: pure functions alpha, box, avatar, pads" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+
+  // alpha(g) endpoints and corners (0.15, 0.5)
+  debug_assert(tray_chat_approx(tray_call_fly_alpha(0.0), 0.0, 1e-6), "F-a: alpha(0) == 0")
+  debug_assert(tray_chat_approx(tray_call_fly_alpha(0.15), 0.0, 1e-6), "F-a: alpha(0.15) == 0")
+  debug_assert(tray_chat_approx(tray_call_fly_alpha(0.325), 0.325 * 0.5, 1e-6), "F-a: alpha(0.325)")
+  debug_assert(tray_chat_approx(tray_call_fly_alpha(0.5), 0.5, 1e-6), "F-a: alpha(0.5) == 0.5")
+  debug_assert(tray_chat_approx(tray_call_fly_alpha(0.75), 0.75, 1e-6), "F-a: alpha(0.75) == 0.75")
+  debug_assert(tray_chat_approx(tray_call_fly_alpha(1.0), 1.0, 1e-6), "F-a: alpha(1) == 1")
+
+  // box endpoints & midpoint
+  let mini = (166.0, 15.0, 62.0)
+  let b0 = tray_call_fly_box(12.0, 35.0, 0.0, mini, 0.0, 0.0)
+  debug_assert(tray_chat_approx(b0.0, 20.0, 1e-3) && tray_chat_approx(b0.1, 35.0, 1e-3) && tray_chat_approx(b0.2, 324.0, 1e-3) && tray_chat_approx(b0.3, 56.0, 1e-3), "F-a: box(0,0)")
+  let b1 = tray_call_fly_box(12.0, 35.0, 0.0, mini, 1.0, 1.0)
+  debug_assert(tray_chat_approx(b1.0, 135.0, 1e-3) && tray_chat_approx(b1.1, 4.0, 1e-3) && tray_chat_approx(b1.2, 62.0, 1e-3) && tray_chat_approx(b1.3, 22.0, 1e-3), "F-a: box(1,1)")
+  let bm = tray_call_fly_box(12.0, 35.0, 1.0, mini, 0.5, 0.25)
+  let exp_w = 0.5 * (324.0 + 62.0)
+  let exp_cx = 0.5 * (182.0 + 166.0)
+  let exp_top = 43.0 + (4.0 - 43.0) * 0.25
+  debug_assert(tray_chat_approx(bm.0, exp_cx - exp_w * 0.5, 1e-3) && tray_chat_approx(bm.1, exp_top, 1e-3) && tray_chat_approx(bm.2, exp_w, 1e-3) && tray_chat_approx(bm.3, 39.0, 1e-3), "F-a: box(0.5,0.25)")
+
+  // avatar endpoints & midpoint
+  let a0 = tray_call_fly_avatar(b0, 0.0)
+  debug_assert(tray_chat_approx(a0.0, 48.0, 1e-3) && tray_chat_approx(a0.1, 63.0, 1e-3) && tray_chat_approx(a0.2, 36.0, 1e-3), "F-a: avatar(0)")
+  let a1 = tray_call_fly_avatar(b1, 1.0)
+  debug_assert(tray_chat_approx(a1.0, 146.0, 1e-3) && tray_chat_approx(a1.1, 15.0, 1e-3) && tray_chat_approx(a1.2, 17.6, 1e-3), "F-a: avatar(1)")
+
+  // pads
+  let p0 = tray_call_fly_pads(true, 0.0)
+  debug_assert(tray_chat_approx(p0.0, 55.0, 1e-3) && tray_chat_approx(p0.1, 10.0, 1e-3), "F-a: pads(0)")
+  let p1 = tray_call_fly_pads(true, 1.0)
+  debug_assert(tray_chat_approx(p1.0, 24.8, 1e-3) && tray_chat_approx(p1.1, TRAY_CALL_MINI_END, 1e-3), "F-a: pads(1, text)")
+  let p1_empty = tray_call_fly_pads(false, 1.0)
+  debug_assert(tray_chat_approx(p1_empty.0, 2.2, 1e-3) && tray_chat_approx(p1_empty.1, 2.2, 1e-3), "F-a: pads(1, empty)")
+
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-b: close flight frame-by-frame analytic match, shell unscaled, landed before close_finished" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini = (166.0, 15.0, mini_w)
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+  mini_sig.set_broadcast(true)
+  let events : Array[String] = []
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+    on_call_landed: fn() { events.push("landed") },
+    on_close_finished: fn() { events.push("finished") },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(700.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(700.0)
+
+  let p = tray_chat_placement_default
+  // Positive control: chevron must be visible (>= 0.99) before closing so the post-close `<= 0.001` probe is meaningful.
+  let chev_before = fly_test_chevron_alpha(wid)
+  debug_assert(chev_before >= 0.99, "F-b pre-close: chevron must be >= 0.99 before closing, got \{chev_before}")
+  let dt = 1000.0 / 60.0
+  let t0 = t.time()
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+
+  let mut checked = 0
+  let mut landed_seen = false
+  let mut finished_seen = false
+  for step in 1..<45 {
+    t.frame(ms=dt)
+    let elapsed = t.time() - t0
+    if events.length() >= 1 && !landed_seen {
+      debug_assert(events[0] == "landed", "F-b: landed must fire before finished")
+      landed_seen = true
+    }
+    if events.length() >= 2 {
+      debug_assert(events[1] == "finished", "F-b: second event must be finished")
+      finished_seen = true
+      break
+    }
+    let exp_sz = fly_test_ease_in_out(elapsed / TRAY_CALL_FLY_CLOSE_SIZE_MS)
+    let exp_vy = fly_test_spring_crit(elapsed, TRAY_CALL_FLY_CLOSE_VY_DELAY_MS, TRAY_CALL_FLY_CLOSE_VY_STIFFNESS, TRAY_CALL_FLY_CLOSE_VY_THRESHOLD)
+    let exp_g = 1.0 - exp_sz
+    let exp_box = tray_call_fly_box(p.panel_x, p.panel_y, 0.0, mini, exp_sz, exp_vy)
+    let exp_av = tray_call_fly_avatar(exp_box, exp_sz)
+    let exp_a = tray_call_fly_alpha(exp_g)
+    let exp_pads = tray_call_fly_pads(true, exp_sz)
+
+    // Capsule box, plate box + host backdrop rect, & shell scale/alpha == 1
+    let cap = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-b step \{step}: cap missing") }
+    debug_assert(tray_chat_approx(cap.0, exp_box.0, 1e-3), "F-b step \{step}: cap x \{cap.0} != \{exp_box.0}")
+    debug_assert(tray_chat_approx(cap.1, exp_box.1, 1e-3), "F-b step \{step}: cap y \{cap.1} != \{exp_box.1}")
+    debug_assert(tray_chat_approx(cap.2, exp_box.2, 1e-3), "F-b step \{step}: cap w \{cap.2} != \{exp_box.2}")
+    debug_assert(tray_chat_approx(cap.3, exp_box.3, 1e-3), "F-b step \{step}: cap h \{cap.3} != \{exp_box.3}")
+    if exp_g > 0.02 {
+      let pl = match fly_test_plate_rect(wid) { Some(v) => v; None => panic("F-b step \{step}: plate missing") }
+      debug_assert(tray_chat_approx(pl.0, exp_box.0, 1e-3) && tray_chat_approx(pl.1, exp_box.1, 1e-3) && tray_chat_approx(pl.2, exp_box.2, 1e-3) && tray_chat_approx(pl.3, exp_box.3, 1e-3) && tray_chat_approx(pl.4, exp_box.3 * 0.5, 1e-3),
+        "F-b step \{step}: plate (\{pl.0},\{pl.1},\{pl.2}x\{pl.3},r=\{pl.4}) != cap (\{exp_box.0},\{exp_box.1},\{exp_box.2}x\{exp_box.3})")
+      debug_assert(host.rect_calls.length() > 0, "F-b step \{step}: host.rect_calls empty")
+      let (_, _, hr) = host.rect_calls[host.rect_calls.length() - 1]
+      debug_assert(tray_chat_approx(hr.0, exp_box.0, 1e-3) && tray_chat_approx(hr.1, exp_box.1, 1e-3) && tray_chat_approx(hr.2, exp_box.2, 1e-3) && tray_chat_approx(hr.3, exp_box.3, 1e-3) && tray_chat_approx(hr.4, exp_box.3 * 0.5, 1e-3),
+        "F-b step \{step}: host.rect_calls (\{hr.0},\{hr.1},\{hr.2}x\{hr.3},r=\{hr.4}) != cap (\{exp_box.0},\{exp_box.1},\{exp_box.2}x\{exp_box.3})")
+    }
+    let sh = match fly_test_shell_alpha_scale(wid) { Some(v) => v; None => panic("F-b step \{step}: shell missing") }
+    debug_assert(tray_chat_approx(sh.0, 1.0, 1e-6) && tray_chat_approx(sh.1, 1.0, 1e-6), "F-b step \{step}: shell must stay scale=1 alpha=1, got \{sh.0}/\{sh.1}")
+
+    // Chevron == 0 throughout
+    debug_assert(fly_test_chevron_alpha(wid) <= 0.001, "F-b step \{step}: chevron must be 0")
+
+    // Avatar center & side
+    let av = match fly_test_avatar_info(wid) { Some(v) => v; None => panic("F-b step \{step}: avatar missing") }
+    debug_assert(tray_chat_approx(av.0, exp_av.0, 1e-3), "F-b step \{step}: av cx \{av.0} != \{exp_av.0}")
+    debug_assert(tray_chat_approx(av.1, exp_av.1, 1e-3), "F-b step \{step}: av cy \{av.1} != \{exp_av.1}")
+    debug_assert(tray_chat_approx(av.2, exp_av.2, 1e-3), "F-b step \{step}: av side \{av.2} != \{exp_av.2}")
+
+    // Status word left edge & ink alpha
+    let st = match fly_test_word_full(wid, "0:07") { Some(v) => v; None => panic("F-b step \{step}: status missing") }
+    debug_assert(tray_chat_approx(st.0, exp_box.0 + exp_pads.0, 1e-3), "F-b step \{step}: status x \{st.0} != \{exp_box.0 + exp_pads.0}")
+    debug_assert(tray_chat_approx(st.5, 1.0, 1e-6), "F-b step \{step}: status scale must stay 1, got \{st.5}")
+    let exp_ink = tray_lerp(TRAY_CALL_STATUS_INK, 1.0, exp_sz)
+    debug_assert(tray_chat_approx(st.6, exp_ink, 0.01), "F-b step \{step}: status ink \{st.6} != \{exp_ink}")
+
+    // Name & mute button scale/alpha while visible
+    if exp_a > 0.02 {
+      let nm = match fly_test_word_full(wid, comma_app_state::ASSISTANT_BRAND_NAME) { Some(v) => v; None => panic("F-b step \{step}: name missing") }
+      debug_assert(tray_chat_approx(nm.4, exp_a, 1e-3), "F-b step \{step}: name alpha \{nm.4} != \{exp_a}")
+      debug_assert(tray_chat_approx(nm.5, exp_g, 1e-3), "F-b step \{step}: name scale \{nm.5} != \{exp_g}")
+      let mb = match fly_test_mute_btn_info(wid) { Some(v) => v; None => panic("F-b step \{step}: mute btn missing") }
+      debug_assert(tray_chat_approx(mb.2, TRAY_CALL_BTN * exp_g, 1e-3), "F-b step \{step}: mute d \{mb.2} != \{TRAY_CALL_BTN * exp_g}")
+      debug_assert(tray_chat_approx(mb.3, exp_a, 1e-3), "F-b step \{step}: mute alpha \{mb.3} != \{exp_a}")
+    }
+    checked += 1
+  }
+  debug_assert(checked >= 20, "F-b: checked enough frames, got \{checked}")
+  debug_assert(landed_seen && finished_seen, "F-b: both landed and finished must fire, events=\{events.length()}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-c: open flight starts at mini rect on frame 0 and matches analytic curves to rest" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini = (166.0, 15.0, mini_w)
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+  mini_sig.set_broadcast(true)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  let p = tray_chat_placement_default
+  let t0 = t.time()
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  // Frame 0: first drawn frame starts at the mini capsule rect (within 0.02 pt; Tester's 60fps clock sits 0.67 ms ahead of t=16.0).
+  t.frame(ms=0.0)
+  let cap0 = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-c frame 0: cap missing") }
+  let exp_mini = tray_call_fly_box(p.panel_x, p.panel_y, 0.0, mini, 1.0, 1.0)
+  debug_assert(tray_chat_approx(cap0.0, exp_mini.0, 1e-3) && tray_chat_approx(cap0.1, exp_mini.1, 0.02) && tray_chat_approx(cap0.2, exp_mini.2, 1e-3) && tray_chat_approx(cap0.3, exp_mini.3, 1e-3),
+    "F-c frame 0: cap must start at mini rect (\{exp_mini.0},\{exp_mini.1},\{exp_mini.2}x\{exp_mini.3}), got (\{cap0.0},\{cap0.1},\{cap0.2}x\{cap0.3})")
+
+  let dt = 1000.0 / 60.0
+  for step in 1..<42 {
+    t.frame(ms=dt)
+    let elapsed = t.time() - t0
+    let exp_vy = 1.0 - fly_test_spring_crit(elapsed, 0.0, TRAY_CALL_FLY_OPEN_VY_STIFFNESS, 0.001)
+    let exp_sz = 1.0 - fly_test_spring_crit(elapsed, TRAY_CALL_FLY_OPEN_SIZE_DELAY_MS, TRAY_CHAT_OPEN_STIFFNESS, 0.001)
+    let exp_box = tray_call_fly_box(p.panel_x, p.panel_y, 0.0, mini, exp_sz, exp_vy)
+    let exp_av = tray_call_fly_avatar(exp_box, exp_sz)
+    let cap = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-c step \{step}: cap missing") }
+    debug_assert(tray_chat_approx(cap.0, exp_box.0, 1e-3), "F-c step \{step}: cap x \{cap.0} != \{exp_box.0}")
+    debug_assert(tray_chat_approx(cap.1, exp_box.1, 1e-3), "F-c step \{step}: cap y \{cap.1} != \{exp_box.1}")
+    debug_assert(tray_chat_approx(cap.2, exp_box.2, 1e-3), "F-c step \{step}: cap w \{cap.2} != \{exp_box.2}")
+    debug_assert(tray_chat_approx(cap.3, exp_box.3, 1e-3), "F-c step \{step}: cap h \{cap.3} != \{exp_box.3}")
+    if 1.0 - exp_sz > 0.02 {
+      let pl = match fly_test_plate_rect(wid) { Some(v) => v; None => panic("F-c step \{step}: plate missing") }
+      debug_assert(tray_chat_approx(pl.0, exp_box.0, 1e-3) && tray_chat_approx(pl.1, exp_box.1, 1e-3) && tray_chat_approx(pl.2, exp_box.2, 1e-3) && tray_chat_approx(pl.3, exp_box.3, 1e-3) && tray_chat_approx(pl.4, exp_box.3 * 0.5, 1e-3),
+        "F-c step \{step}: plate (\{pl.0},\{pl.1},\{pl.2}x\{pl.3},r=\{pl.4}) != cap (\{exp_box.0},\{exp_box.1},\{exp_box.2}x\{exp_box.3})")
+      debug_assert(host.rect_calls.length() > 0, "F-c step \{step}: host.rect_calls empty")
+      let (_, _, hr) = host.rect_calls[host.rect_calls.length() - 1]
+      debug_assert(tray_chat_approx(hr.0, exp_box.0, 1e-3) && tray_chat_approx(hr.1, exp_box.1, 1e-3) && tray_chat_approx(hr.2, exp_box.2, 1e-3) && tray_chat_approx(hr.3, exp_box.3, 1e-3) && tray_chat_approx(hr.4, exp_box.3 * 0.5, 1e-3),
+        "F-c step \{step}: host.rect_calls (\{hr.0},\{hr.1},\{hr.2}x\{hr.3},r=\{hr.4}) != cap (\{exp_box.0},\{exp_box.1},\{exp_box.2}x\{exp_box.3})")
+    }
+    let av = match fly_test_avatar_info(wid) { Some(v) => v; None => panic("F-c step \{step}: av missing") }
+    debug_assert(tray_chat_approx(av.0, exp_av.0, 1e-3) && tray_chat_approx(av.1, exp_av.1, 1e-3) && tray_chat_approx(av.2, exp_av.2, 1e-3),
+      "F-c step \{step}: avatar mismatch")
+  }
+
+  // Settled: matches M1 resting 324x56 capsule at (panel_x + 8, panel_y).
+  t.run_for(200.0)
+  let cap_end = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-c end: cap missing") }
+  debug_assert(tray_chat_approx(cap_end.0, p.panel_x + TRAY_CALL_INSET, 0.5) && tray_chat_approx(cap_end.1, p.panel_y, 0.5) && tray_chat_approx(cap_end.2, TRAY_CALL_W, 0.5) && tray_chat_approx(cap_end.3, TRAY_CALL_H, 0.5),
+    "F-c end: resting capsule rect mismatch")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-d: reference recording fidelity checkpoints (close sz/vy, open vy/sz)" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini = (166.0, 15.0, mini_w)
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+  mini_sig.set_broadcast(true)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(700.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(700.0)
+
+  let p = tray_chat_placement_default
+  let mini_top = mini.1 - TRAY_CALL_MINI_H * 0.5
+  let close_sz_pts : Array[(Double, Double)] = [
+    (70.0, 0.481), (86.7, 0.665), (103.3, 0.818), (120.0, 0.922), (136.7, 0.965), (153.3, 1.0),
+  ]
+  let close_vy_pts : Array[(Double, Double)] = [
+    (136.7, 0.224), (186.7, 0.448), (236.7, 0.672), (303.3, 0.836), (353.3, 0.906), (403.3, 0.948), (486.7, 0.983), (553.3, 1.0),
+  ]
+
+  // Close fidelity: sample at exact timestamps from the real tree.
+  let t0_close = t.time()
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  let close_times : Array[Double] = [70.0, 86.7, 103.3, 120.0, 136.7, 153.3, 186.7, 236.7, 303.3, 353.3, 403.3, 486.7, 553.3]
+  for ct in close_times {
+    let adv = (t0_close + ct) - t.time()
+    if adv > 0.0 { t.frame(ms=adv) }
+    let cap = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-d close t=\{ct}: cap missing") }
+    let sz_meas = (TRAY_CALL_W - cap.2) / (TRAY_CALL_W - mini_w)
+    let vy_meas = (p.panel_y - cap.1) / (p.panel_y - mini_top)
+    for pt in close_sz_pts {
+      if (pt.0 - ct).abs() < 0.01 {
+        // cubic-bezier(.42,0,.58,1) over 150 ms yields 0.4427 at 70 ms (-0.0383 vs 0.481) and 0.6324 at 86.7 ms (-0.0326 vs 0.665).
+        debug_assert((sz_meas - pt.1).abs() <= 0.04, "F-d close sz t=\{ct}: got \{sz_meas} != \{pt.1} (+-0.04)")
+      }
+    }
+    for pt in close_vy_pts {
+      if (pt.0 - ct).abs() < 0.01 {
+        debug_assert((vy_meas - pt.1).abs() <= 0.05, "F-d close vy t=\{ct}: got \{vy_meas} != \{pt.1} (+-0.05)")
+      }
+    }
+  }
+  t.run_for(200.0)
+
+  // Open fidelity
+  let open_vy_pts : Array[(Double, Double)] = [
+    (16.7, 0.095), (50.0, 0.483), (66.7, 0.664), (116.7, 0.922), (150.0, 0.992),
+  ]
+  let open_sz_pts : Array[(Double, Double)] = [
+    (83.3, 0.087), (150.0, 0.485), (183.3, 0.654), (250.0, 0.836), (283.3, 0.893), (316.7, 0.938), (366.7, 0.969), (550.0, 0.997),
+  ]
+  let t0_open = t.time()
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  let open_times : Array[Double] = [16.7, 50.0, 66.7, 83.3, 116.7, 150.0, 183.3, 250.0, 283.3, 316.7, 366.7, 550.0]
+  for ot in open_times {
+    let adv = (t0_open + ot) - t.time()
+    if adv > 0.0 { t.frame(ms=adv) }
+    let cap = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-d open t=\{ot}: cap missing") }
+    let vy_prog = (cap.1 - mini_top) / (p.panel_y - mini_top)
+    let sz_prog = (cap.2 - mini_w) / (TRAY_CALL_W - mini_w)
+    for pt in open_vy_pts {
+      if (pt.0 - ot).abs() < 0.01 {
+        debug_assert((vy_prog - pt.1).abs() <= 0.1, "F-d open vy t=\{ot}: got \{vy_prog} != \{pt.1} (+-0.1)")
+      }
+    }
+    for pt in open_sz_pts {
+      if (pt.0 - ot).abs() < 0.01 {
+        debug_assert((sz_prog - pt.1).abs() <= 0.08, "F-d open sz t=\{ot}: got \{sz_prog} != \{pt.1} (+-0.08)")
+      }
+    }
+  }
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-e: landed geometry matches tray_call_mini (text & empty) and residual sz/vy ignored outside flight" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  for label in ["0:07", ""] {
+    let mini_w_ref = signals::ref_new(TRAY_CALL_MINI_H)
+    let mini_top = 15.0 - TRAY_CALL_MINI_H * 0.5
+
+    // Reference tree: tray_call_mini(label) placed centered at (166.0, 15.0) after Tester installs its text measurer.
+    let t_ref = ui::Tester::tree(fn(r : view::View) {
+      let (w, _) = tray_call_mini_size(label)
+      mini_w_ref.v = w
+      let mini_left = 166.0 - w * 0.5
+      let _ = r.box(fn(holder : view::View) -> Unit {
+        let _ = holder.over(view::Live::Is(true), edges=(Some(mini_left), Some(mini_top), None, None))
+        tray_call_mini(holder, label)
+      })
+    }, w=400.0, h=100.0, theme=comma_ui::ui_theme)
+    let mini_w = mini_w_ref.v
+    let mini = (166.0, 15.0, mini_w)
+    t_ref.frame(ms=16.0)
+    let mut ref_cap : Option[(Double, Double, Double, Double)] = None
+    let mut ref_av : Option[(Double, Double, Double)] = None
+    let mut ref_word : Option[(Double, Double, Double)] = None
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+        if a <= 0.01 { return }
+        if c.ground == comma_tokens::palette_base_black && c.w >= 18.0 && c.h >= 18.0 {
+          ref_cap = Some((x, y, c.w * s, c.h * s))
+        }
+        let mini_box = TRAY_CALL_MINI_FACE / TRAY_CHAT_ICON_DISC_SHARE
+        if tray_chat_approx(c.w, mini_box, 0.5) && tray_chat_approx(c.h, mini_box, 0.5) && c.tint != 0L {
+          let box_side = c.w * s
+          let disc = box_side * TRAY_CHAT_ICON_DISC_SHARE
+          ref_av = Some((x + box_side * 0.5, y + box_side * 0.5, disc))
+        }
+        if label != "" && c.words == label {
+          ref_word = Some((x, y + c.h * 0.5, c.w))
+        }
+      })
+      None => ()
+    }
+    let rc = match ref_cap { Some(v) => v; None => panic("F-e ref cap missing") }
+    let ra = match ref_av { Some(v) => v; None => panic("F-e ref av missing") }
+
+    // Flying tree at landed frame (sz = 1, vy = 1 after close flight reaches on_call_landed).
+    let m = tray_call_model()
+    let phase = if label == "" { comma_app_state::DesktopCallPhase::CallCalling } else { comma_app_state::DesktopCallPhase::CallConnected }
+    let conn = if label == "" { 0L } else { 1000L }
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+      comma_app_state::DesktopCallAct::FedCore(true, phase, "ws-personal", "sess-1", "", "", false, conn, [], []),
+    )))
+    let open_sig = signals::signal(false)
+    open_sig.set_broadcast(true)
+    let rev_sig = signals::signal(0)
+    rev_sig.set_broadcast(true)
+    let place_sig = signals::signal(tray_chat_placement_default)
+    place_sig.set_broadcast(true)
+    let focus_sig = signals::signal(true)
+    focus_sig.set_broadcast(true)
+    let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+    mini_sig.set_broadcast(true)
+    let landed_hit = signals::ref_new(false)
+    let cbs = TrayChatCallbacks::{
+      ..tray_chat_callbacks_noop,
+      call_ran_ms: fn() { 7000L },
+      call_mini: fn() { mini_sig.get() },
+      on_call_landed: fn() { landed_hit.v = true },
+    }
+    let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+    let host = TrayChatBackdropHost::install(true)
+    ui::set_window_tree(fn(_wid : Int, _what : String) {
+      fn(root : view::View) {
+        tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+      }
+    })
+    let wid = ui::window_open_here("tray-chat")
+    t.frame(ms=16.0)
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+    t.run_for(700.0)
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+    let mut steps = 0
+    while !landed_hit.v && steps < 80 {
+      t.frame(ms=1000.0 / 60.0)
+      steps += 1
+    }
+    debug_assert(landed_hit.v, "F-e (\{label}): on_call_landed did not fire")
+
+    let fc = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-e fly cap missing at landed") }
+    let fa = match fly_test_avatar_info(wid) { Some(v) => v; None => panic("F-e fly av missing at landed") }
+    debug_assert(tray_chat_approx(fc.0, rc.0, 1e-3) && tray_chat_approx(fc.1, rc.1, 1e-3) && tray_chat_approx(fc.2, rc.2, 1e-3) && tray_chat_approx(fc.3, rc.3, 1e-3),
+      "F-e (\{label}): cap mismatch fly=(\{fc.0},\{fc.1},\{fc.2}x\{fc.3}) ref=(\{rc.0},\{rc.1},\{rc.2}x\{rc.3})")
+    debug_assert(tray_chat_approx(fa.0, ra.0, 1e-3) && tray_chat_approx(fa.1, ra.1, 1e-3) && tray_chat_approx(fa.2, ra.2, 1e-3),
+      "F-e (\{label}): av mismatch fly=(\{fa.0},\{fa.1},\{fa.2}) ref=(\{ra.0},\{ra.1},\{ra.2})")
+    if label != "" {
+      let rw = match ref_word { Some(v) => v; None => panic("F-e ref word missing") }
+      let fw = match fly_test_word_full(wid, label) { Some(v) => v; None => panic("F-e fly word missing at landed") }
+      debug_assert(tray_chat_approx(fw.0, rw.0, 1e-3) && tray_chat_approx(fw.1 + fw.3 * 0.5, rw.1, 1e-3),
+        "F-e (\{label}): word pos mismatch fly=(\{fw.0},\{fw.1 + fw.3 * 0.5}) ref=(\{rw.0},\{rw.1})")
+    }
+    t.run_for(100.0)
+
+    // Residual sz_e/vy_e == 1 test: close via flight (leaves sz_e=1, vy_e=1), then set call_mini=None and open via M1 path.
+    if label == "0:07" {
+      t.run_for(700.0)
+      ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+      t.run_for(800.0)
+      // Now sz_e == 1, vy_e == 1, fly_mode == false. Disable call_mini and open via M1 path.
+      ui::as_window(wid, fn() { comma_ui::cause(fn() { mini_sig.set(None); rev_sig.set(2); open_sig.set(true) }) })
+      t.run_for(700.0)
+      let cap_m1 = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-e residual: cap missing") }
+      debug_assert(tray_chat_approx(cap_m1.2, TRAY_CALL_W, 0.5) && tray_chat_approx(cap_m1.3, TRAY_CALL_H, 0.5),
+        "F-e residual: M1 path must ignore residual sz_e/vy_e, got \{cap_m1.2}x\{cap_m1.3}")
+    }
+
+    ui::window_close_here(wid)
+    hostapi::set_host(host.before)
+    t.dispose()
+    t_ref.dispose()
+  }
+
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-f: mid-flight reversals (close->open and open->close) have no jump and reach endpoints" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini = (166.0, 15.0, mini_w)
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+  mini_sig.set_broadcast(true)
+  let landed = signals::ref_new(0)
+  let finished = signals::ref_new(0)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+    on_call_landed: fn() { landed.v += 1 },
+    on_close_finished: fn() { finished.v += 1 },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(700.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(700.0)
+
+  let dt = 1000.0 / 60.0
+  let p = tray_chat_placement_default
+
+  // 1. Close halfway (~100 ms), then reverse to open!
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  for _i in 0..<6 { t.frame(ms=dt) }
+  let before_rev1 = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-f rev1 before missing") }
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.frame(ms=dt)
+  let after_rev1 = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-f rev1 after missing") }
+  debug_assert((after_rev1.2 - before_rev1.2).abs() < 45.0, "F-f close->open: w jumped from \{before_rev1.2} to \{after_rev1.2}")
+  debug_assert((after_rev1.1 - before_rev1.1).abs() < 12.0, "F-f close->open: y jumped from \{before_rev1.1} to \{after_rev1.1}")
+  t.run_for(700.0)
+  let end_rev1 = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-f rev1 end missing") }
+  debug_assert(tray_chat_approx(end_rev1.2, TRAY_CALL_W, 0.5) && tray_chat_approx(end_rev1.1, p.panel_y, 0.5), "F-f close->open: must settle at panel")
+  debug_assert(landed.v == 0 && finished.v == 0, "F-f close->open: must not fire landed/finished")
+
+  // 2. Close fully, then open halfway (~100 ms), then reverse to close!
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(800.0)
+  debug_assert(landed.v == 1 && finished.v == 1, "F-f: full close completed")
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(3); open_sig.set(true) }) })
+  for _i in 0..<7 { t.frame(ms=dt) }
+  let before_rev2 = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-f rev2 before missing") }
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.frame(ms=dt)
+  let after_rev2 = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-f rev2 after missing") }
+  debug_assert((after_rev2.2 - before_rev2.2).abs() < 45.0, "F-f open->close: w jumped from \{before_rev2.2} to \{after_rev2.2}")
+  debug_assert((after_rev2.1 - before_rev2.1).abs() < 12.0, "F-f open->close: y jumped from \{before_rev2.1} to \{after_rev2.1}")
+  t.run_for(800.0)
+  debug_assert(landed.v == 2 && finished.v == 2, "F-f open->close: must land and finish")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-g: hang up mid-flight finishes close immediately or snaps to resting chat panel on open" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini = (166.0, 15.0, mini_w)
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+  mini_sig.set_broadcast(true)
+  let finished = signals::ref_new(0)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+    on_close_finished: fn() { finished.v += 1 },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(700.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(700.0)
+
+  // Hang up mid close flight -> same frame on_close_finished & hidden.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.frame(ms=50.0)
+  debug_assert(finished.v == 0, "F-g close: still flying")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  t.frame(ms=16.0)
+  debug_assert(finished.v == 1, "F-g close: hangup mid-flight must call on_close_finished immediately")
+  debug_assert(fly_test_cap_rect(wid) is None, "F-g close: capsule gone after hangup")
+
+  // Start another call while closed, open via flight, hang up mid open flight -> resting chat panel.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-2", "", "", false, 2000L, [], []),
+  )))
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.frame(ms=50.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  t.frame(ms=16.0)
+  debug_assert(fly_test_cap_rect(wid) is None, "F-g open: black capsule gone after hangup")
+  ui::as_window(wid, fn() {
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is Some(_), "F-g open: chat panel call button present")
+  })
+  let r_end = host.rect_calls[host.rect_calls.length() - 1].2
+  debug_assert(tray_chat_approx(r_end.2, TRAY_CHAT_WIDTH, 0.5), "F-g open: glass snapped to 340pt chat panel, got \{r_end.2}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-i: reduced motion lands on frame 1 (after_drawn_frame finishes after draw) and reopens to panel on frame 1" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_reduced_motion(Some(true))
+
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini = (166.0, 15.0, mini_w)
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+  mini_sig.set_broadcast(true)
+  let events : Array[String] = []
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+    on_call_landed: fn() { events.push("landed") },
+    on_close_finished: fn() { events.push("finished") },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.frame(ms=16.0)
+  let cap1 = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-i frame 1: cap missing") }
+  debug_assert(tray_chat_approx(cap1.2, mini_w, 0.5) && tray_chat_approx(cap1.3, TRAY_CALL_MINI_H, 0.5), "F-i frame 1: landed at mini size, got \{cap1.2}x\{cap1.3}")
+  debug_assert(events.length() == 2 && events[0] == "landed" && events[1] == "finished", "F-i frame 1: landed drawn then after_drawn_frame finished, got len=\{events.length()}")
+
+  // Reopen from mini capsule under reduced motion: frame 1 lands immediately at 324x56 panel position.
+  let p = tray_chat_placement_default
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.frame(ms=16.0)
+  let cap_open = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-i reopen frame 1: cap missing") }
+  debug_assert(tray_chat_approx(cap_open.0, p.panel_x + TRAY_CALL_INSET, 0.5) && tray_chat_approx(cap_open.1, p.panel_y, 0.5) && tray_chat_approx(cap_open.2, TRAY_CALL_W, 0.5) && tray_chat_approx(cap_open.3, TRAY_CALL_H, 0.5),
+    "F-i reopen frame 1: must land at 324x56 panel rect, got (\{cap_open.0},\{cap_open.1},\{cap_open.2}x\{cap_open.3})")
+
+  ui::set_reduced_motion(None)
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-j: three status-row modes (connected timer, calling 22x22, reconnecting crossfade)" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  // Mode 2: Calling (mini has no text -> 22x22, status word shrinks & fades).
+  {
+    let m = tray_call_model()
+    let open_sig = signals::signal(false)
+    open_sig.set_broadcast(true)
+    let rev_sig = signals::signal(0)
+    rev_sig.set_broadcast(true)
+    let place_sig = signals::signal(tray_chat_placement_default)
+    place_sig.set_broadcast(true)
+    let focus_sig = signals::signal(true)
+    focus_sig.set_broadcast(true)
+    let mini = (166.0, 15.0, TRAY_CALL_MINI_H)
+    let cbs = TrayChatCallbacks::{
+      ..tray_chat_callbacks_noop,
+      call_ran_ms: fn() { 0L },
+      call_mini: fn() { Some(mini) },
+    }
+    let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+    let host = TrayChatBackdropHost::install(true)
+    ui::set_window_tree(fn(_wid : Int, _what : String) {
+      fn(root : view::View) {
+        tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+      }
+    })
+    let wid = ui::window_open_here("tray-chat")
+    t.frame(ms=16.0)
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+    t.run_for(700.0)
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+      comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallCalling, "ws-personal", "sess-1", "", "", false, 0L, [], []),
+    )))
+    t.run_for(700.0)
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+    t.frame(ms=75.0)
+    let st_mid = match fly_test_word_full(wid, msg("voice_call_calling")) { Some(v) => v; None => panic("F-j mode 2: calling word missing mid-flight") }
+    debug_assert(st_mid.5 < 0.7 && st_mid.4 < 0.7, "F-j mode 2: calling status must shrink & fade, got scale=\{st_mid.5} alpha=\{st_mid.4}")
+    t.frame(ms=100.0)
+    let cap_end = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-j mode 2: cap missing") }
+    debug_assert(tray_chat_approx(cap_end.2, TRAY_CALL_MINI_H, 0.5) && tray_chat_approx(cap_end.3, TRAY_CALL_MINI_H, 0.5), "F-j mode 2: lands at 22x22, got \{cap_end.2}x\{cap_end.3}")
+    ui::window_close_here(wid)
+    hostapi::set_host(host.before)
+    t.dispose()
+  }
+
+  // Mode 3: Reconnecting while connected (status "Reconnecting..." shrinks/fades, white "0:07" fades in at landed spot).
+  {
+    let m = tray_call_model()
+    let open_sig = signals::signal(false)
+    open_sig.set_broadcast(true)
+    let rev_sig = signals::signal(0)
+    rev_sig.set_broadcast(true)
+    let place_sig = signals::signal(tray_chat_placement_default)
+    place_sig.set_broadcast(true)
+    let focus_sig = signals::signal(true)
+    focus_sig.set_broadcast(true)
+    let (mini_w, _) = tray_call_mini_size("0:07")
+    let mini = (166.0, 15.0, mini_w)
+    let cbs = TrayChatCallbacks::{
+      ..tray_chat_callbacks_noop,
+      call_ran_ms: fn() { 7000L },
+      call_mini: fn() { Some(mini) },
+    }
+    let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+    let host = TrayChatBackdropHost::install(true)
+    ui::set_window_tree(fn(_wid : Int, _what : String) {
+      fn(root : view::View) {
+        tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+      }
+    })
+    let wid = ui::window_open_here("tray-chat")
+    t.frame(ms=16.0)
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+    t.run_for(700.0)
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+      comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallReconnecting, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+    )))
+    t.run_for(700.0)
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+    t.frame(ms=90.0)
+    let rec_mid = match fly_test_word_full(wid, msg("voice_call_reconnecting")) { Some(v) => v; None => panic("F-j mode 3: reconnecting missing") }
+    let alt_mid = match fly_test_word_full(wid, "0:07") { Some(v) => v; None => panic("F-j mode 3: white timer overlay missing") }
+    debug_assert(rec_mid.5 < 0.5 && rec_mid.4 < 0.5, "F-j mode 3: reconnecting shrinks & fades, scale=\{rec_mid.5} alpha=\{rec_mid.4}")
+    debug_assert(alt_mid.4 > 0.5 && tray_chat_approx(alt_mid.6, 1.0, 0.02), "F-j mode 3: white 0:07 fades in, alpha=\{alt_mid.4} ink=\{alt_mid.6}")
+    t.frame(ms=100.0)
+    let alt_end = match fly_test_word_full(wid, "0:07") { Some(v) => v; None => panic("F-j mode 3: white timer missing at end") }
+    debug_assert(alt_end.4 >= 0.99, "F-j mode 3: white 0:07 alpha=1 at sz=1, got \{alt_end.4}")
+    ui::window_close_here(wid)
+    hostapi::set_host(host.before)
+    t.dispose()
+  }
+
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-k: close during T6 while call_mini is Some fires on_call_landed at t0 then M1 close" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini = (166.0, 15.0, mini_w)
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+  mini_sig.set_broadcast(true)
+  let events : Array[String] = []
+  let last_hits : signals::Ref[Array[(Double, Double, Double, Double)]] = signals::ref_new([])
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+    on_hit_rects: fn(r) { last_hits.v = r },
+    on_call_landed: fn() { events.push("landed") },
+    on_close_finished: fn() { events.push("finished") },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(700.0)
+  // Start call and wait only 100 ms (mid-T6, so can_fly_close is false).
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(100.0)
+
+  // Close with call_mini = Some: frame 1 must immediately fire on_call_landed once, then M1 close runs and on_close_finished fires after.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.frame(ms=16.0)
+  debug_assert(events.length() == 1 && events[0] == "landed", "F-k frame 1: on_call_landed must fire once at t0 when falling back to M1 close, got len=\{events.length()}")
+  t.run_for(900.0)
+  debug_assert(events.length() == 2 && events[0] == "landed" && events[1] == "finished", "F-k end: exact sequence [landed, finished], got len=\{events.length()}")
+
+  // Part 2 (M2.1 1.4): fallback close while call glass + composer are mid-T8 (130ms after expand), then reopen 300ms later
+  // before maybe_finish runs -> must reset expanded/call_glass/glass_e/comp_e so composer does not come back on reopen.
+  events.clear()
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.run_for(700.0)
+  // Expand call glass + composer
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_expand")) })
+  t.run_for(130.0)
+  // Close during T8 (can_fly_close is false, call_mini is Some -> fallback_handed = true + on_call_landed at t0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(300.0)
+  // Reopen before M1 maybe_finish completes (300ms < 550ms highlight hold)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(3); open_sig.set(true) }) })
+  t.run_for(700.0)
+  let p = tray_chat_placement_default
+  let r_reopen = host.rect_calls[host.rect_calls.length() - 1].2
+  debug_assert(tray_chat_approx(r_reopen.2, TRAY_CALL_W, 0.5) && tray_chat_approx(r_reopen.3, TRAY_CALL_H, 0.5),
+    "F-k part 2: glass must stay collapsed after reopen from fallback close, got \{r_reopen.2}x\{r_reopen.3}")
+  debug_assert(last_hits.v == [(p.panel_x + TRAY_CALL_INSET, p.panel_y, TRAY_CALL_W, TRAY_CALL_H)],
+    "F-k part 2: hit rects must be capsule-only after reopen, got len=\{last_hits.v.length()}")
+  let mut composer_alpha = 0.0
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => {
+        tr.each_drawn_scaled(fn(c : view::Content, _x : Double, y : Double, a : Double, _s : Double) {
+          if y > p.panel_y + TRAY_CALL_H + 5.0 && a > composer_alpha {
+            composer_alpha = a
+          }
+        })
+      }
+      None => ()
+    }
+  })
+  debug_assert(composer_alpha <= 0.01, "F-k part 2: composer/glass below capsule must have alpha 0 after reopen, got \{composer_alpha}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-l: mid-flight Calling->Connected width change keeps words inside capsule and matches landed mini (accepted & refused)" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let dt = 1000.0 / 60.0
+  let p = tray_chat_placement_default
+
+  for accept in [true, false] {
+    let ref_label = if accept { "0:00" } else { "" }
+    let mini_w_wide_ref = signals::ref_new(TRAY_CALL_MINI_H)
+    let mini_cx = 166.0
+    let mini_cy = 15.0
+
+    // Reference standalone mini capsule (measure inside Tester so text measurer is installed)
+    let t_ref = ui::Tester::tree(fn(root : view::View) {
+      let (w_wide, _) = tray_call_mini_size("0:00")
+      mini_w_wide_ref.v = w_wide
+      let ref_w = if accept { w_wide } else { TRAY_CALL_MINI_H }
+      let _ = root.box(fn(box : view::View) {
+        let _ = box.over(view::Live::Is(true), edges=(Some(mini_cx - ref_w * 0.5), Some(mini_cy - TRAY_CALL_MINI_H * 0.5), None, None))
+        tray_call_mini(box, ref_label)
+      })
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    let mini_w_wide = mini_w_wide_ref.v
+    t_ref.frame(ms=16.0)
+    let mut ref_cap : Option[(Double, Double, Double, Double)] = None
+    let mut ref_av : Option[(Double, Double, Double)] = None
+    let mut ref_word : Option[(Double, Double)] = None
+    match ui::view_tree() {
+      Some(tr) => {
+        tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+          if a <= 0.01 { return }
+          if c.ground == comma_tokens::palette_base_black && c.w >= 18.0 && c.h >= 18.0 {
+            ref_cap = Some((x, y, c.w * s, c.h * s))
+          }
+          let mini_box = TRAY_CALL_MINI_FACE / TRAY_CHAT_ICON_DISC_SHARE
+          if tray_chat_approx(c.w, mini_box, 0.5) && tray_chat_approx(c.h, mini_box, 0.5) && c.tint != 0L {
+            let box_side = c.w * s
+            let disc = box_side * TRAY_CHAT_ICON_DISC_SHARE
+            ref_av = Some((x + box_side * 0.5, y + box_side * 0.5, disc))
+          }
+          if ref_label != "" && c.words == ref_label {
+            ref_word = Some((x, y + c.h * 0.5))
+          }
+        })
+      }
+      None => ()
+    }
+    let rc = match ref_cap { Some(v) => v; None => panic("F-l ref cap missing") }
+    let ra = match ref_av { Some(v) => v; None => panic("F-l ref av missing") }
+
+    // Flying tree: starts in CallCalling (empty mini label, target w = 22)
+    let m = tray_call_model()
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+      comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallCalling, "ws-personal", "sess-1", "", "", false, 0L, [], []),
+    )))
+    let open_sig = signals::signal(false)
+    open_sig.set_broadcast(true)
+    let rev_sig = signals::signal(0)
+    rev_sig.set_broadcast(true)
+    let place_sig = signals::signal(p)
+    place_sig.set_broadcast(true)
+    let focus_sig = signals::signal(true)
+    focus_sig.set_broadcast(true)
+    let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some((mini_cx, mini_cy, TRAY_CALL_MINI_H)))
+    mini_sig.set_broadcast(true)
+    let landed_hit = signals::ref_new(false)
+    let cbs = TrayChatCallbacks::{
+      ..tray_chat_callbacks_noop,
+      call_ran_ms: fn() { 0L },
+      call_mini: fn() { mini_sig.get() },
+      on_call_landed: fn() { landed_hit.v = true },
+    }
+    let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+    let host = TrayChatBackdropHost::install(true)
+    ui::set_window_tree(fn(_wid : Int, _what : String) {
+      fn(root : view::View) {
+        tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+      }
+    })
+    let wid = ui::window_open_here("tray-chat")
+    t.frame(ms=16.0)
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+    t.run_for(700.0)
+
+    // Close panel -> fly 5 frames -> connect call mid-flight
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+    for _ in 0..<5 { t.frame(ms=dt) }
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+      comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+    )))
+    if accept {
+      ui::as_window(wid, fn() { comma_ui::cause(fn() { mini_sig.set(Some((mini_cx, mini_cy, mini_w_wide))) }) })
+    }
+
+    let mut steps = 0
+    while !landed_hit.v && steps < 80 {
+      t.frame(ms=dt)
+      steps += 1
+      let fc = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-l step \{steps}: cap missing") }
+      match fly_test_word_full(wid, "0:00") {
+        Some(fw) if fw.4 > 0.01 => {
+          let word_right = fw.0 + fw.2 * fw.5
+          debug_assert(fw.0 >= fc.0 - 0.5 && word_right <= fc.0 + fc.2 + 0.5,
+            "F-l (accept=\{accept}) step \{steps}: status word [\{fw.0}, \{word_right}] outside capsule [\{fc.0}, \{fc.0 + fc.2}]")
+        }
+        _ => ()
+      }
+    }
+    debug_assert(landed_hit.v, "F-l (accept=\{accept}): on_call_landed did not fire")
+
+    let fc = match fly_test_cap_rect(wid) { Some(v) => v; None => panic("F-l landed: cap missing") }
+    let fa = match fly_test_avatar_info(wid) { Some(v) => v; None => panic("F-l landed: av missing") }
+    debug_assert(tray_chat_approx(fc.0, rc.0, 1e-3) && tray_chat_approx(fc.1, rc.1, 1e-3) && tray_chat_approx(fc.2, rc.2, 1e-3) && tray_chat_approx(fc.3, rc.3, 1e-3),
+      "F-l (accept=\{accept}): landed cap mismatch fly=(\{fc.0},\{fc.1},\{fc.2}x\{fc.3}) ref=(\{rc.0},\{rc.1},\{rc.2}x\{rc.3})")
+    debug_assert(tray_chat_approx(fa.0, ra.0, 1e-3) && tray_chat_approx(fa.1, ra.1, 1e-3) && tray_chat_approx(fa.2, ra.2, 1e-3),
+      "F-l (accept=\{accept}): landed av mismatch fly=(\{fa.0},\{fa.1},\{fa.2}) ref=(\{ra.0},\{ra.1},\{ra.2})")
+    if accept {
+      let rw = match ref_word { Some(v) => v; None => panic("F-l ref word missing") }
+      let fw = match fly_test_word_full(wid, "0:00") { Some(v) => v; None => panic("F-l landed word missing") }
+      debug_assert(fw.4 >= 0.99 && tray_chat_approx(fw.0, rw.0, 1e-3) && tray_chat_approx(fw.1 + fw.3 * 0.5, rw.1, 1e-3),
+        "F-l (accept=true): landed word mismatch fly=(\{fw.0},\{fw.1 + fw.3 * 0.5},a=\{fw.4}) ref=(\{rw.0},\{rw.1})")
+    } else {
+      match fly_test_word_full(wid, "0:00") {
+        Some(fw) => debug_assert(fw.4 <= 0.01, "F-l (accept=false): landed 22x22 must have word alpha 0, got \{fw.4}")
+        None => ()
+      }
+    }
+
+    ui::window_close_here(wid)
+    hostapi::set_host(host.before)
+    t.dispose()
+    t_ref.dispose()
+  }
+
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-m: T9 close resets chevron_e to 0 so reopen and post-hangup open fade chevron after delay" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some((166.0, 15.0, mini_w)))
+  mini_sig.set_broadcast(true)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+  }
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(700.0)
+  debug_assert(fly_test_chevron_alpha(wid) >= 0.99, "F-m: chevron visible before close")
+
+  // Part 1: T9 close -> reopen in call
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(800.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.frame(ms=16.0)
+  debug_assert(fly_test_chevron_alpha(wid) <= 0.01, "F-m part 1 (16ms): chevron must be 0 before delay, got \{fly_test_chevron_alpha(wid)}")
+  t.run_for(TRAY_CHAT_CHEVRON_OPEN_DELAY_MS - 30.0)
+  debug_assert(fly_test_chevron_alpha(wid) <= 0.01, "F-m part 1 (pre-delay): chevron must still be 0, got \{fly_test_chevron_alpha(wid)}")
+  t.run_for(TRAY_CHAT_CHEVRON_OPEN_DURATION_MS + 100.0)
+  debug_assert(fly_test_chevron_alpha(wid) >= 0.99, "F-m part 1 (post-delay): chevron must reach 1, got \{fly_test_chevron_alpha(wid)}")
+
+  // Part 2: T9 close -> hang up while closed -> normal open
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(800.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(false, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { mini_sig.set(None); rev_sig.set(3); open_sig.set(true) }) })
+  t.frame(ms=16.0)
+  debug_assert(fly_test_chevron_alpha(wid) <= 0.01, "F-m part 2 (16ms): chevron must be 0 before delay, got \{fly_test_chevron_alpha(wid)}")
+  t.run_for(TRAY_CHAT_CHEVRON_OPEN_DELAY_MS - 30.0)
+  debug_assert(fly_test_chevron_alpha(wid) <= 0.01, "F-m part 2 (pre-delay): chevron must still be 0, got \{fly_test_chevron_alpha(wid)}")
+  t.run_for(TRAY_CHAT_CHEVRON_OPEN_DURATION_MS + 100.0)
+  debug_assert(fly_test_chevron_alpha(wid) >= 0.99, "F-m part 2 (post-delay): chevron must reach 1, got \{fly_test_chevron_alpha(wid)}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-n: timer ticks across second boundary during close flight (0:07 -> 0:08 before landing)" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:08")
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some((166.0, 15.0, mini_w)))
+  mini_sig.set_broadcast(true)
+  let ran_ms = signals::ref_new(7100L)
+  let landed_hit = signals::ref_new(false)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { ran_ms.v },
+    call_mini: fn() { mini_sig.get() },
+    on_call_landed: fn() { landed_hit.v = true },
+  }
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  // Advance 700ms cleanly in 10ms steps while updating ran_ms so timer chain is synced to 7800ms.
+  for _ in 0..<70 {
+    ran_ms.v += 10L
+    t.frame(ms=10.0)
+  }
+  debug_assert(ran_ms.v == 7800L, "F-n: ran_ms must be 7800 at close")
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  let mut steps = 0
+  while !landed_hit.v && steps < 80 {
+    ran_ms.v += 17L
+    t.frame(ms=17.0)
+    steps += 1
+  }
+  debug_assert(landed_hit.v, "F-n: on_call_landed did not fire")
+  let w08 = match fly_test_word_full(wid, "0:08") { Some(v) => v; None => panic("F-n: landed frame must show 0:08, not stale 0:07") }
+  debug_assert(w08.4 >= 0.99, "F-n: 0:08 must be visible on landed frame, got alpha=\{w08.4}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly F-o: close mid-open-flight when host supplies call_mini=None exits fly_mode and runs normal M1 close" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some((166.0, 15.0, mini_w)))
+  mini_sig.set_broadcast(true)
+  let events : Array[String] = []
+  let tray_updates : Array[hostapi::TrayUpdate] = []
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+    on_call_landed: fn() { events.push("landed") },
+    on_close_finished: fn() { events.push("finished") },
+    on_tray_update: fn(u) { tray_updates.push(u) },
+  }
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  // Open from mini capsule and advance 100ms (mid-open-flight, cur_fly == true).
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(100.0)
+
+  // Close with host refusing slot (call_mini = None): must exit fly_mode and run normal M1 close (never fire on_call_landed).
+  let n0 = tray_updates.length()
+  ui::as_window(wid, fn() {
+    comma_ui::cause(fn() {
+      signals::batch(fn() {
+        mini_sig.set(None)
+        open_sig.set(false)
+      })
+    })
+  })
+  t.run_for(900.0)
+  debug_assert(events.length() == 1 && events[0] == "finished",
+    "F-o: must not fire on_call_landed and must fire on_close_finished once, got len=\{events.length()}")
+  debug_assert(tray_updates.length() == n0 + 2,
+    "F-o: expected 2 tray_updates after close (restore + pressed=false), got \{tray_updates.length() - n0}")
+  let u0 = tray_updates[n0]
+  let u1 = tray_updates[n0 + 1]
+  debug_assert(u0.icon_png == Some("") && u0.template == Some(true) && u0.length is None,
+    "F-o: update[n0] must restore template icon without length, got template=\{u0.template == Some(true)} pressed=\{u0.pressed == Some(false)}")
+  debug_assert(u1.pressed == Some(false) && u1.length is None,
+    "F-o: update[n0+1] must release pressed without length, got template=\{u1.template == Some(true)} pressed=\{u1.pressed == Some(false)}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat U2-1: tray_call_fly_plate endpoints, ge=0 fallback, and monotonic width shrink" {
+  let panel_x = 12.0
+  let panel_y = 35.0
+  let glass_h = 128.0
+  let mini = (166.0, 15.0, 62.0)
+  debug_assert(tray_chat_approx(TRAY_CALL_MINI_FACE, 17.6, 1e-6), "U2-1: TRAY_CALL_MINI_FACE must stay 17.6, got \{TRAY_CALL_MINI_FACE}")
+
+  let cap0 = tray_call_fly_box(panel_x, panel_y, 1.0, mini, 0.0, 0.0)
+  let p_rest = tray_call_fly_plate(cap0, glass_h, 1.0, 1.0)
+  debug_assert(
+    tray_chat_approx(p_rest.0, panel_x, 1e-6) &&
+    tray_chat_approx(p_rest.1, panel_y, 1e-6) &&
+    tray_chat_approx(p_rest.2, TRAY_CHAT_WIDTH, 1e-6) &&
+    tray_chat_approx(p_rest.3, glass_h, 1e-6) &&
+    tray_chat_approx(p_rest.4, TRAY_CHAT_RADIUS, 1e-6),
+    "U2-1: g=1, ge=1 must match resting glass plate: got (\{p_rest.0},\{p_rest.1},\{p_rest.2}x\{p_rest.3},r=\{p_rest.4})",
+  )
+
+  let p_g0 = tray_call_fly_plate(cap0, glass_h, 1.0, 0.0)
+  debug_assert(
+    tray_chat_approx(p_g0.0, cap0.0, 1e-6) &&
+    tray_chat_approx(p_g0.1, cap0.1, 1e-6) &&
+    tray_chat_approx(p_g0.2, cap0.2, 1e-6) &&
+    tray_chat_approx(p_g0.3, cap0.3, 1e-6) &&
+    tray_chat_approx(p_g0.4, cap0.3 * 0.5, 1e-6),
+    "U2-1: g=0 must equal cap_box with radius ch/2",
+  )
+
+  for g in [0.0, 0.5, 1.0] {
+    let p_ge0 = tray_call_fly_plate(cap0, glass_h, 0.0, g)
+    debug_assert(
+      tray_chat_approx(p_ge0.0, cap0.0, 1e-6) &&
+      tray_chat_approx(p_ge0.1, cap0.1, 1e-6) &&
+      tray_chat_approx(p_ge0.2, cap0.2, 1e-6) &&
+      tray_chat_approx(p_ge0.3, cap0.3, 1e-6) &&
+      tray_chat_approx(p_ge0.4, cap0.3 * 0.5, 1e-6),
+      "U2-1: ge=0 must equal cap_box for g=\{g}",
+    )
+  }
+
+  let mut prev_w = 1.0e9
+  for sz in [0.0, 0.25, 0.5, 0.75, 1.0] {
+    let cap_k = tray_call_fly_box(panel_x, panel_y, 1.0, mini, sz, sz)
+    let pk = tray_call_fly_plate(cap_k, glass_h, 1.0, 1.0 - sz)
+    debug_assert(pk.2 < prev_w, "U2-1: plate width must strictly decrease with sz: sz=\{sz} w=\{pk.2} prev=\{prev_w}")
+    prev_w = pk.2
+  }
+}
+
+test "tray chat U2-2: closing connected call with expanded glass shrinks backdrop rect along tray_call_fly_plate to mini capsule" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini = (166.0, 15.0, mini_w)
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+  mini_sig.set_broadcast(true)
+  let landed = signals::ref_new(false)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+    on_call_landed: fn() { landed.v = true },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(700.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(700.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_expand")) })
+  t.run_for(700.0)
+
+  let p = tray_chat_placement_default
+  debug_assert(host.rect_calls.length() > 0, "U2-2: host.rect_calls non-empty after glass expand")
+  let (_, _, rest_hr) = host.rect_calls[host.rect_calls.length() - 1]
+  let glass_h_rest = rest_hr.3
+  debug_assert(tray_chat_approx(rest_hr.2, TRAY_CHAT_WIDTH, 0.5) && glass_h_rest > TRAY_CALL_H + 20.0,
+    "U2-2: glass expanded before close: \{rest_hr.2}x\{glass_h_rest}")
+
+  let dt = 1000.0 / 60.0
+  let t0 = t.time()
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+
+  let mut mid_shrunk = 0
+  let mut last_hr = rest_hr
+  for step in 1..<45 {
+    t.frame(ms=dt)
+    let elapsed = t.time() - t0
+    let exp_sz = fly_test_ease_in_out(elapsed / TRAY_CALL_FLY_CLOSE_SIZE_MS)
+    let exp_vy = fly_test_spring_crit(elapsed, TRAY_CALL_FLY_CLOSE_VY_DELAY_MS, TRAY_CALL_FLY_CLOSE_VY_STIFFNESS, TRAY_CALL_FLY_CLOSE_VY_THRESHOLD)
+    let exp_g = 1.0 - exp_sz
+    let exp_cap = tray_call_fly_box(p.panel_x, p.panel_y, 1.0, mini, exp_sz, exp_vy)
+    let exp_plate = tray_call_fly_plate(exp_cap, glass_h_rest, 1.0, exp_g)
+    let (_, _, hr) = host.rect_calls[host.rect_calls.length() - 1]
+    last_hr = hr
+    debug_assert(
+      tray_chat_approx(hr.0, exp_plate.0, 0.5) &&
+      tray_chat_approx(hr.1, exp_plate.1, 0.5) &&
+      tray_chat_approx(hr.2, exp_plate.2, 0.5) &&
+      tray_chat_approx(hr.3, exp_plate.3, 0.5) &&
+      tray_chat_approx(hr.4, exp_plate.4, 0.5),
+      "U2-2 step \{step} (sz=\{exp_sz}): backdrop (\{hr.0},\{hr.1},\{hr.2}x\{hr.3},r=\{hr.4}) != tray_call_fly_plate (\{exp_plate.0},\{exp_plate.1},\{exp_plate.2}x\{exp_plate.3},r=\{exp_plate.4})",
+    )
+    if exp_sz > 0.2 && exp_sz < 0.8 {
+      debug_assert(hr.2 < TRAY_CHAT_WIDTH - 1.0, "U2-2 step \{step}: mid-flight plate width must shrink < 339, got \{hr.2}")
+      mid_shrunk += 1
+    }
+    if landed.v { break }
+  }
+  debug_assert(landed.v, "U2-2: call close must reach landed")
+  debug_assert(mid_shrunk >= 3, "U2-2: need >= 3 mid-flight shrunk frames, got \{mid_shrunk}")
+  let mini_left = mini.0 - mini_w * 0.5
+  let mini_top = mini.1 - TRAY_CALL_MINI_H * 0.5
+  debug_assert(
+    tray_chat_approx(last_hr.0, mini_left, 0.5) &&
+    tray_chat_approx(last_hr.1, mini_top, 0.5) &&
+    tray_chat_approx(last_hr.2, mini_w, 0.5) &&
+    tray_chat_approx(last_hr.3, TRAY_CALL_MINI_H, 0.5) &&
+    tray_chat_approx(last_hr.4, TRAY_CALL_MINI_H * 0.5, 0.5),
+    "U2-2: last flight frame backdrop (\{last_hr.0},\{last_hr.1},\{last_hr.2}x\{last_hr.3},r=\{last_hr.4}) != mini capsule (\{mini_left},\{mini_top},\{mini_w}x\{TRAY_CALL_MINI_H})",
+  )
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat U2-3: mid-flight composer painted box stays inside shrinking glass plate" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini = (166.0, 15.0, mini_w)
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+  mini_sig.set_broadcast(true)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(700.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(700.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_expand")) })
+  t.run_for(700.0)
+
+  let dt = 1000.0 / 60.0
+  let t0 = t.time()
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+
+  // Advance to mid-flight (0.35 < sz < 0.65) where plate width is shrunk and composer is still visible.
+  let mut checked = false
+  for _step in 1..<25 {
+    t.frame(ms=dt)
+    let elapsed = t.time() - t0
+    let exp_sz = fly_test_ease_in_out(elapsed / TRAY_CALL_FLY_CLOSE_SIZE_MS)
+    if exp_sz >= 0.4 && exp_sz <= 0.6 {
+      let (_, _, hr) = host.rect_calls[host.rect_calls.length() - 1]
+      let (px, py, pw, ph, _) = hr
+      debug_assert(pw < TRAY_CHAT_WIDTH - 40.0, "U2-3: mid-flight plate must be shrunk, got w=\{pw}")
+      let mut comp_box : Option[(Double, Double, Double, Double)] = None
+      ui::as_window(wid, fn() {
+        match ui::view_tree() {
+          Some(tr) => {
+            tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+              if c.w >= 250.0 && c.w <= TRAY_CHAT_WIDTH + 0.5 && c.h >= 24.0 && c.h <= 60.0 && c.ground != 0L && c.ground != comma_tokens::palette_base_black && a > 0.01 {
+                comp_box = Some((x, y, c.w * s, c.h * s))
+              }
+            })
+          }
+          None => ()
+        }
+      })
+      let (cx, cy, cw, ch) = match comp_box {
+        Some(b) => b
+        None => panic("U2-3: composer painted box not found at mid-flight sz=\{exp_sz}")
+      }
+      debug_assert(
+        cx >= px - 0.5 &&
+        cy >= py - 0.5 &&
+        cx + cw <= px + pw + 0.5 &&
+        cy + ch <= py + ph + 0.5,
+        "U2-3: composer (\{cx},\{cy},\{cw}x\{ch}) must stay inside glass plate (\{px},\{py},\{pw}x\{ph}) ± 0.5pt",
+      )
+      checked = true
+      break
+    }
+  }
+  debug_assert(checked, "U2-3: did not hit mid-flight window 0.4..0.6")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call fly port2-F5: normal close -> call open fly -> hangup restores logo alpha to 1, and next normal close still hands off to 0" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  let mini = (166.0, 15.0, mini_w)
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+  mini_sig.set_broadcast(true)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() { 7000L },
+    call_mini: fn() { mini_sig.get() },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let mark_alpha = fn(wid : Int) -> Double {
+    let mut best = 0.0
+    ui::as_window(wid, fn() {
+      match ui::view_tree() {
+        Some(tr) => tr.each_drawn(fn(c : view::Content, _x : Double, _y : Double, a : Double) {
+          if tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) {
+            if a > best { best = a }
+          }
+        })
+        None => ()
+      }
+    })
+    best
+  }
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+
+  // 1. Normal open -> settle -> logo alpha == 1.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(700.0)
+  debug_assert(tray_chat_approx(mark_alpha(wid), 1.0, 0.01), "F5 step 1: logo alpha after normal open must be 1, got \{mark_alpha(wid)}")
+
+  // 2. Normal close -> settle -> handoff_e fades logo alpha to 0.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(800.0)
+  debug_assert(mark_alpha(wid) <= 0.01, "F5 step 2: logo alpha after normal close settle must be 0, got \{mark_alpha(wid)}")
+
+  // 3. Start call while closed (with call_mini), open via call fly -> settle.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-f5", "", "", false, 1000L, [], []),
+  )))
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.run_for(800.0)
+
+  // 4. Hang up -> settle -> logo alpha MUST be 1.0 (not stuck at 0 from step 2's handoff_e).
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  t.run_for(800.0)
+  let a_after_hangup = mark_alpha(wid)
+  debug_assert(tray_chat_approx(a_after_hangup, 1.0, 0.01), "F5 step 4: logo alpha after fly-open + hangup must be 1.0, got \{a_after_hangup}")
+
+  // 5. Normal close again -> handoff still brings logo alpha back to 0.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(800.0)
+  let a_after_close2 = mark_alpha(wid)
+  debug_assert(a_after_close2 <= 0.01, "F5 step 5: logo alpha after second normal close must reach 0, got \{a_after_close2}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}

@@ -148,3 +148,286 @@ test "P1-2: collaborator save, pin, upload, stream upload, and normalize route s
   debug_assert(collab_uploads == 2, "both image and video uploads routed to collaborator uploads endpoint: \{collab_uploads}")
   debug_assert(saw_collab_norm, "media normalize routed to collaborator media-normalize endpoint")
 }
+
+test "Carbon R2 P1-1: cold-start board commands queue until memberships load and replay to /collaborations/ without touching personal group" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_cold", "sess_cold", "u_collab", "collab@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_cold\",\"user\":{\"id\":\"u_collab\",\"email\":\"collab@example.com\",\"name\":\"Collab\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_mine\",\"group_id\":\"g_mine\",\"name\":\"Personal\",\"status\":\"ready\"}]}")
+  debug_assert(!h.core.memberships_live(), "memberships not live yet on cold start")
+
+  let doc = comma_board::BoardDoc::new("wb_cold", "Cold", "t_cold", 1000L)
+  let doc_json = comma_board::encode_board(doc)
+  let bytes : ImmArray[Byte] = ImmArray::from_array([b'\x89', b'P', b'N', b'G'])
+  let before = h.sent.length()
+
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::LoadBoardCollab("wb_cold", "t_cold")))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::SaveBoardCollab("wb_cold", "t_cold", "rev_1", doc_json, doc_json, "conn_1")))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::BoardRealtimeTicket("wb_cold", "t_cold")))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::PinBoardFile("pin_cold", "t_cold", "msg_1", 0)))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::UploadBoardFile("up_cold", "t_cold", "a.png", bytes)))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::UploadBoardFileStream("ups_cold", "t_cold", "v.mp4", "video/mp4", bytes)))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::NormalizeBoardMedia("norm_cold", "wb_cold", "t_cold", "p.heic", "image/heic", bytes)))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::BoardImageOp("wb_cold", "n_1", "req_1", "t_cold", "upscale", "n_0", "/uploads/0123456789012345678901-a.png", "A", "")))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ExportBoardVideo("exp_cold", "wb_cold", "t_cold", "/uploads/0123456789012345678901-v.mp4", "V", 0, 1000, false, 1.0)))
+
+  // Before memberships return: ZERO requests to personal group/workspace; only memberships fetch was issued.
+  let mut saw_memberships_req = false
+  let mut leaked_before = false
+  for i in before..<h.sent.length() {
+    let p = h.sent[i].req.path
+    if p == "/v1/comma/collaborations?workspace_id=ws_mine" { saw_memberships_req = true }
+    if p.contains("/groups/g_mine/") || p.contains("/workspaces/ws_mine/whiteboards/") { leaked_before = true }
+  }
+  debug_assert(saw_memberships_req, "pending board command triggered memberships fetch")
+  debug_assert(!leaked_before, "cold-start board commands must never hit personal group g_mine")
+
+  let mid = h.sent.length()
+  let memberships_json = "{\"data\":[{\"id\":\"col_cold\",\"status\":\"active\",\"title\":\"Cold Shared\",\"task\":{\"id\":\"t_cold\",\"group_id\":\"g_host\",\"workspace_id\":\"ws_host\"},\"host\":{\"id\":\"u_host\",\"name\":\"Host\"},\"members\":[{\"person\":{\"id\":\"u_collab\",\"name\":\"Collab\"},\"status\":\"active\"}],\"member_count\":2,\"invited_at\":1}]}"
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_mine", 200, memberships_json), "memberships answered")
+
+  let mut collab_load = false
+  let mut collab_save = false
+  let mut collab_ticket = false
+  let mut collab_pin = false
+  let mut collab_uploads = 0
+  let mut collab_norm = false
+  let mut collab_imgop = false
+  let mut collab_export = false
+  let mut leaked_after = false
+  for i in mid..<h.sent.length() {
+    let r = h.sent[i]
+    if r.req.path.contains("/groups/g_mine/") || r.req.path.contains("/workspaces/ws_mine/whiteboards/") { leaked_after = true }
+    if r.req.method == "GET" && r.req.path == "/v1/comma/collaborations/g_host/t_cold/whiteboard" { collab_load = true }
+    if r.req.method == "PUT" && r.req.path == "/v1/comma/collaborations/g_host/t_cold/whiteboard" { collab_save = true }
+    if r.req.method == "POST" && r.req.path == "/v1/comma/collaborations/g_host/t_cold/whiteboard/realtime-ticket" { collab_ticket = true }
+    if r.req.method == "POST" && r.req.path == "/v1/comma/collaborations/g_host/t_cold/whiteboard/pin-attachment" { collab_pin = true }
+    if r.req.method == "POST" && r.req.path == "/v1/comma/collaborations/g_host/t_cold/whiteboard/uploads" { collab_uploads += 1 }
+    if r.req.method == "POST" && r.req.path == "/v1/comma/collaborations/g_host/t_cold/whiteboard/media-normalize?name=p.heic" { collab_norm = true }
+    if r.req.method == "POST" && r.req.path == "/v1/comma/collaborations/g_host/t_cold/whiteboard/image-ops" { collab_imgop = true }
+    if r.req.method == "POST" && r.req.path == "/v1/comma/collaborations/g_host/t_cold/whiteboard/video-export" { collab_export = true }
+  }
+  debug_assert(!leaked_after, "replayed board commands must never touch personal group g_mine")
+  debug_assert(collab_load && collab_save && collab_ticket && collab_pin && collab_uploads == 2 && collab_norm && collab_imgop && collab_export, "all 9 queued board commands replayed to /collaborations/g_host/t_cold/...")
+}
+
+test "Carbon R2 P1-1: removed or non-member task fails closed with forbidden and never falls back to personal group" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_rem", "sess_rem", "u_collab", "collab@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_rem\",\"user\":{\"id\":\"u_collab\",\"email\":\"collab@example.com\",\"name\":\"Collab\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_mine\",\"group_id\":\"g_mine\",\"name\":\"Personal\",\"status\":\"ready\"}]}")
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadMemberships))
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_mine", 200, "{\"data\":[]}"), "empty live memberships answered")
+  debug_assert(h.respond("GET", comma_protocol::task_list_path("g_mine", None), 200, "{\"data\":[]}"), "empty initial task list answered")
+  debug_assert(h.core.memberships_live(), "memberships live")
+
+  let doc = comma_board::BoardDoc::new("wb_gone", "Gone", "t_removed", 1000L)
+  let doc_json = comma_board::encode_board(doc)
+  let bytes : ImmArray[Byte] = ImmArray::from_array([b'\x89', b'P', b'N', b'G'])
+  let before = h.sent.length()
+
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::LoadBoardCollab("wb_gone", "t_removed")))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::SaveBoardCollab("wb_gone", "t_removed", "rev_1", doc_json, doc_json, "")))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::BoardRealtimeTicket("wb_gone", "t_removed")))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::UploadBoardFile("up_gone", "t_removed", "a.png", bytes)))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ExportBoardVideo("exp_gone", "wb_gone", "t_removed", "/uploads/0123456789012345678901-v.mp4", "V", 0, 1000, false, 1.0)))
+
+  debug_assert(h.sent.length() == before, "zero HTTP requests emitted for non-member task (got \{h.sent.length() - before})")
+
+  let mut forbidden_count = 0
+  for w in h.core.work_done_since(0) {
+    if !w.ok && w.code == "forbidden" {
+      forbidden_count += 1
+    }
+  }
+  debug_assert(forbidden_count == 5, "all 5 non-member board commands failed closed with forbidden (got \{forbidden_count})")
+}
+
+test "Carbon R3 P1-1: newly started own task routes via started_group before fetch_task_list includes it" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_new", "sess_new", "u_owner", "owner@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_new\",\"user\":{\"id\":\"u_owner\",\"email\":\"owner@example.com\",\"name\":\"Owner\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_mine\",\"group_id\":\"g_mine\",\"name\":\"Personal\",\"status\":\"ready\"}]}")
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadMemberships))
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_mine", 200, "{\"data\":[]}"), "memberships answered")
+  debug_assert(h.respond("GET", comma_protocol::task_list_path("g_mine", None), 200, "{\"data\":[]}"), "initial task list answered")
+
+  // Start a new own task; POST /workspaces/ws_mine/tasks answers with t_new, but refresh_tasks() has NOT answered yet.
+  h.cmd(CoreCmd::StartTask("start_k1", "Build storyboard"))
+  debug_assert(
+    h.respond("POST", "/v1/comma/workspaces/ws_mine/tasks", 200, "{\"group_id\":\"g_mine\",\"task_id\":\"t_new\"}"),
+    "start_task answered",
+  )
+  debug_assert(h.core.listed_task("t_new").is_none(), "t_new not in tasks.items yet")
+  debug_assert(h.core.started_group("t_new") == Some("g_mine"), "started_group recorded g_mine")
+
+  let before = h.sent.length()
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::LoadBoardCollab("wb_t_new", "t_new")))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::BoardImageOp("wb_t_new", "n_1", "req_new", "t_new", "upscale", "n_0", "/uploads/0123456789012345678901-a.png", "A", "")))
+
+  let mut saw_own_load = false
+  let mut saw_own_imgop = false
+  for i in before..<h.sent.length() {
+    let r = h.sent[i]
+    if r.req.method == "GET" && r.req.path == "/v1/comma/groups/g_mine/whiteboards/wb_t_new" { saw_own_load = true }
+    if r.req.method == "POST" && r.req.path == "/v1/comma/workspaces/ws_mine/whiteboards/wb_t_new/image-ops" { saw_own_imgop = true }
+  }
+  debug_assert(saw_own_load, "newly started own task loads whiteboard via own group immediately")
+  debug_assert(saw_own_imgop, "newly started own task runs image-ops via own workspace immediately")
+}
+
+test "Carbon R3 P1-1: historical own task (chats history_known) and archived own task (extra.archived) route to own workspace" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_hist", "sess_hist", "u_owner", "owner@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_hist\",\"user\":{\"id\":\"u_owner\",\"email\":\"owner@example.com\",\"name\":\"Owner\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_mine\",\"group_id\":\"g_mine\",\"name\":\"Personal\",\"status\":\"ready\"}]}")
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadMemberships))
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_mine", 200, "{\"data\":[]}"), "memberships answered")
+  debug_assert(h.respond("GET", comma_protocol::task_list_path("g_mine", None), 200, "{\"data\":[]}"), "initial task list answered")
+
+  // 1) Historical own task beyond page 1: present in chats with own_group && history_known == true, not in tasks.items.
+  let c_hist = new_chat("g_mine", "t_hist_p2")
+  c_hist.history_known = true
+  h.core.chats.set("t_hist_p2", c_hist)
+
+  // 2) Archived own task: present in extra.archived with own_group, not in tasks.items.
+  h.core.extra.archived = Some([
+    comma_protocol::ArchivedTask::{
+      id: "t_archived_1",
+      group_id: "g_mine",
+      title: "Archived Board Task",
+      archived_at: Some(1000.0),
+      archived_from_status: Some("done"),
+      updated_at: 1000.0,
+    },
+  ])
+
+  let before = h.sent.length()
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::LoadBoardCollab("wb_hist", "t_hist_p2")))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::LoadBoardCollab("wb_arch", "t_archived_1")))
+
+  let mut saw_hist = false
+  let mut saw_arch = false
+  for i in before..<h.sent.length() {
+    let r = h.sent[i]
+    if r.req.method == "GET" && r.req.path == "/v1/comma/groups/g_mine/whiteboards/wb_hist" { saw_hist = true }
+    if r.req.method == "GET" && r.req.path == "/v1/comma/groups/g_mine/whiteboards/wb_arch" { saw_arch = true }
+  }
+  debug_assert(saw_hist, "historical own task beyond page 1 routes to own group")
+  debug_assert(saw_arch, "archived own task routes to own group")
+
+  // 3) Unavailable own chat (403/404) MUST fail closed with forbidden even if history_known was previously true.
+  let c_gone = new_chat("g_mine", "t_unavail")
+  c_gone.history_known = true
+  c_gone.error = Some("not_found")
+  h.core.chats.set("t_unavail", c_gone)
+  let before_unavail = h.sent.length()
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::LoadBoardCollab("wb_unavail", "t_unavail")))
+  debug_assert(h.sent.length() == before_unavail, "unavailable chat emits zero HTTP requests")
+  let mut saw_unavail_forbidden = false
+  for w in h.core.work_done_since(0) {
+    if w.op == "wb_load" && w.task == "t_unavail" && !w.ok && w.code == "forbidden" {
+      saw_unavail_forbidden = true
+    }
+  }
+  debug_assert(saw_unavail_forbidden, "unavailable chat fails closed with forbidden")
+}
+
+test "Carbon R3 P1-1: ReadMemberships returning before fetch_task_list holds own task until TaskList arrives without false Forbidden" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_race", "sess_race", "u_owner", "owner@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_race\",\"user\":{\"id\":\"u_owner\",\"email\":\"owner@example.com\",\"name\":\"Owner\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_mine\",\"group_id\":\"g_mine\",\"name\":\"Personal\",\"status\":\"ready\"}]}")
+  debug_assert(h.core.tasks.loading && !h.core.tasks.kept, "initial task list fetch is in flight")
+
+  // Cold-start board command for own task t_mine arrives before either memberships or task list.
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::LoadBoardCollab("wb_t_mine", "t_mine")))
+
+  // ReadMemberships answers FIRST with empty collaborations -> MUST NOT falsely fail t_mine as Forbidden!
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_mine", 200, "{\"data\":[]}"), "memberships answered first")
+  debug_assert(h.core.memberships_live(), "memberships live")
+  let mut saw_false_forbidden = false
+  for w in h.core.work_done_since(0) {
+    if w.op == "wb_load" && w.task == "t_mine" && !w.ok && w.code == "forbidden" {
+      saw_false_forbidden = true
+    }
+  }
+  debug_assert(!saw_false_forbidden, "t_mine MUST NOT fail with forbidden while initial TaskList is still loading")
+
+  // Now TaskList returns containing t_mine -> held board command replays to own group!
+  let mid = h.sent.length()
+  let tasks_json = "{\"data\":[{\"id\":\"t_mine\",\"group_id\":\"g_mine\",\"kind\":\"agent_task\",\"title\":\"My Task\",\"status\":\"open\",\"updated_at\":1000}]}"
+  debug_assert(h.respond("GET", comma_protocol::task_list_path("g_mine", None), 200, tasks_json), "task list answered")
+
+  let mut replayed_own = false
+  for i in mid..<h.sent.length() {
+    let r = h.sent[i]
+    if r.req.method == "GET" && r.req.path == "/v1/comma/groups/g_mine/whiteboards/wb_t_mine" {
+      replayed_own = true
+    }
+  }
+  debug_assert(replayed_own, "held board command replayed to own group once TaskList arrived")
+}
+
+test "Carbon R3 P1-1: cold start with ws == empty queues signed-in board cmd until work_follow and fails signed-out cmd immediately" {
+  // 1) Signed out + ws == "" -> immediately fails with signed_out (never silently dropped / stuck loading).
+  let h_out = FakeHost::new(test_host_info())
+  h_out.start()
+  h_out.cmd(CoreCmd::TaskWork(TaskWorkCmd::LoadBoardCollab("wb_out", "t_any")))
+  h_out.cmd(CoreCmd::TaskWork(TaskWorkCmd::BoardRealtimeTicket("wb_out", "t_any")))
+  let mut out_load = false
+  let mut out_ticket = false
+  for w in h_out.core.work_done_since(0) {
+    if w.op == "wb_load" && w.key == "wb_out" && !w.ok && w.code == "signed_out" { out_load = true }
+    if w.op == "wb_rt_ticket" && w.key == "wb_out" && !w.ok && w.code == "signed_out" { out_ticket = true }
+  }
+  debug_assert(out_load && out_ticket, "signed-out ws==empty board cmds fail immediately with signed_out")
+
+  // 2) Signed in + ws == "" (before /v1/comma/workspaces answers) -> queues and replays once workspaces arrive.
+  let h_in = FakeHost::new(test_host_info())
+  h_in.seed_credential("tok_ws", "sess_ws", "u_owner", "owner@example.com")
+  h_in.start()
+  let _ = h_in.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_ws\",\"user\":{\"id\":\"u_owner\",\"email\":\"owner@example.com\",\"name\":\"Owner\"}}")
+  debug_assert(h_in.core.work.workspace == "", "workspace still empty before /v1/comma/workspaces responds")
+
+  h_in.cmd(CoreCmd::TaskWork(TaskWorkCmd::LoadBoardCollab("wb_home", "home")))
+  h_in.cmd(CoreCmd::TaskWork(TaskWorkCmd::BoardRealtimeTicket("wb_t1", "t_ws1")))
+  debug_assert(h_in.core.work.held_board_cmds.length() == 2, "both board commands queued while ws == empty")
+
+  let mid = h_in.sent.length()
+  debug_assert(
+    h_in.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"}]}"),
+    "workspaces answered",
+  )
+
+  // "home" replays immediately upon work_follow receiving ws_1 / g_1, and memberships fetch is kicked off for t_ws1.
+  let mut replayed_home = false
+  let mut kicked_memberships = false
+  for i in mid..<h_in.sent.length() {
+    let r = h_in.sent[i]
+    if r.req.method == "GET" && r.req.path == "/v1/comma/groups/g_1/whiteboards/wb_home" { replayed_home = true }
+    if r.req.method == "GET" && r.req.path == "/v1/comma/collaborations?workspace_id=ws_1" { kicked_memberships = true }
+  }
+  debug_assert(replayed_home, "home board command replayed immediately once workspaces initialized")
+  debug_assert(kicked_memberships, "work_follow triggered memberships fetch for queued task board command")
+
+  let mid2 = h_in.sent.length()
+  debug_assert(h_in.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, "{\"data\":[]}"), "memberships answered")
+  debug_assert(
+    h_in.respond("GET", comma_protocol::task_list_path("g_1", None), 200, "{\"data\":[{\"id\":\"t_ws1\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"title\":\"Task 1\",\"status\":\"open\",\"updated_at\":1000}]}"),
+    "task list answered",
+  )
+  let mut replayed_ticket = false
+  for i in mid2..<h_in.sent.length() {
+    let r = h_in.sent[i]
+    if r.req.method == "POST" && r.req.path == "/v1/comma/groups/g_1/whiteboards/wb_t1/realtime-ticket" {
+      replayed_ticket = true
+    }
+  }
+  debug_assert(replayed_ticket, "queued task realtime-ticket replayed to own group after workspaces + memberships + task list")
+}

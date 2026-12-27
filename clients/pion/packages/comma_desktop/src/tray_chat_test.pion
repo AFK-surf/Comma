@@ -1,0 +1,1323 @@
+// Tests for macOS menu bar chat panel routing, placement, and `TrayChatHost` lifecycle (`tray_chat.pion`).
+
+import "comma_app"
+import "hostapi"
+import "signals"
+
+test "tray_click_route truth table across platform, auth state, and click kind" {
+  // macOS + signed in
+  debug_assert(tray_click_route(true, true, "primary") == TrayClickRoute::TrayChat, "mac signed-in primary -> chat")
+  debug_assert(tray_click_route(true, true, "click") == TrayClickRoute::TrayChat, "mac signed-in click -> chat")
+  debug_assert(tray_click_route(true, true, "") == TrayClickRoute::TrayChat, "mac signed-in keyboard/empty -> chat")
+  debug_assert(tray_click_route(true, true, "secondary") == TrayClickRoute::TrayMenu, "mac signed-in secondary -> menu")
+  // macOS + signed out -> always menu
+  debug_assert(tray_click_route(true, false, "primary") == TrayClickRoute::TrayMenu, "mac signed-out primary -> menu")
+  debug_assert(tray_click_route(true, false, "secondary") == TrayClickRoute::TrayMenu, "mac signed-out secondary -> menu")
+  // Windows / Linux -> always menu regardless of signed_in or click kind
+  debug_assert(tray_click_route(false, true, "primary") == TrayClickRoute::TrayMenu, "win/linux signed-in primary -> menu")
+  debug_assert(tray_click_route(false, true, "secondary") == TrayClickRoute::TrayMenu, "win/linux signed-in secondary -> menu")
+  debug_assert(tray_click_route(false, false, "primary") == TrayClickRoute::TrayMenu, "win/linux signed-out primary -> menu")
+}
+
+test "tray_chat_placement anchors at screen top, clamps horizontally to work area, and caps expanded height on short screens" {
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+  let place = hostapi::TrayPlace::{ x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: true }
+  let p = tray_chat_placement(ev, Some(place))
+  debug_assert(p.win_y == 0.0, "window starts at screen top (covers menu bar)")
+  debug_assert(p.panel_y == 30.0 + comma_app::TRAY_CHAT_TOP_GAP, "panel top below status bar + top gap")
+  debug_assert(p.panel_x >= comma_app::TRAY_CHAT_SHADOW_PAD, "panel_x has >= shadow pad")
+  debug_assert(p.win_w - (p.panel_x + comma_app::TRAY_CHAT_WIDTH) >= comma_app::TRAY_CHAT_SHADOW_PAD, "right side has >= shadow pad")
+  debug_assert(p.expanded_h == comma_app::TRAY_CHAT_EXPANDED_HEIGHT, "tall screen keeps 640 expanded_h")
+  let disc_cx = comma_app::tray_chat_icon_rest_center(p.icon_cx, p.icon_cy, 2.0).0
+  debug_assert((p.panel_x + comma_app::TRAY_CHAT_WIDTH * 0.5 - disc_cx).abs() <= 1e-9, "unclamped panel center == 2x disc center")
+  debug_assert(p.icon_cy == 15.0, "icon_cy centered in 30pt menu bar")
+  debug_assert(p.dark_menubar, "propagates dark_menubar from tray_place")
+
+  // Near right edge: panel clamps to work_x + work_w - TRAY_SCREEN_MARGIN, icon_cx shifts right of center
+  let ev_right = hostapi::TrayActivate::{ ..ev, x: 1400.0 }
+  let pr = tray_chat_placement(ev_right, None)
+  let expected_panel_left = 1440.0 - comma_app::TRAY_CHAT_WIDTH - TRAY_SCREEN_MARGIN
+  debug_assert((pr.win_x + pr.panel_x - expected_panel_left).abs() <= 1e-9, "right-edge panel clamped inside work area")
+  debug_assert(pr.icon_cx > pr.panel_x + comma_app::TRAY_CHAT_WIDTH * 0.5, "right-clamped icon_cx shifts right")
+
+  // Short screen: expanded_h capped to available work height below panel_top
+  let ev_short = hostapi::TrayActivate::{ ..ev, work_h: 500.0 }
+  let ps = tray_chat_placement(ev_short, None)
+  let expected_avail = (30.0 + 500.0 - TRAY_SCREEN_MARGIN) - (30.0 + comma_app::TRAY_CHAT_TOP_GAP)
+  debug_assert(ps.expanded_h == expected_avail, "short screen caps expanded_h: got \{ps.expanded_h} vs \{expected_avail}")
+
+  // Status item shorter than menu bar (e.g. notch MacBook: y=6.5, h=24, work_y=37): panel top anchors below work_y, not icon_y+icon_h
+  let ev_notch = hostapi::TrayActivate::{ ..ev, y: 6.5, h: 24.0, work_y: 37.0, work_h: 900.0 }
+  let pn = tray_chat_placement(ev_notch, None)
+  debug_assert(pn.win_y + pn.panel_y == 37.0 + comma_app::TRAY_CHAT_TOP_GAP, "panel top below max(work_y, icon_y+icon_h): got \{pn.win_y + pn.panel_y}")
+}
+
+test "tray_chat_placement m31b E-g: integer window frame, disc-centered panel, >=36pt shadow pad, and 1x/2x shift" {
+  let is_int = fn(v : Double) -> Bool { (v - v.round()).abs() <= 1e-9 }
+  let fracs = [0.0, 0.25, 0.5, 0.75]
+  let widths = [28.0, 29.0, 28.5]
+  for scale in [1.0, 2.0] {
+    for base_x in [1100.0, 1410.0, 20.0] {
+      let unclamped = base_x == 1100.0
+      for fx in fracs {
+        for w in widths {
+          let ev = hostapi::TrayActivate::{
+            kind: "primary",
+            x: base_x + fx,
+            y: 0.5,
+            w: w,
+            h: 29.5,
+            work_x: 0.0,
+            work_y: 30.0,
+            work_w: 1440.0,
+            work_h: 870.0,
+            scale: scale,
+          }
+          let p = tray_chat_placement(ev, None)
+          // (a) All four window frame values are integers
+          debug_assert(is_int(p.win_x) && is_int(p.win_y) && is_int(p.win_w) && is_int(p.win_h),
+            "E-g (scale=\{scale}): non-integer window frame (\{p.win_x}, \{p.win_y}, \{p.win_w}, \{p.win_h})")
+          // (c) Left, right, bottom shadow pads are all >= 36 pt
+          let right_pad = p.win_w - (p.panel_x + comma_app::TRAY_CHAT_WIDTH)
+          let bottom_pad = p.win_h - (p.panel_y + p.expanded_h)
+          debug_assert(p.panel_x >= 36.0 - 1e-9, "E-g: left pad < 36: \{p.panel_x}")
+          debug_assert(right_pad >= 36.0 - 1e-9, "E-g: right pad < 36: \{right_pad}")
+          debug_assert(bottom_pad >= 36.0 - 1e-9, "E-g: bottom pad < 36: \{bottom_pad}")
+          // (b) Unclamped: |panel_cx - disc_cx| <= 0.5/scale; at 2x for {0,.25,.5,.75} it is exactly 0;
+          // at 1x with integer icon_cx, tie-break left aligns panel_cx exactly with icon_cx.
+          if unclamped {
+            let panel_cx = p.panel_x + comma_app::TRAY_CHAT_WIDTH * 0.5
+            let disc_cx = comma_app::tray_chat_icon_rest_center(p.icon_cx, p.icon_cy, scale).0
+            let diff = (panel_cx - disc_cx).abs()
+            debug_assert(diff <= 0.5 / scale + 1e-9, "E-g unclamped (scale=\{scale}): |panel_cx - disc_cx| = \{diff} > \{0.5 / scale}")
+            if scale == 2.0 {
+              debug_assert(diff <= 1e-9, "E-g unclamped 2x: expected exact 0 diff, got \{diff}")
+            } else if is_int(ev.x + ev.w * 0.5) {
+              debug_assert((panel_cx - p.icon_cx).abs() <= 1e-9, "E-g unclamped 1x int icon_cx: expected panel_cx == icon_cx, got \{panel_cx} vs \{p.icon_cx}")
+            }
+          } else {
+            // (d) Clamped: panel stays TRAY_SCREEN_MARGIN from work area edge
+            let panel_left_screen = p.win_x + p.panel_x
+            if base_x > 1200.0 {
+              let right_gap = (ev.work_x + ev.work_w) - (panel_left_screen + comma_app::TRAY_CHAT_WIDTH)
+              debug_assert((right_gap - TRAY_SCREEN_MARGIN).abs() <= 1e-9, "E-g right clamp gap=\{right_gap}")
+            } else {
+              let left_gap = panel_left_screen - ev.work_x
+              debug_assert((left_gap - TRAY_SCREEN_MARGIN).abs() <= 1e-9, "E-g left clamp gap=\{left_gap}")
+            }
+          }
+        }
+      }
+    }
+  }
+  // (e) Pin visible screen-x shift at 2x and 1x:
+  // 2x integer icon_cx (1114.0): disc_cx=1114.5 -> panel_x_screen=944.5 (+0.5pt right of m31/C2's 944.0)
+  let ev2_int = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+  let p2_int = tray_chat_placement(ev2_int, None)
+  debug_assert((p2_int.win_x + p2_int.panel_x - 944.5).abs() <= 1e-9, "E-g (e) 2x int icon_cx: panel_x_screen=\{p2_int.win_x + p2_int.panel_x} != 944.5")
+  // 2x .5 icon_cx (1114.5): disc_cx=1115.0 -> panel_x_screen=945.0 (same as m31)
+  let ev2_half = hostapi::TrayActivate::{ ..ev2_int, x: 1100.5 }
+  let p2_half = tray_chat_placement(ev2_half, None)
+  debug_assert((p2_half.win_x + p2_half.panel_x - 945.0).abs() <= 1e-9, "E-g (e) 2x .5 icon_cx: panel_x_screen=\{p2_half.win_x + p2_half.panel_x} != 945.0")
+  // 1x integer icon_cx (1114.0): disc_cx=1114.5 -> panel_x_screen=(944.5-0.5).ceil()=944.0 (panel_cx == icon_cx == 1114.0, |panel_cx - disc_cx|=0.5)
+  let ev1_int = hostapi::TrayActivate::{ ..ev2_int, scale: 1.0 }
+  let p1_int = tray_chat_placement(ev1_int, None)
+  debug_assert((p1_int.win_x + p1_int.panel_x - 944.0).abs() <= 1e-9, "E-g (e) 1x int icon_cx: panel_x_screen=\{p1_int.win_x + p1_int.panel_x} != 944.0")
+  // 1x .5 icon_cx (1114.5): disc_cx=1115.5 -> panel_x_screen=(945.5-0.5).ceil()=945.0 (panel_cx=1115.0, |panel_cx - disc_cx|=0.5)
+  let ev1_half = hostapi::TrayActivate::{ ..ev2_half, scale: 1.0 }
+  let p1_half = tray_chat_placement(ev1_half, None)
+  debug_assert((p1_half.win_x + p1_half.panel_x - 945.0).abs() <= 1e-9, "E-g (e) 1x .5 icon_cx: panel_x_screen=\{p1_half.win_x + p1_half.panel_x} != 945.0")
+}
+
+test "TrayChatHost lifecycle: hidden open -> hit_rects -> show -> focus, blur close waits for on_close_finished, debounce, mid-close reopen, external close" {
+  let ops : Array[String] = []
+  let updates : Array[hostapi::TrayUpdate] = []
+  let mut next_wid = 70
+  let mut alive_wid = 0
+  let mut spec_seen = ""
+  let ports = TrayChatPorts::{
+    open: fn(spec : String) {
+      spec_seen = spec
+      next_wid += 1
+      alive_wid = next_wid
+      ops.push("open:" + alive_wid.to_string())
+      alive_wid
+    },
+    set_frame: fn(wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { ops.push("frame:" + wid.to_string()) },
+    set_visible: fn(wid : Int, on : Bool) { ops.push((if on { "show:" } else { "hide:" }) + wid.to_string()) },
+    focus_no_activate: fn(wid : Int) { ops.push("focus:" + wid.to_string()) },
+    close: fn(wid : Int) {
+      ops.push("close:" + wid.to_string())
+      if alive_wid == wid { alive_wid = 0 }
+    },
+    is_open: fn(wid : Int) { wid > 0 && wid == alive_wid },
+    set_hit_rects: fn(wid : Int, rects : Array[(Double, Double, Double, Double)]) {
+      let tag = if rects.length() == 1 && rects[0] == (0.0, 0.0, 0.0, 0.0) { "through" } else { "panel" }
+      ops.push("hits:" + wid.to_string() + ":" + tag)
+    },
+    ignores_mouse: fn(wid : Int, on : Bool) { ops.push((if on { "ign_on:" } else { "ign_off:" }) + wid.to_string()) },
+    tray_update: fn(u : hostapi::TrayUpdate) {
+      updates.push(u)
+      let ptag = match u.pressed { Some(true) => "pressed_on"; Some(false) => "pressed_off"; None => "pressed_keep" }
+      let itag = match u.icon_png { Some("") => ":icon_restore"; Some(_) => ":icon_swap"; None => "" }
+      ops.push("tray:" + ptag + itag)
+      true
+    },
+    tray_place: fn() { None },
+    window_focused: fn(wid : Int) { wid == alive_wid },
+    bring_main_front: fn() { ops.push("main_front") },
+    call_icon: fn(_label : String) { None },
+    wake_after: fn(_ms : Double) { () },
+  }
+
+  let host = TrayChatHost::new(ports~)
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  // 1. Open sends pressed=true BEFORE opening hidden click-through status-level panel, then hit_rects -> show -> ign_off -> focus
+  debug_assert(host.on_activate(ev, 1000L), "first open succeeds")
+  debug_assert(spec_seen.contains("\"visible\":false") && spec_seen.contains("\"ignoresMouseEvents\":true") && spec_seen.contains("\"level\":\"status\"") && spec_seen.contains("\"dismissOnOutsideClick\":true"), "spec has required flags")
+  debug_assert(ops == ["tray:pressed_on", "open:71", "hits:71:panel", "show:71", "ign_off:71", "focus:71"], "open order: " + ops.join(","))
+  debug_assert(host.open && !host.closing && host.focused(), "host is open and focused")
+
+  // 2. Blur starts animated close: immediately click-through, does NOT hide window until on_close_finished()
+  ops.clear()
+  debug_assert(host.on_blur(71, 2000L), "blur triggers close")
+  debug_assert(!host.open && host.closing, "host enters closing state")
+  debug_assert(ops == ["hits:71:through", "ign_on:71"], "blur does not hide window yet: " + ops.join(","))
+
+  // 3. Re-click within blur debounce window (249ms) is ignored
+  debug_assert(!host.on_activate(ev, 2000L + TRAY_RECLICK_DEBOUNCE_MS - 1L), "debounced right after blur")
+  debug_assert(host.last_activate_reason == "debounced", "debounced reason")
+
+  // 4. Mid-close re-click AFTER blur debounce reverses smoothly to open without reopening a new window
+  ops.clear()
+  debug_assert(host.on_activate(ev, 2000L + TRAY_RECLICK_DEBOUNCE_MS), "mid-close reopen succeeds")
+  debug_assert(host.last_activate_reason == "reopened_mid_close", "reopened_mid_close reason")
+  debug_assert(host.open && !host.closing && host.wid == 71, "reuses warm window 71")
+  debug_assert(ops[0] == "tray:pressed_on", "mid-close reopen immediately re-asserts pressed=true")
+  // Stale on_close_finished while open is ignored
+  ops.clear()
+  host.on_close_finished()
+  debug_assert(ops.length() == 0, "stale on_close_finished while open is ignored")
+
+  // 5. Click-close followed +1ms later by re-click is NOT debounced (only blur-close debounces)
+  debug_assert(!host.on_activate(ev, 3000L), "click-close starts closing")
+  debug_assert(host.closing, "closing active")
+  debug_assert(host.on_activate(ev, 3001L), "click-close +1ms re-click immediately reopens")
+  debug_assert(host.last_activate_reason == "reopened_mid_close", "reopened_mid_close after click-close +1ms")
+
+  // 6. Full close -> on_close_finished restores icon+pressed=false BEFORE hiding warm window
+  debug_assert(!host.on_activate(ev, 3100L), "click-close starts close")
+  ops.clear()
+  host.on_close_finished()
+  debug_assert(!host.closing && host.wid == 71, "warm window kept after hide")
+  debug_assert(ops == ["tray:pressed_off:icon_restore", "hits:71:through", "ign_on:71", "hide:71"], "on_close_finished restores status item before hide: " + ops.join(","))
+
+  // 7. begin_close() while open (e.g. right-click opens tray menu) never hides or touches tray_update before on_close_finished
+  debug_assert(host.on_activate(ev, 3500L), "reopen before begin_close")
+  ops.clear()
+  updates.clear()
+  host.begin_close()
+  debug_assert(!host.open && host.closing, "begin_close enters closing")
+  for op in ops {
+    debug_assert(!op.starts_with("hide:") && !op.starts_with("tray:"), "begin_close must not hide or touch tray_update before on_close_finished: " + ops.join(","))
+  }
+  debug_assert(updates.length() == 0, "begin_close emits no tray_update directly")
+  // Calling begin_close again while already closing is a no-op
+  ops.clear()
+  host.begin_close()
+  debug_assert(ops.length() == 0, "second begin_close while closing is no-op")
+  host.on_close_finished()
+  debug_assert(host.on_activate(ev, 3501L), "immediate on_activate after close_finished opens (not debounced)")
+  debug_assert(host.last_activate_reason == "opened", "opened after close_finished")
+
+  // 8. External window close forgets wid so next open creates a fresh window (never reuses recycled id)
+  host.host_closed(71)
+  debug_assert(host.wid == 0, "external close clears wid")
+  ops.clear()
+  debug_assert(host.on_activate(ev, 4000L), "reopen after external close creates new window")
+  debug_assert(host.wid == 72, "fresh window id 72")
+
+  // 9. close_panel covers all three states: open, closing, and idle
+  // 9a. while open -> exactly one icon_restore + pressed_off, hides & closes wid, resets wid to 0
+  updates.clear()
+  ops.clear()
+  host.close_panel()
+  debug_assert(host.wid == 0 && !host.open && !host.closing, "close_panel(open) resets host")
+  debug_assert(ops.contains("close:72") && ops.contains("hide:72"), "close_panel(open) hides and closes window")
+  debug_assert(updates.length() == 1 && updates[0].icon_png == Some("") && updates[0].pressed == Some(false), "close_panel(open) restores icon and releases pressed once")
+  // 9b. while idle -> no tray_update
+  updates.clear()
+  ops.clear()
+  host.close_panel()
+  debug_assert(host.wid == 0 && updates.length() == 0 && ops.length() == 0, "close_panel(idle) emits no tray_update or window ops")
+  // 9c. while closing -> exactly one icon_restore + pressed_off, closes wid, resets wid to 0
+  debug_assert(host.on_activate(ev, 4500L), "open fresh window 73")
+  debug_assert(host.wid == 73, "fresh window id 73")
+  host.begin_close()
+  debug_assert(host.closing, "entering closing before close_panel")
+  updates.clear()
+  ops.clear()
+  host.close_panel()
+  debug_assert(host.wid == 0 && !host.open && !host.closing, "close_panel(closing) resets host")
+  debug_assert(ops.contains("close:73") && ops.contains("hide:73"), "close_panel(closing) hides and closes window")
+  debug_assert(updates.length() == 1 && updates[0].icon_png == Some("") && updates[0].pressed == Some(false), "close_panel(closing) restores icon and releases pressed once")
+  // 9d. while warm-closed (wid > 0, neither open nor closing) -> closes window, resets wid to 0, emits NO tray_update
+  debug_assert(host.on_activate(ev, 5000L), "open fresh window 74 for warm-closed close_panel")
+  debug_assert(host.wid == 74, "fresh window id 74")
+  host.begin_close()
+  host.on_close_finished()
+  debug_assert(host.wid == 74 && !host.open && !host.closing, "warm window stays alive after full close")
+  updates.clear()
+  ops.clear()
+  host.close_panel()
+  debug_assert(host.wid == 0 && !host.open && !host.closing, "close_panel(warm-idle) resets wid to 0")
+  debug_assert(ops.contains("close:74") && ops.contains("hide:74"), "close_panel(warm-idle) hides and closes warm window")
+  debug_assert(updates.length() == 0, "close_panel(warm-idle) emits no tray_update")
+
+  // 10. Open failure reverts pressed=true back to pressed=false
+  let fail_ops : Array[String] = []
+  let fail_ports = TrayChatPorts::{
+    ..ports,
+    open: fn(_spec : String) { 0 },
+    tray_update: fn(u : hostapi::TrayUpdate) {
+      fail_ops.push(match u.pressed { Some(true) => "on"; Some(false) => "off"; None => "keep" })
+      true
+    },
+  }
+  let fail_host = TrayChatHost::new(ports=fail_ports)
+  debug_assert(!fail_host.on_activate(ev, 6000L), "open failure returns false")
+  debug_assert(fail_host.last_activate_reason == "open_failed", "open_failed reason")
+  debug_assert(fail_ops == ["on", "off"], "open failure reverts pressed: " + fail_ops.join(","))
+
+  // 11. Main-window navigation handoff closes panel (animated begin_close) and brings main window front when open, no-op when closed
+  ops.clear()
+  host.on_main_window_handoff()
+  debug_assert(ops.length() == 0, "handoff while closed is a no-op")
+  debug_assert(host.on_activate(ev, 7000L), "open for handoff test")
+  ops.clear()
+  host.on_main_window_handoff()
+  debug_assert(!host.open && host.closing, "handoff begins close")
+  debug_assert(ops.contains("main_front") && ops.contains("ign_on:75"), "handoff brings main window front and sets click-through: " + ops.join(","))
+  host.on_close_finished()
+}
+
+fn tray_call_test_ports(
+  updates : Array[hostapi::TrayUpdate],
+  wakes : Array[Double],
+  icon_calls : Array[String],
+  call_icon_fn : (String) -> Option[(String, Double, Bool)],
+  tray_update_ok~ : (hostapi::TrayUpdate) -> Bool = fn(_u) { true },
+  tray_place_fn~ : () -> Option[hostapi::TrayPlace] = fn() { None },
+  ops~ : Array[String] = [],
+) -> TrayChatPorts {
+  let next_wid = signals::ref_new(100)
+  let alive_wid = signals::ref_new(0)
+  TrayChatPorts::{
+    open: fn(_spec : String) {
+      next_wid.v += 1
+      alive_wid.v = next_wid.v
+      ops.push("open:" + alive_wid.v.to_string())
+      alive_wid.v
+    },
+    set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+    set_visible: fn(wid : Int, on : Bool) { ops.push((if on { "show:" } else { "hide:" }) + wid.to_string()) },
+    focus_no_activate: fn(_wid : Int) { () },
+    close: fn(wid : Int) {
+      ops.push("close:" + wid.to_string())
+      if alive_wid.v == wid { alive_wid.v = 0 }
+    },
+    is_open: fn(wid : Int) { wid > 0 && wid == alive_wid.v },
+    set_hit_rects: fn(_wid : Int, _rects : Array[(Double, Double, Double, Double)]) { () },
+    ignores_mouse: fn(_wid : Int, _on : Bool) { () },
+    tray_update: fn(u : hostapi::TrayUpdate) {
+      updates.push(u)
+      tray_update_ok(u)
+    },
+    tray_place: tray_place_fn,
+    window_focused: fn(wid : Int) { wid == alive_wid.v },
+    bring_main_front: fn() { () },
+    call_icon: fn(l : String) {
+      icon_calls.push(l)
+      call_icon_fn(l)
+    },
+    wake_after: fn(ms : Double) { wakes.push(ms) },
+  }
+}
+
+test "TrayChatHost call H-a: call_sync updates once per label, schedules wake_after, restores on None" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(l) { Some(("PNG_" + l, 62.0, true)) })
+  let host = TrayChatHost::new(ports~)
+
+  host.call_sync(Some("0:07"), 400L, 1000L)
+  debug_assert(updates.length() == 1, "H-a: 1 tray_update")
+  let u0 = updates[0]
+  debug_assert(u0.icon_png == Some("PNG_0:07"), "H-a: icon_png")
+  debug_assert(u0.template == Some(false), "H-a: template false")
+  debug_assert(u0.height == Some(comma_app::TRAY_CALL_MINI_H), "H-a: height")
+  debug_assert(u0.length == Some(62.0 + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN), "H-a: length")
+  debug_assert(u0.pressed is None, "H-a: pressed None")
+  debug_assert(wakes == [420.0], "H-a: wake_after 420.0")
+
+  // Same label three more times as clock advances -> no new tray_update or call_icon.
+  host.call_sync(Some("0:07"), 300L, 1100L)
+  host.call_sync(Some("0:07"), 200L, 1200L)
+  host.call_sync(Some("0:07"), 100L, 1300L)
+  debug_assert(updates.length() == 1 && icon_calls.length() == 1, "H-a: dedup same label")
+
+  // New label "0:08" -> one more update.
+  host.call_sync(Some("0:08"), 900L, 1500L)
+  debug_assert(updates.length() == 2 && updates[1].icon_png == Some("PNG_0:08"), "H-a: updated for 0:08")
+
+  // None -> one restore; second None -> no-op.
+  host.call_sync(None, 0L, 2000L)
+  debug_assert(updates.length() == 3, "H-a: restore on None")
+  debug_assert(updates[2].icon_png == Some("") && updates[2].template == Some(true) && updates[2].length == Some(0.0), "H-a: restore fields")
+  host.call_sync(None, 0L, 2100L)
+  debug_assert(updates.length() == 3, "H-a: second None is no-op")
+}
+
+test "TrayChatHost call H-b: incomplete picture retries with 100ms backoff up to 4 tries, None stops after 4" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let n = signals::ref_new(0)
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(l) {
+    n.v += 1
+    Some(("PNG_" + l + "_" + n.v.to_string(), 58.0, n.v >= 3))
+  })
+  let host = TrayChatHost::new(ports~)
+
+  host.call_sync(Some("0:01"), 500L, 1000L)
+  debug_assert(updates.length() == 0 && icon_calls.length() == 1, "H-b: try 1 incomplete -> no tray_update")
+  host.call_sync(Some("0:01"), 450L, 1050L)
+  debug_assert(icon_calls.length() == 1, "H-b: within 100ms does not retry")
+  host.call_sync(Some("0:01"), 400L, 1100L)
+  debug_assert(updates.length() == 0 && icon_calls.length() == 2, "H-b: try 2 at +100ms still incomplete")
+  host.call_sync(Some("0:01"), 300L, 1200L)
+  debug_assert(updates.length() == 1 && icon_calls.length() == 3, "H-b: try 3 whole -> placed")
+  debug_assert(wakes == [100.0, 100.0, 320.0], "H-b: first host wakes must be [100.0, 100.0, 320.0], got \{wakes.length()}")
+
+  // Always incomplete -> placed on 4th try.
+  let u2 : Array[hostapi::TrayUpdate] = []
+  let w2 : Array[Double] = []
+  let ic2 : Array[String] = []
+  let h2 = TrayChatHost::new(ports=tray_call_test_ports(u2, w2, ic2, fn(l) { Some(("INC_" + l, 58.0, false)) }))
+  h2.call_sync(Some("0:02"), 500L, 1000L)
+  h2.call_sync(Some("0:02"), 400L, 1100L)
+  h2.call_sync(Some("0:02"), 300L, 1200L)
+  debug_assert(u2.length() == 0 && ic2.length() == 3, "H-b: first 3 incomplete not placed")
+  h2.call_sync(Some("0:02"), 200L, 1300L)
+  debug_assert(u2.length() == 1 && ic2.length() == 4, "H-b: 4th try placed as-is")
+  debug_assert(w2 == [100.0, 100.0, 100.0, 220.0], "H-b: second host wakes must be [100.0, 100.0, 100.0, 220.0], got \{w2.length()}")
+
+  // None -> no tray_update, stops after 4 tries until label changes.
+  let u3 : Array[hostapi::TrayUpdate] = []
+  let w3 : Array[Double] = []
+  let ic3 : Array[String] = []
+  let h3 = TrayChatHost::new(ports=tray_call_test_ports(u3, w3, ic3, fn(_l) { None }))
+  for i in 0..<6 {
+    h3.call_sync(Some("0:03"), 500L, 1000L + i.to_int64() * 100L)
+  }
+  debug_assert(u3.length() == 0 && ic3.length() == 4, "H-b: None stops after 4 tries, got \{ic3.length()}")
+  debug_assert(w3 == [100.0, 100.0, 100.0], "H-b: third host wakes after 6 calls must be [100.0, 100.0, 100.0], got \{w3.length()}")
+  h3.call_sync(Some("0:04"), 500L, 2000L)
+  debug_assert(ic3.length() == 5, "H-b: new label resumes trying")
+  debug_assert(w3 == [100.0, 100.0, 100.0, 100.0], "H-b: third host wakes after new label must append 100.0, got \{w3.length()}")
+}
+
+test "TrayChatHost call H-c: refused tray_update keeps call_shown None and forwards apply_tray_update until next call" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let refuse = signals::ref_new(true)
+  let ports = tray_call_test_ports(
+    updates,
+    wakes,
+    icon_calls,
+    fn(l) { Some(("PNG_" + l, 60.0, true)) },
+    tray_update_ok=fn(u) { !(refuse.v && u.icon_png is Some(_)) },
+  )
+  let host = TrayChatHost::new(ports~)
+
+  host.call_sync(Some("0:01"), 500L, 1000L)
+  debug_assert(host.call_shown is None, "H-c: refused keeps call_shown None")
+  updates.clear()
+  host.apply_tray_update(hostapi::TrayUpdate::new(icon_png="", template=true))
+  debug_assert(updates.length() == 1 && updates[0].icon_png == Some("") && updates[0].template == Some(true), "H-c: apply_tray_update forwarded untouched")
+
+  // Label change within same call does not call call_icon again.
+  let calls_before = icon_calls.length()
+  host.call_sync(Some("0:02"), 500L, 2000L)
+  debug_assert(icon_calls.length() == calls_before, "H-c: refused suppresses further tries in same call")
+
+  // After call ends (None), next call tries again.
+  refuse.v = false
+  host.call_sync(None, 0L, 3000L)
+  host.call_sync(Some("0:00"), 500L, 4000L)
+  debug_assert(icon_calls.length() == calls_before + 1 && host.call_shown == Some("0:00"), "H-c: new call retries after None")
+}
+
+test "TrayChatHost call H-d: on_activate from mini capsule swaps to transparent, narrows rect keeping right edge, ignores call_sync while open" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let place_w = signals::ref_new(28.0)
+  let place_x = signals::ref_new(1100.0)
+  let ports = tray_call_test_ports(
+    updates,
+    wakes,
+    icon_calls,
+    fn(l) { Some(("PNG_" + l, 62.0, true)) },
+    tray_place_fn=fn() {
+      Some(hostapi::TrayPlace::{ x: place_x.v, y: 0.0, w: place_w.v, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false })
+    },
+  )
+  let host = TrayChatHost::new(ports~)
+
+  // Show mini capsule: remembers icon_w = 28.0.
+  host.call_sync(Some("0:07"), 400L, 1000L)
+  debug_assert(host.call_shown == Some("0:07"), "H-d: mini capsule shown")
+
+  // Now status item is widened to 70pt keeping right edge at 1128 (so x = 1058, w = 70).
+  place_x.v = 1058.0
+  place_w.v = 70.0
+  let wide_ev = hostapi::TrayActivate::{ kind: "primary", x: 1058.0, y: 0.0, w: 70.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+  let normal_ev = hostapi::TrayActivate::{ ..wide_ev, x: 1100.0, w: 28.0 }
+  let expected_p = tray_chat_placement(normal_ev, Some(hostapi::TrayPlace::{ x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false }))
+
+  updates.clear()
+  debug_assert(host.on_activate(wide_ev, 2000L), "H-d: activate succeeds")
+  debug_assert(updates.length() == 1, "H-d: 1 tray_update on activate")
+  debug_assert(updates[0].icon_png == Some(comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64) && updates[0].length == Some(0.0) && updates[0].pressed == Some(true), "H-d: transparent + length 0 + pressed true")
+  let got_p = signals::untracked(fn() { host.placement_sig.get() })
+  debug_assert(got_p.icon_cx == expected_p.icon_cx && got_p.win_x == expected_p.win_x, "H-d: narrowed rect keeps right edge (got icon_cx=\{got_p.icon_cx} win_x=\{got_p.win_x}, exp icon_cx=\{expected_p.icon_cx} win_x=\{expected_p.win_x})")
+
+  // While open, call_sync emits no tray_update.
+  updates.clear()
+  host.call_sync(Some("0:08"), 400L, 3000L)
+  debug_assert(updates.length() == 0, "H-d: call_sync silent while open")
+}
+
+test "TrayChatHost call H-e: closing during call lets mini capsule win over tree icon_restore and keeps pressed_off" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ops : Array[String] = []
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(l) { Some(("PNG_" + l, 62.0, true)) }, ops~)
+  let host = TrayChatHost::new(ports~)
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  debug_assert(host.on_activate(ev, 1000L), "H-e: open")
+  host.begin_close()
+  updates.clear()
+  host.call_sync(Some("0:09"), 500L, 1100L)
+  debug_assert(updates.length() == 1 && updates[0].icon_png == Some("PNG_0:09"), "H-e: mini capsule placed after begin_close")
+
+  updates.clear()
+  host.apply_tray_update(hostapi::TrayUpdate::new(icon_png="", template=true))
+  debug_assert(updates.length() == 0, "H-e: icon_restore filtered out while mini capsule shown")
+
+  host.apply_tray_update(hostapi::TrayUpdate::new(pressed=false))
+  debug_assert(updates.length() == 1 && updates[0].pressed == Some(false) && updates[0].icon_png is None, "H-e: pressed=false passes through")
+
+  updates.clear()
+  ops.clear()
+  host.on_close_finished()
+  debug_assert(ops.contains("hide:101"), "H-e: window hidden on close_finished")
+  debug_assert(updates.length() == 1 && updates[0].pressed == Some(false) && updates[0].icon_png is None, "H-e: on_close_finished only releases pressed")
+}
+
+test "TrayChatHost call H-f: close_panel while mini capsule shown restores icon, length 0, pressed false" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(l) { Some(("PNG_" + l, 62.0, true)) })
+  let host = TrayChatHost::new(ports~)
+
+  host.call_sync(Some("0:05"), 500L, 1000L)
+  updates.clear()
+  host.close_panel()
+  debug_assert(updates.length() == 1, "H-f: 1 restore update")
+  debug_assert(updates[0].icon_png == Some("") && updates[0].template == Some(true) && updates[0].length == Some(0.0) && updates[0].pressed == Some(false), "H-f: restore fields")
+}
+
+test "TrayCallClock H-g: steady clock ticks while core_now stands still and resets for a new call" {
+  let clk = TrayCallClock::new()
+  debug_assert(clk.ran_ms(0L, 1000L, 50L) == 0L, "H-g: connected_at=0 -> 0")
+  debug_assert(clk.ran_ms(1000L, 1000L, 50L) == 0L, "H-g: first sample 0")
+  debug_assert(clk.ran_ms(1000L, 1000L, 1050L) == 1000L, "H-g: steady clock ticks +1000 even when core_now unchanged")
+  debug_assert(clk.ran_ms(9000L, 9400L, 2000L) == 400L, "H-g: new call starts at core_now - connected_at = 400")
+  debug_assert(clk.ran_ms(9000L, 9400L, 2600L) == 1000L, "H-g: new call advances +600 to 1000")
+}
+
+test "TrayChatHost fly G-a: close order (transparent+length+pressed=false before open_sig=false, silent call_sync, landed PNG before hide)" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ops : Array[String] = []
+  let seq : Array[String] = []
+  let place = hostapi::TrayPlace::{ x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false }
+  let base_ports = tray_call_test_ports(updates, wakes, icon_calls, fn(l) { Some(("PNG_" + l, 62.0, true)) }, tray_place_fn=fn() { Some(place) }, ops~)
+  let ports = TrayChatPorts::{
+    ..base_ports,
+    set_visible: fn(wid : Int, on : Bool) {
+      seq.push(if on { "show" } else { "hide" })
+      (base_ports.set_visible)(wid, on)
+    },
+    tray_update: fn(u : hostapi::TrayUpdate) {
+      let tag = match u.icon_png {
+        Some(p) if p == comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64 => "update:transparent"
+        Some(p) if p == "" => "update:restore"
+        Some(p) => "update:" + p
+        None => "update:pressed"
+      }
+      seq.push(tag)
+      (base_ports.tray_update)(u)
+    },
+  }
+  let host = TrayChatHost::new(ports~)
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  debug_assert(host.on_activate(ev, 1000L), "G-a: open")
+  host.said_by(fn() { Some("0:07") })
+  host.call_sync(Some("0:07"), 500L, 1100L)
+  updates.clear()
+  seq.clear()
+
+  // Observe open_sig becoming false in sequence relative to tray_update.
+  let open_seen_at = signals::ref_new(-1)
+  let eff = signals::effect(fn() {
+    if !host.open_sig.get() && open_seen_at.v < 0 && seq.length() > 0 {
+      open_seen_at.v = seq.length()
+      seq.push("open_sig:false")
+    }
+  })
+
+  host.begin_close()
+  let expected_len = 62.0 + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+  debug_assert(updates.length() == 1, "G-a: begin_close emits 1 tray_update, got \{updates.length()}")
+  debug_assert(updates[0].icon_png == Some(comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64), "G-a: transparent PNG at t0 (not mini PNG)")
+  debug_assert(updates[0].length == Some(expected_len), "G-a: length=w+2*MARGIN at t0")
+  debug_assert(updates[0].pressed == Some(false), "G-a: pressed=false at t0")
+  debug_assert(seq.length() >= 2 && seq[0] == "update:transparent" && seq[1] == "open_sig:false", "G-a: tray_update before open_sig=false (len=\{seq.length()})")
+  debug_assert(signals::untracked(fn() { host.call_mini_sig.get() }) is Some(_), "G-a: call_mini_sig set")
+
+  // During flight, call_sync emits NO tray_update.
+  updates.clear()
+  host.call_sync(Some("0:07"), 400L, 1200L)
+  host.call_sync(Some("0:07"), 300L, 1300L)
+  debug_assert(updates.length() == 0, "G-a: call_sync silent during flight")
+
+  // Landed -> mini capsule PNG (must NOT hide in the same step); close_finished -> hide strictly after mini PNG.
+  host.on_call_landed()
+  debug_assert(updates.length() == 1 && updates[0].icon_png == Some("PNG_0:07") && updates[0].length == Some(expected_len), "G-a: landed places mini PNG")
+  debug_assert(!seq.contains("hide"), "G-a: on_call_landed must not hide window in the same step")
+  host.on_close_finished()
+  let mut idx_png = -1
+  let mut idx_hide = -1
+  for i in 0..<seq.length() {
+    if seq[i] == "update:PNG_0:07" { idx_png = i }
+    if seq[i] == "hide" { idx_hide = i }
+  }
+  debug_assert(idx_png >= 0 && idx_hide > idx_png, "G-a: hide strictly after mini PNG (png=\{idx_png}, hide=\{idx_hide})")
+  debug_assert(signals::untracked(fn() { host.call_mini_sig.get() }) is None, "G-a: call_mini_sig cleared on close_finished")
+  eff()
+}
+
+test "TrayChatHost fly G-b: tray_place drift > 0.5pt updates call_mini_sig, <= 0.5pt does not" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let px = signals::ref_new(1100.0)
+  let pw = signals::ref_new(28.0)
+  let ports = tray_call_test_ports(
+    updates,
+    wakes,
+    icon_calls,
+    fn(l) { Some(("PNG_" + l, 62.0, true)) },
+    tray_place_fn=fn() {
+      Some(hostapi::TrayPlace::{ x: px.v, y: 0.0, w: pw.v, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false })
+    },
+  )
+  let host = TrayChatHost::new(ports~)
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  debug_assert(host.on_activate(ev, 1000L), "G-b: open")
+  host.said_by(fn() { Some("0:07") })
+  host.call_sync(Some("0:07"), 500L, 1100L)
+  host.begin_close()
+  let t0 = match signals::untracked(fn() { host.call_mini_sig.get() }) { Some(v) => v; None => panic("G-b: target missing") }
+
+  // After widening to 82pt keeping right edge at 1128 -> x=1046, w=82 -> center is identical to t0!
+  let new_len = 62.0 + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+  px.v = 1128.0 - new_len + 0.3
+  pw.v = new_len
+  let changes = signals::ref_new(0)
+  let eff = signals::effect(fn() {
+    let _ = host.call_mini_sig.get()
+    changes.v += 1
+  })
+  let before = changes.v
+  // Drift 0.3 pt <= 0.5 pt -> no update.
+  host.call_sync(Some("0:07"), 400L, 1200L)
+  debug_assert(changes.v == before, "G-b: <= 0.5pt drift must not update call_mini_sig")
+
+  // Drift 4.0 pt > 0.5 pt -> updates call_mini_sig.
+  px.v = 1128.0 - new_len - 4.0
+  host.call_sync(Some("0:07"), 300L, 1300L)
+  let t1 = match signals::untracked(fn() { host.call_mini_sig.get() }) { Some(v) => v; None => panic("G-b: target missing after drift") }
+  debug_assert(changes.v == before + 1 && (t1.0 - (t0.0 - 4.0)).abs() < 1e-6, "G-b: > 0.5pt drift updates call_mini_sig (t0=\{t0.0}, t1=\{t1.0})")
+  eff()
+}
+
+test "TrayChatHost fly G-c: label change mid-flight swaps landed PNG and call_shown to new label" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let place = hostapi::TrayPlace::{ x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false }
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(l) { Some(("PNG_" + l, 62.0, true)) }, tray_place_fn=fn() { Some(place) })
+  let host = TrayChatHost::new(ports~)
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  debug_assert(host.on_activate(ev, 1000L), "G-c: open")
+  host.said_by(fn() { Some("0:07") })
+  host.call_sync(Some("0:07"), 500L, 1100L)
+  host.begin_close()
+  updates.clear()
+
+  // Label changes mid-flight -> re-renders into fly, emits no tray_update yet.
+  host.call_sync(Some("0:08"), 900L, 1500L)
+  debug_assert(updates.length() == 0, "G-c: no tray_update during flight on label change")
+
+  host.on_call_landed()
+  debug_assert(updates.length() == 1 && updates[0].icon_png == Some("PNG_0:08"), "G-c: landed uses new label PNG")
+  debug_assert(host.call_shown == Some("0:08"), "G-c: call_shown is new label")
+}
+
+test "TrayChatHost fly G-d: call ending mid-flight restores icon with length=0 and on_close_finished does not double-restore" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ops : Array[String] = []
+  let place = hostapi::TrayPlace::{ x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false }
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(l) { Some(("PNG_" + l, 62.0, true)) }, tray_place_fn=fn() { Some(place) }, ops~)
+  let host = TrayChatHost::new(ports~)
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  debug_assert(host.on_activate(ev, 1000L), "G-d: open")
+  host.said_by(fn() { Some("0:07") })
+  host.call_sync(Some("0:07"), 500L, 1100L)
+  host.begin_close()
+  updates.clear()
+
+  host.call_sync(None, 0L, 1300L)
+  debug_assert(updates.length() == 1, "G-d: 1 restore on mid-flight hangup")
+  debug_assert(updates[0].icon_png == Some("") && updates[0].template == Some(true) && updates[0].length == Some(0.0) && updates[0].pressed == Some(false), "G-d: restore fields with length=0")
+  debug_assert(signals::untracked(fn() { host.call_mini_sig.get() }) is None, "G-d: call_mini_sig cleared")
+
+  updates.clear()
+  ops.clear()
+  host.on_close_finished()
+  debug_assert(updates.length() == 0, "G-d: on_close_finished must not emit second restore, got \{updates.length()}")
+  debug_assert(ops.contains("hide:101"), "G-d: window hidden on close_finished")
+}
+
+test "TrayChatHost fly G-e: mid-flight on_activate reversal narrows placement, keeps call_mini_sig unchanged" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let px = signals::ref_new(1100.0)
+  let pw = signals::ref_new(28.0)
+  let ports = tray_call_test_ports(
+    updates,
+    wakes,
+    icon_calls,
+    fn(l) { Some(("PNG_" + l, 62.0, true)) },
+    tray_place_fn=fn() {
+      Some(hostapi::TrayPlace::{ x: px.v, y: 0.0, w: pw.v, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false })
+    },
+  )
+  let host = TrayChatHost::new(ports~)
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  debug_assert(host.on_activate(ev, 1000L), "G-e: open")
+  host.said_by(fn() { Some("0:07") })
+  let p_before = signals::untracked(fn() { host.placement_sig.get() })
+  host.call_sync(Some("0:07"), 500L, 1100L)
+  host.begin_close()
+  let target_before = signals::untracked(fn() { host.call_mini_sig.get() })
+  debug_assert(target_before is Some(_), "G-e: target set before reversal")
+
+  // Status item is now wide (82pt, right edge 1128 -> x=1046).
+  let wide_len = 62.0 + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+  px.v = 1128.0 - wide_len
+  pw.v = wide_len
+  let wide_ev = hostapi::TrayActivate::{ ..ev, x: px.v, w: pw.v }
+  updates.clear()
+  debug_assert(host.on_activate(wide_ev, 1300L), "G-e: reversal activate succeeds")
+  debug_assert(updates.length() == 1 && updates[0].icon_png == Some(comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64) && updates[0].length == Some(0.0) && updates[0].pressed == Some(true), "G-e: reversal restores length=0 and pressed=true")
+  debug_assert(signals::untracked(fn() { host.call_mini_sig.get() }) == target_before, "G-e: reversal leaves call_mini_sig unchanged")
+  let p_after = signals::untracked(fn() { host.placement_sig.get() })
+  debug_assert(p_after.win_x == p_before.win_x && p_after.icon_cx == p_before.icon_cx, "G-e: narrowed placement matches pre-flight (before=\{p_before.win_x}, after=\{p_after.win_x})")
+}
+
+test "TrayChatHost fly G-f: refused tray_update at begin_close sets call_refused, leaves call_mini_sig None, falls back to M1" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let place = hostapi::TrayPlace::{ x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false }
+  let ports = tray_call_test_ports(
+    updates,
+    wakes,
+    icon_calls,
+    fn(l) { Some(("PNG_" + l, 62.0, true)) },
+    tray_update_ok=fn(u) { !(u.length is Some(l) && l > 0.0) },
+    tray_place_fn=fn() { Some(place) },
+  )
+  let host = TrayChatHost::new(ports~)
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  debug_assert(host.on_activate(ev, 1000L), "G-f: open")
+  host.said_by(fn() { Some("0:07") })
+  host.call_sync(Some("0:07"), 500L, 1100L)
+  updates.clear()
+  host.begin_close()
+  debug_assert(signals::untracked(fn() { host.call_mini_sig.get() }) is None, "G-f: refused leaves call_mini_sig None")
+  debug_assert(host.call_refused, "G-f: call_refused set")
+
+  // M1 fallback: on_close_finished restores normal icon without length=0.0.
+  updates.clear()
+  host.on_close_finished()
+  debug_assert(updates.length() == 1 && updates[0].icon_png == Some("") && updates[0].template == Some(true) && updates[0].pressed == Some(false), "G-f: M1 restore on close_finished")
+
+  // Stale call_mini_sig check: open from mini capsule (sets call_mini_sig=Some), then refused begin_close must clear it to None.
+  let refuse_wide = signals::ref_new(false)
+  let updates2 : Array[hostapi::TrayUpdate] = []
+  let ports2 = tray_call_test_ports(
+    updates2,
+    wakes,
+    icon_calls,
+    fn(l) { Some(("PNG_" + l, 62.0, true)) },
+    tray_update_ok=fn(u) { !(refuse_wide.v && u.length is Some(l) && l > 0.0) },
+    tray_place_fn=fn() { Some(place) },
+  )
+  let host2 = TrayChatHost::new(ports=ports2)
+  host2.call_sync(Some("0:07"), 500L, 1000L)
+  host2.said_by(fn() { Some("0:07") })
+  let wide_ev = hostapi::TrayActivate::{ ..ev, x: 1046.0, w: 82.0 }
+  debug_assert(host2.on_activate(wide_ev, 2000L), "G-f stale: open from capsule")
+  debug_assert(signals::untracked(fn() { host2.call_mini_sig.get() }) is Some(_), "G-f stale: call_mini_sig is Some after open from capsule")
+  refuse_wide.v = true
+  host2.begin_close()
+  debug_assert(signals::untracked(fn() { host2.call_mini_sig.get() }) is None, "G-f stale: refused begin_close must clear stale call_mini_sig to None")
+}
+
+test "TrayChatHost fly G-g: on_activate with was_capsule sets call_mini_sig to un-narrowed click rect center" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let px = signals::ref_new(1100.0)
+  let pw = signals::ref_new(28.0)
+  let ports = tray_call_test_ports(
+    updates,
+    wakes,
+    icon_calls,
+    fn(l) { Some(("PNG_" + l, 62.0, true)) },
+    tray_place_fn=fn() {
+      Some(hostapi::TrayPlace::{ x: px.v, y: 0.0, w: pw.v, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false })
+    },
+  )
+  let host = TrayChatHost::new(ports~)
+
+  host.call_sync(Some("0:07"), 500L, 1000L)
+  debug_assert(host.call_shown == Some("0:07"), "G-g: capsule shown")
+
+  let wide_len = 62.0 + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+  px.v = 1128.0 - wide_len
+  pw.v = wide_len
+  let wide_ev = hostapi::TrayActivate::{ kind: "primary", x: px.v, y: 0.0, w: pw.v, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+  debug_assert(host.on_activate(wide_ev, 2000L), "G-g: activate from capsule succeeds")
+
+  let p = signals::untracked(fn() { host.placement_sig.get() })
+  let got = match signals::untracked(fn() { host.call_mini_sig.get() }) { Some(v) => v; None => panic("G-g: call_mini_sig missing") }
+  let exp_cx = wide_ev.x + wide_ev.w * 0.5 - p.win_x
+  let exp_cy = wide_ev.y + wide_ev.h * 0.5 - p.win_y
+  debug_assert((got.0 - exp_cx).abs() < 1e-6 && (got.1 - exp_cy).abs() < 1e-6 && (got.2 - 62.0).abs() < 1e-6,
+    "G-g: call_mini_sig=(\{got.0},\{got.1},\{got.2}) != (\{exp_cx},\{exp_cy},62.0)")
+}
+
+test "TrayChatHost fly G-h: M1 fallback handoff sequence [transparent+len, PNG+len, pressed=false] and late landing never emits length=0" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let place = hostapi::TrayPlace::{ x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false }
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(l) { Some(("PNG_" + l, 62.0, true)) }, tray_place_fn=fn() { Some(place) })
+  let host = TrayChatHost::new(ports~)
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  let expected_len = 62.0 + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+  debug_assert(host.on_activate(ev, 1000L), "G-h: open")
+  host.said_by(fn() { Some("0:07") })
+  host.call_sync(Some("0:07"), 500L, 1100L)
+  updates.clear()
+
+  // Part 1: begin_close -> t0 on_call_landed -> on_close_finished
+  host.begin_close()
+  host.on_call_landed()
+  host.on_close_finished()
+  debug_assert(updates.length() == 3, "G-h part 1: expected 3 tray_updates, got \{updates.length()}")
+  debug_assert(updates[0].icon_png == Some(comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64) && updates[0].length == Some(expected_len), "G-h part 1[0]: transparent+len")
+  debug_assert(updates[1].icon_png == Some("PNG_0:07") && updates[1].length == Some(expected_len), "G-h part 1[1]: PNG+len")
+  debug_assert(updates[2].pressed == Some(false) && updates[2].length is None && updates[2].icon_png is None, "G-h part 1[2]: pressed=false only")
+  for u in updates {
+    debug_assert(u.length != Some(0.0), "G-h part 1: must never emit length=0.0")
+  }
+
+  // Part 2: defensive late-landing fallback (on_close_finished while fly is still Some) places PNG+len, never length=0.0.
+  let updates2 : Array[hostapi::TrayUpdate] = []
+  let ports2 = tray_call_test_ports(updates2, wakes, icon_calls, fn(l) { Some(("PNG_" + l, 62.0, true)) }, tray_place_fn=fn() { Some(place) })
+  let host2 = TrayChatHost::new(ports=ports2)
+  debug_assert(host2.on_activate(ev, 2000L), "G-h part 2: open")
+  host2.said_by(fn() { Some("0:07") })
+  host2.call_sync(Some("0:07"), 500L, 2100L)
+  updates2.clear()
+  host2.begin_close()
+  host2.on_close_finished()
+  debug_assert(updates2.length() == 2, "G-h part 2: expected 2 tray_updates, got \{updates2.length()}")
+  debug_assert(updates2[1].icon_png == Some("PNG_0:07") && updates2[1].length == Some(expected_len) && updates2[1].pressed == Some(false), "G-h part 2[1]: late landing places PNG+len")
+  debug_assert(host2.call_shown == Some("0:07"), "G-h part 2: call_shown set")
+  for u in updates2 {
+    debug_assert(u.length != Some(0.0), "G-h part 2: must never emit length=0.0")
+  }
+}
+
+test "TrayChatHost fly G-i: mid-flight label width change updates slot, target via right_edge, landed length, and handles refusal" {
+  // Part 1: Calling ("", w=22) -> Connected ("0:00", w=61.75) mid-flight (accepted)
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let place_calls = signals::ref_new(0)
+  let place = hostapi::TrayPlace::{ x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false }
+  let ports = tray_call_test_ports(
+    updates,
+    wakes,
+    icon_calls,
+    fn(l) {
+      if l == "" { Some(("PNG_EMPTY", 22.0, true)) } else { Some(("PNG_" + l, 61.75, true)) }
+    },
+    tray_place_fn=fn() {
+      place_calls.v += 1
+      Some(place)
+    },
+  )
+  let host = TrayChatHost::new(ports~)
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  debug_assert(host.on_activate(ev, 1000L), "G-i part 1: open")
+  host.said_by(fn() { Some("") })
+  host.call_sync(Some(""), 0L, 1100L)
+  updates.clear()
+  host.begin_close()
+  let len_empty = 22.0 + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+  let len_wide = 61.75 + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+  debug_assert(updates.length() == 1 && updates[0].length == Some(len_empty), "G-i part 1: initial slot 42")
+
+  // Mid-flight label switches to "0:00" (w=61.75): must request transparent slot 81.75, NOT call tray_place, and publish target via right_edge.
+  let p = signals::untracked(fn() { host.placement_sig.get() })
+  let right_edge = place.x + place.w
+  let exp_cx = right_edge - len_wide * 0.5 - p.win_x
+  // Pre-align cx/cy to exp_cx so only width differs -> also verifies `changed` checks width (3rd tuple element).
+  let prev_cy = match signals::untracked(fn() { host.call_mini_sig.get() }) { Some(v) => v.1; None => panic("G-i part 1: missing initial call_mini") }
+  comma_ui::cause(fn() { host.call_mini_sig.set(Some((exp_cx, prev_cy, 22.0))) })
+  let places_before = place_calls.v
+  host.call_sync(Some("0:00"), 500L, 1300L)
+  debug_assert(place_calls.v == places_before, "G-i part 1: resize call_sync must use right_edge without calling tray_place")
+  debug_assert(updates.length() == 2, "G-i part 1: resize must emit transparent slot update, got \{updates.length()}")
+  debug_assert(updates[1].icon_png == Some(comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64) && updates[1].length == Some(len_wide) && updates[1].pressed == Some(false),
+    "G-i part 1: resize update must be transparent+81.75+pressed=false")
+  let got_t = match signals::untracked(fn() { host.call_mini_sig.get() }) { Some(v) => v; None => panic("G-i part 1: missing resized call_mini") }
+  debug_assert((got_t.0 - exp_cx).abs() < 1e-6 && (got_t.2 - 61.75).abs() < 1e-6,
+    "G-i part 1: target=(\{got_t.0},\{got_t.1},\{got_t.2}) != (\{exp_cx},\{prev_cy},61.75)")
+
+  host.on_call_landed()
+  debug_assert(updates.length() == 3 && updates[2].icon_png == Some("PNG_0:00") && updates[2].length == Some(len_wide),
+    "G-i part 1: landed update must use PNG_0:00 and length 81.75")
+  debug_assert(host.call_shown == Some("0:00") && (host.call_shown_w - 61.75).abs() < 1e-6,
+    "G-i part 1: call_shown=0:00 and call_shown_w=61.75")
+
+  // Part 2: Width change refused mid-flight -> keeps old TrayCallFly intact, lands at 42 with PNG_EMPTY, next call_sync retries.
+  let updates2 : Array[hostapi::TrayUpdate] = []
+  let allow_update = signals::ref_new(true)
+  let ports2 = tray_call_test_ports(
+    updates2,
+    wakes,
+    icon_calls,
+    fn(l) {
+      if l == "" { Some(("PNG_EMPTY", 22.0, true)) } else { Some(("PNG_" + l, 61.75, true)) }
+    },
+    tray_update_ok=fn(_u) { allow_update.v },
+    tray_place_fn=fn() { Some(place) },
+  )
+  let host2 = TrayChatHost::new(ports=ports2)
+  debug_assert(host2.on_activate(ev, 2000L), "G-i part 2: open")
+  host2.said_by(fn() { Some("") })
+  host2.call_sync(Some(""), 0L, 2100L)
+  updates2.clear()
+  host2.begin_close()
+  let before_refuse_t = match signals::untracked(fn() { host2.call_mini_sig.get() }) { Some(v) => v; None => panic("G-i part 2: missing pre-refuse call_mini") }
+  let u_before_refuse = updates2.length()
+  debug_assert(
+    u_before_refuse == 1 && updates2[0].icon_png == Some(comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64) && updates2[0].length == Some(len_empty),
+    "G-i part 2: begin_close must emit 1 transparent slot of length 42 before resize, got \{u_before_refuse}",
+  )
+  allow_update.v = false
+  host2.call_sync(Some("0:00"), 500L, 2300L)
+  allow_update.v = true
+  debug_assert(updates2.length() - u_before_refuse == 1, "G-i part 2: refused resize must emit exactly 1 recorded tray_update")
+  let ref_u = updates2[updates2.length() - 1]
+  debug_assert(
+    ref_u.icon_png == Some(comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64) && ref_u.length == Some(len_wide) && ref_u.pressed == Some(false),
+    "G-i part 2: refused resize update must be transparent+81.75+pressed=false",
+  )
+  let t_refused = match signals::untracked(fn() { host2.call_mini_sig.get() }) { Some(v) => v; None => panic("G-i part 2: missing call_mini") }
+  debug_assert((t_refused.2 - 22.0).abs() < 1e-6 && (t_refused.1 - before_refuse_t.1).abs() < 1e-6, "G-i part 2: refused resize must keep target w=22 and cy unchanged, got (\{t_refused.1},\{t_refused.2})")
+  let u_before_land = updates2.length()
+  host2.on_call_landed()
+  debug_assert(updates2.length() - u_before_land == 1, "G-i part 2: on_call_landed must emit exactly 1 tray_update")
+  let land_u = updates2[updates2.length() - 1]
+  debug_assert(land_u.icon_png == Some("PNG_EMPTY") && land_u.length == Some(len_empty), "G-i part 2: landed update must use old PNG_EMPTY + length 42")
+  let u_before_fin = updates2.length()
+  host2.on_close_finished()
+  debug_assert(updates2.length() - u_before_fin == 1 && updates2[updates2.length() - 1].pressed == Some(false), "G-i part 2: on_close_finished must release pressed once")
+  debug_assert(updates2.length() == 4, "G-i part 2: total tray_updates must be 4 (slot, refused resize, landed, pressed release), got \{updates2.length()}")
+  debug_assert(host2.call_shown == Some("") && (host2.call_shown_w - 22.0).abs() < 1e-6 && !host2.call_refused,
+    "G-i part 2: landed must keep old empty label, w=22, call_refused=false")
+
+  // Next normal call_sync retries "0:00" and succeeds.
+  host2.call_sync(Some("0:00"), 500L, 2600L)
+  debug_assert(host2.call_shown == Some("0:00") && (host2.call_shown_w - 61.75).abs() < 1e-6,
+    "G-i part 2: subsequent normal call_sync must upgrade to 0:00 (w=61.75)")
+}
+
+test "TrayChatHost fly G-k: a close begun the moment the call is over (the last frame's sync said it, the model no longer does) readies no flight and leaves the icon to the close" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ops : Array[String] = []
+  let place = hostapi::TrayPlace::{ x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false }
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(l) { Some(("PNG_" + l, 62.0, true)) }, tray_place_fn=fn() { Some(place) }, ops~)
+  let host = TrayChatHost::new(ports~)
+  // (what the model says of the call, as the shell reads it for the host)
+  let said : signals::Ref[Option[String]] = signals::ref_new(Some("0:07"))
+  host.said_by(fn() { said.v })
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  debug_assert(host.on_activate(ev, 1000L), "G-k: open")
+  host.call_sync(Some("0:07"), 500L, 1100L)
+  // The call ends as a failure: the model has none now, and the panel is handed to the main window at once, before
+  // this frame's sync.
+  said.v = None
+  updates.clear()
+  icon_calls.clear()
+  ops.clear()
+  host.on_main_window_handoff()
+  debug_assert(!host.open && host.closing, "G-k: the hand-over begins the close")
+  debug_assert(icon_calls.length() == 0, "G-k: no capsule is drawn for a call that is over, got \{icon_calls.length()}")
+  debug_assert(updates.length() == 0, "G-k: the status item is left as it is as the close begins, got \{updates.length()} updates")
+  debug_assert(signals::untracked(fn() { host.call_mini_sig.get() }) is None, "G-k: the tree is given nowhere to fly a capsule")
+  // The tree, with no call and no flight, says nothing landed; were it to, nothing is there to place.
+  host.on_call_landed()
+  debug_assert(updates.length() == 0 && host.call_shown is None, "G-k: nothing lands in the menu bar")
+  // This frame's sync (no call) has nothing to take out of the menu bar while the panel closes.
+  host.call_sync(None, 0L, 1116L)
+  debug_assert(updates.length() == 0, "G-k: the sync that follows restores nothing early, got \{updates.length()} updates")
+  // The close's end gives the icon back and lets the highlight go, once.
+  host.on_close_finished()
+  debug_assert(updates.length() == 1 && updates[0].icon_png == Some("") && updates[0].template == Some(true) && updates[0].pressed == Some(false) && updates[0].length is None, "G-k: the close's end restores the icon, got \{updates.length()} updates")
+  debug_assert(ops.contains("hide:101"), "G-k: the window is hidden at the close's end")
+
+  // With the call still on, the same hand-over flies its capsule (the words asked for then: the clock has moved on).
+  debug_assert(host.on_activate(ev, 3000L), "G-k: open again")
+  said.v = Some("0:09")
+  updates.clear()
+  icon_calls.clear()
+  host.on_main_window_handoff()
+  debug_assert(icon_calls == ["0:09"], "G-k: the capsule is drawn with the words of this moment, got \{icon_calls.join(",")}")
+  debug_assert(updates.length() == 1 && updates[0].icon_png == Some(comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64) && updates[0].pressed == Some(false), "G-k: the slot is made ready for the flight")
+  debug_assert(signals::untracked(fn() { host.call_mini_sig.get() }) is Some(_), "G-k: the tree is given where to fly")
+  host.on_call_landed()
+  host.on_close_finished()
+  debug_assert(host.call_shown == Some("0:09"), "G-k: the capsule lands saying this moment's words")
+}
+
+test "TrayChatHost fly G-l: a call that ends while its capsule flies lands nothing: told the close is finished, or that the capsule landed, before that frame's sync, the host gives the icon back and no capsule" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ops : Array[String] = []
+  let place = hostapi::TrayPlace::{ x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0, dark: false }
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(l) { Some(("PNG_" + l, 62.0, true)) }, tray_place_fn=fn() { Some(place) }, ops~)
+  let host = TrayChatHost::new(ports~)
+  // (what the model says of the call, as the shell reads it for the host)
+  let said : signals::Ref[Option[String]] = signals::ref_new(Some("0:07"))
+  host.said_by(fn() { said.v })
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1100.0, y: 0.0, w: 28.0, h: 30.0, work_x: 0.0, work_y: 30.0, work_w: 1440.0, work_h: 870.0, scale: 2.0 }
+
+  // 1. The close flies the call's capsule. The call ends in flight: the tree, told by the model at once, says the
+  // close is finished before this frame's sync has run.
+  debug_assert(host.on_activate(ev, 1000L), "G-l: open")
+  host.begin_close()
+  debug_assert(host.fly is Some(_), "G-l: the flight is readied while the call is on")
+  said.v = None
+  updates.clear()
+  ops.clear()
+  host.on_close_finished()
+  debug_assert(updates.length() == 1, "G-l: one update at the close's end, got \{updates.length()}")
+  debug_assert(updates[0].icon_png == Some("") && updates[0].template == Some(true) && updates[0].length == Some(0.0) && updates[0].pressed == Some(false), "G-l: it gives the status item its own icon and width back and lets the highlight go")
+  debug_assert(host.call_shown is None && host.fly is None && !host.call_refused, "G-l: no capsule of a call that is over is in the menu bar")
+  debug_assert(ops.contains("hide:101"), "G-l: the window is hidden at the close's end")
+  // The sync that follows (no call) finds nothing to take out.
+  host.call_sync(None, 0L, 1116L)
+  debug_assert(updates.length() == 1, "G-l: the sync that follows restores nothing again, got \{updates.length()} updates")
+
+  // 2. The same at the landing: nothing is put in the slot, and the close's end lets the highlight go.
+  said.v = Some("0:09")
+  debug_assert(host.on_activate(ev, 3000L), "G-l: open again")
+  host.begin_close()
+  debug_assert(host.fly is Some(_), "G-l: the second flight is readied")
+  said.v = None
+  updates.clear()
+  host.on_call_landed()
+  debug_assert(updates.length() == 1, "G-l: one update at the landing, got \{updates.length()}")
+  debug_assert(updates[0].icon_png == Some("") && updates[0].template == Some(true) && updates[0].length == Some(0.0), "G-l: the landing of a call that is over gives the icon and width back")
+  debug_assert(host.call_shown is None && host.fly is None, "G-l: nothing landed")
+  host.on_close_finished()
+  debug_assert(updates.length() == 2 && updates[1].icon_png == Some("") && updates[1].pressed == Some(false), "G-l: the close's end lets the highlight go, got \{updates.length()} updates")
+  for u in updates {
+    match u.icon_png {
+      Some(png) => debug_assert(!png.starts_with("PNG_"), "G-l: the capsule's picture never reaches the status item")
+      None => ()
+    }
+  }
+}
+
+fn h1_ev() -> hostapi::TrayActivate {
+  hostapi::TrayActivate::{
+    kind: "primary",
+    x: 1200.0,
+    y: 0.0,
+    w: 24.0,
+    h: 24.0,
+    work_x: 0.0,
+    work_y: 25.0,
+    work_w: 1440.0,
+    work_h: 875.0,
+    scale: 2.0,
+  }
+}
+
+test "E2 H3 T3: call_sync schedules wake_after once after capsule lands (normal and fallback on_close_finished)" {
+  let place = hostapi::TrayPlace::{
+    x: 1200.0, y: 0.0, w: 24.0, h: 24.0,
+    work_x: 0.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0,
+    scale: 2.0, dark: false,
+  }
+  for fallback in [false, true] {
+    let updates : Array[hostapi::TrayUpdate] = []
+    let wakes : Array[Double] = []
+    let icon_calls : Array[String] = []
+    let ports = tray_call_test_ports(
+      updates,
+      wakes,
+      icon_calls,
+      fn(l) { Some(("PNG_" + l, 52.0, true)) },
+      tray_place_fn=fn() { Some(place) },
+    )
+    let host = TrayChatHost::new(ports~)
+    debug_assert(host.on_activate(h1_ev(), 1000L), "T3(fallback=\{fallback}): open")
+    host.said_by(fn() { Some("0:03") })
+    host.begin_close()
+    let w_before_land = wakes.length()
+    if !fallback {
+      host.on_call_landed()
+    }
+    host.on_close_finished()
+    debug_assert(host.call_shown == Some("0:03") && wakes.length() - w_before_land == 0, "T3(fallback=\{fallback}): landed on 0:03 with 0 wakes yet")
+
+    // First same-label call_sync schedules wake_after(400 + 20 = 420.0) once.
+    let w0 = wakes.length()
+    host.call_sync(Some("0:03"), 400L, 3000L)
+    debug_assert(wakes.length() - w0 == 1 && wakes[wakes.length() - 1] == 420.0, "T3(fallback=\{fallback}): first same-label call_sync after landing must schedule wake_after(420.0), got delta=\{wakes.length() - w0}")
+
+    // Second same-label call_sync does not double-schedule.
+    let w1 = wakes.length()
+    host.call_sync(Some("0:03"), 300L, 3100L)
+    debug_assert(wakes.length() - w1 == 0, "T3(fallback=\{fallback}): second same-label call_sync must not schedule wake_after")
+
+    // Next second label draws and schedules wake_after(1020.0).
+    let u2 = updates.length()
+    let w2 = wakes.length()
+    host.call_sync(Some("0:04"), 1000L, 3400L)
+    debug_assert(updates.length() - u2 == 1 && wakes.length() - w2 == 1 && wakes[wakes.length() - 1] == 1020.0, "T3(fallback=\{fallback}): next label must update once and schedule wake_after(1020.0)")
+  }
+
+  // Case 3: call_sync arrives AFTER on_call_landed() and BEFORE on_close_finished() -> schedules once there, 0 after on_close_finished().
+  let u3 : Array[hostapi::TrayUpdate] = []
+  let w3 : Array[Double] = []
+  let ic3 : Array[String] = []
+  let h3 = TrayChatHost::new(ports=tray_call_test_ports(u3, w3, ic3, fn(l) { Some(("PNG_" + l, 52.0, true)) }, tray_place_fn=fn() { Some(place) }))
+  debug_assert(h3.on_activate(h1_ev(), 1000L), "T3 mid: open")
+  h3.said_by(fn() { Some("0:03") })
+  h3.begin_close()
+  let w3_pre = w3.length()
+  h3.on_call_landed()
+  debug_assert(w3.length() - w3_pre == 0, "T3 mid: landing itself emits 0 wakes")
+  h3.call_sync(Some("0:03"), 400L, 2900L)
+  debug_assert(w3.length() - w3_pre == 1 && w3[w3.length() - 1] == 420.0, "T3 mid: pre-close-finished call_sync schedules wake_after(420.0)")
+  h3.on_close_finished()
+  h3.call_sync(Some("0:03"), 300L, 3000L)
+  debug_assert(w3.length() - w3_pre == 1 && w3[w3_pre] == 420.0, "T3 mid: total wakes from pre-land through post-close-finished must stay exactly 1 (420.0), got \{w3.length() - w3_pre}")
+
+  // Case 4: empty label (wait_ms == 0) lands -> two syncs emit 0 updates & 0 wakes; transition to "0:00" (wait_ms=1000) draws once + wakes once.
+  let u4 : Array[hostapi::TrayUpdate] = []
+  let w4 : Array[Double] = []
+  let ic4 : Array[String] = []
+  let h4 = TrayChatHost::new(ports=tray_call_test_ports(u4, w4, ic4, fn(l) { Some(("PNG_" + l, 52.0, true)) }, tray_place_fn=fn() { Some(place) }))
+  debug_assert(h4.on_activate(h1_ev(), 1000L), "T3 empty: open")
+  h4.said_by(fn() { Some("") })
+  h4.begin_close()
+  let w4_pre = w4.length()
+  let u4_land = u4.length()
+  h4.on_call_landed()
+  debug_assert(h4.call_shown == Some("") && u4.length() - u4_land == 1 && u4[u4.length() - 1].icon_png == Some("PNG_"), "T3 empty: on_call_landed sets call_shown=Some(\"\") and emits PNG_")
+  let u4_fin = u4.length()
+  h4.on_close_finished()
+  let u4_post = u4.length()
+  debug_assert(u4_post - u4_fin == 1 && u4[u4_fin].icon_png is None && u4[u4_fin].pressed == Some(false), "T3 empty: on_close_finished emits exactly 1 pressed=false-only update")
+  h4.call_sync(Some(""), 0L, 2000L)
+  h4.call_sync(Some(""), 0L, 2100L)
+  debug_assert(u4.length() - u4_post == 0 && w4.length() - w4_pre == 0, "T3 empty: wait_ms=0 must emit 0 updates and 0 wakes across two syncs")
+  let u4_before = u4.length()
+  let w4_before = w4.length()
+  h4.call_sync(Some("0:00"), 1000L, 2500L)
+  debug_assert(
+    u4.length() - u4_before == 1 && u4[u4.length() - 1].icon_png == Some("PNG_0:00") && w4.length() - w4_before == 1 && w4[w4.length() - 1] == 1020.0,
+    "T3 empty: transition to 0:00 draws PNG_0:00 once and schedules wake_after(1020.0)",
+  )
+}
+
+test "E2 H3 T3b: normal call_sync drawing a new label after landing clears call_wake_due so next same-label call_sync does not re-wake" {
+  let place = hostapi::TrayPlace::{
+    x: 1200.0, y: 0.0, w: 24.0, h: 24.0,
+    work_x: 0.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0,
+    scale: 2.0, dark: false,
+  }
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ports = tray_call_test_ports(
+    updates,
+    wakes,
+    icon_calls,
+    fn(l) { Some(("PNG_" + l, 52.0, true)) },
+    tray_place_fn=fn() { Some(place) },
+  )
+  let host = TrayChatHost::new(ports~)
+  debug_assert(host.on_activate(h1_ev(), 1000L), "T3b: open")
+  host.said_by(fn() { Some("0:03") })
+  host.begin_close()
+  host.on_call_landed()
+  host.on_close_finished()
+  debug_assert(host.call_shown == Some("0:03"), "T3b: landed on 0:03")
+
+  // Next frame already moved to "0:04" -> normal path draws "0:04", schedules wake_after(1020.0), and must clear call_wake_due.
+  let u1 = updates.length()
+  let w1 = wakes.length()
+  host.call_sync(Some("0:04"), 1000L, 3000L)
+  debug_assert(updates.length() - u1 == 1 && wakes.length() - w1 == 1 && wakes[wakes.length() - 1] == 1020.0, "T3b: 0:04 drawn and wake_after(1020.0) scheduled")
+
+  // Same label "0:04" again -> wake_after delta MUST be 0 (not double-scheduled by stale call_wake_due).
+  let w2 = wakes.length()
+  host.call_sync(Some("0:04"), 900L, 3100L)
+  debug_assert(wakes.length() - w2 == 0, "T3b: second same-label call_sync after normal draw must not re-schedule wake_after, got delta=\{wakes.length() - w2}")
+}
+
+test "E2 H6 T6: refused update while capsule is shown restores default icon once, stays sticky, and recovers on next call" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let refuse_006 = signals::ref_new(false)
+  let ports = tray_call_test_ports(
+    updates,
+    wakes,
+    icon_calls,
+    fn(l) { Some(("PNG_" + l, 52.0, true)) },
+    tray_update_ok=fn(u) { !(refuse_006.v && u.icon_png == Some("PNG_0:06")) },
+  )
+  let host = TrayChatHost::new(ports~)
+
+  host.call_sync(Some("0:05"), 500L, 1000L)
+  debug_assert(host.call_shown == Some("0:05"), "T6: initial 0:05 shown")
+
+  // Next label "0:06" is refused -> must emit exactly 2 updates in order: [refused PNG_0:06, restore], and clear call_shown/call_shown_w + set call_refused.
+  refuse_006.v = true
+  let u_before = updates.length()
+  host.call_sync(Some("0:06"), 500L, 2000L)
+  debug_assert(updates.length() - u_before == 2, "T6: refused update while capsule shown must emit exactly 2 tray_updates (refused + restore), got \{updates.length() - u_before}")
+  let req0 = updates[u_before]
+  let req1 = updates[u_before + 1]
+  debug_assert(req0.icon_png == Some("PNG_0:06"), "T6: first recorded update must be the refused PNG_0:06")
+  debug_assert(req1.icon_png == Some("") && req1.template == Some(true) && req1.length == Some(0.0), "T6: second recorded update must be default icon restore")
+  debug_assert(host.call_shown is None && host.call_shown_w == 0.0 && host.call_refused, "T6: call_shown None, call_shown_w 0.0, call_refused true")
+
+  // Subsequent label changes during the same call emit 0 tray_updates.
+  refuse_006.v = false
+  let u_sticky = updates.length()
+  host.call_sync(Some("0:07"), 500L, 3000L)
+  debug_assert(updates.length() - u_sticky == 0 && host.call_shown is None, "T6: refusal stays sticky for rest of call")
+
+  // Call ends (None) -> clears refusal; next call's first label shows normally.
+  host.call_sync(None, 0L, 4000L)
+  let u_next = updates.length()
+  host.call_sync(Some("0:00"), 500L, 5000L)
+  debug_assert(updates.length() - u_next == 1 && host.call_shown == Some("0:00"), "T6: next call displays normally after None clears refusal")
+
+  // Case 2: nothing shown yet (call_shown is None), first label refused -> exactly 1 tray_update (NO restore emitted).
+  let u_fresh : Array[hostapi::TrayUpdate] = []
+  let w_fresh : Array[Double] = []
+  let ic_fresh : Array[String] = []
+  let h_fresh = TrayChatHost::new(ports=tray_call_test_ports(u_fresh, w_fresh, ic_fresh, fn(l) { Some(("PNG_" + l, 52.0, true)) }, tray_update_ok=fn(_u) { false }))
+  let u0 = u_fresh.length()
+  h_fresh.call_sync(Some("0:01"), 500L, 1000L)
+  debug_assert(u_fresh.length() - u0 == 1 && u_fresh[u0].icon_png == Some("PNG_0:01"), "T6 fresh refusal: must emit exactly 1 update (no restore when call_shown was None), got \{u_fresh.length() - u0}")
+  debug_assert(h_fresh.call_shown is None && h_fresh.call_refused, "T6 fresh refusal: call_shown None and call_refused true")
+
+  // Case 3 (guard): restore itself is also refused (port returns false for every update) -> still 2 updates, sticky until None, recovers on next call.
+  let u_all : Array[hostapi::TrayUpdate] = []
+  let w_all : Array[Double] = []
+  let ic_all : Array[String] = []
+  let allow_all = signals::ref_new(true)
+  let h_all = TrayChatHost::new(ports=tray_call_test_ports(u_all, w_all, ic_all, fn(l) { Some(("PNG_" + l, 52.0, true)) }, tray_update_ok=fn(_u) { allow_all.v }))
+  h_all.call_sync(Some("0:05"), 500L, 1000L)
+  debug_assert(h_all.call_shown == Some("0:05"), "T6 all-refused: initial 0:05 shown")
+  allow_all.v = false
+  let ua0 = u_all.length()
+  h_all.call_sync(Some("0:06"), 500L, 2000L)
+  debug_assert(u_all.length() - ua0 == 2 && u_all[ua0].icon_png == Some("PNG_0:06") && u_all[ua0 + 1].icon_png == Some(""), "T6 all-refused: emits [new, restore] even when restore is also refused")
+  debug_assert(h_all.call_shown is None && h_all.call_refused, "T6 all-refused: call_shown None and call_refused true")
+  let ua1 = u_all.length()
+  h_all.call_sync(Some("0:07"), 500L, 3000L)
+  h_all.call_sync(Some("0:08"), 500L, 4000L)
+  h_all.call_sync(Some("0:09"), 500L, 5000L)
+  debug_assert(u_all.length() - ua1 == 0, "T6 all-refused: 3 subsequent labels emit 0 updates")
+  h_all.call_sync(None, 0L, 6000L)
+  debug_assert(!h_all.call_refused && u_all.length() - ua1 == 0, "T6 all-refused: None clears call_refused with 0 updates")
+  allow_all.v = true
+  let ua2 = u_all.length()
+  h_all.call_sync(Some("0:00"), 500L, 7000L)
+  debug_assert(u_all.length() - ua2 == 1 && h_all.call_shown == Some("0:00"), "T6 all-refused: new call draws once port recovers")
+}

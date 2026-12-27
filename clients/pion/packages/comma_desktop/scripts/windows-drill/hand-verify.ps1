@@ -78,7 +78,8 @@ function Read-SharedBytes([string]$Path) {
   $fs = [System.IO.File]::Open($Path, "Open", "Read", [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
   try { $m = [System.IO.MemoryStream]::new(); $fs.CopyTo($m); , $m.ToArray() } finally { $fs.Dispose() }
 }
-function Read-Shared([string]$Path) { [System.Text.Encoding]::UTF8.GetString((Read-SharedBytes $Path)) }
+# GetString retains a UTF-8 BOM. The XML parser expects the declaration first.
+function Read-Shared([string]$Path) { [System.Text.Encoding]::UTF8.GetString((Read-SharedBytes $Path)).TrimStart([char]0xFEFF) }
 
 # Whether $Path is inside $Root: by whole folder names (surf.comma.desktop.staging is not inside surf.comma.desktop).
 function Test-Inside([string]$Path, [string]$Root) {

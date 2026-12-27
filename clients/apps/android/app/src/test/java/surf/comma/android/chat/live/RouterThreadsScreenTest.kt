@@ -600,7 +600,7 @@ class RouterThreadsScreenTest {
             settle(20)
             assertTrue(taskRow("cnv_test_t2").contentDescription.contains("Sam Example, I added two more quotes"))
             assertEquals(InboxAvatar.Person("Sam Example"), taskRow("cnv_test_t2").item!!.avatar)
-            assertEquals(InboxBadgeTone.BRAND, taskRow("cnv_test_t2").item!!.badge!!.tone)
+            assertEquals(InboxBadgeTone.PURPLE, taskRow("cnv_test_t2").item!!.badge!!.tone)
             // A Task from a thread reads as any other: its title over its Worker's latest line or where it stands, naming
             // no thread, so nothing on the row says its title twice.
             assertTrue(taskRow("cnv_test_t3").contentDescription.contains("Book the team offsite venue, Done"))

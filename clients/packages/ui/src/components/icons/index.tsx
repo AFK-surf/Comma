@@ -242,6 +242,7 @@ export const AlignRightIcon = createInvarIcon(glyphs.docAlignEndOutlined);
 export const CircleCheckIcon = createInvarIcon(glyphs.checkCircleOutlined);
 export const CircleCheckFilledIcon = createInvarIcon(glyphs.checkCircleFilled);
 export const CircleXFilledIcon = createInvarIcon(glyphs.xCircleFilled);
+export { ToastWarningIcon } from "../toast/ToastIcons";
 export const LoaderFilledIcon = createInvarIcon(glyphs.loaderFilled);
 export const BubbleAlertFilledIcon = createInvarIcon(glyphs.chatAlertFilled);
 export const InviteFilledIcon = createInvarIcon(glyphs.mailOpenFilled);

@@ -2,6 +2,8 @@
 // shell at Home, a chat, Tasks (its view, its status filter, the task open beside it), or one of the rail's places a
 // later wave fills; Settings a modal over the page beneath it (`/settings?category=`), never a page of its own.
 
+import "comma_tokens"
+
 ///|
 /// A place on the left rail (SidebarChrome.tsx sidebarItems, in its order): Home, Inbox, People, Drive, Tasks, Apps,
 /// Plugins.
@@ -407,10 +409,15 @@ pub fn route_of_nav(n : Nav, view~ : TasksView = TasksView::Board) -> Route {
 }
 
 ///|
-/// The narrowest a route's content may get beside the rail (index.tsx `commaPrimaryContentMinWidth`: Home 393 + 2 ×
-/// 16; the Inbox's list alone its 320 rail, an open conversation, request or invitation and Drive their 320 rail plus
-/// the default 240; else the default 240).
+/// The narrowest a route's content may get beside the rail and the Chat Sidebar (index.tsx `commaPrimaryContentMinWidth`:
+/// a page with a sidebar keeps its canvas's least, showing one of the two where it has no more; else the default 240).
 pub fn Route::content_min_width(self : Route) -> Double {
+  if self.sidebar_page() is Some(_) { comma_tokens::shell_canvas_min_width } else { default_primary_content_min_width }
+}
+
+///|
+/// Legacy shell `commaPrimaryContentMinWidth` (when `home_spaces_enabled` is false).
+pub fn Route::legacy_content_min_width(self : Route) -> Double {
   match self {
     Route::Home | Route::Chat(_) => home_content_min_width
     Route::Place(Nav::Inbox) => inbox_conversation_rail_width

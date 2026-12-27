@@ -384,7 +384,7 @@ internal class TriggerMenu(
      */
     private data class Item(val id: String, val label: String, val detail: String?, val search: String?,
                             val task: TaskSummary? = null, val insertion: String, val mention: ComposerMention? = null,
-                            val command: Boolean = false, val model: MentionModel? = null, val plain: Boolean = false)
+                            val command: Boolean = false, val toolIcon: Int? = null, val model: MentionModel? = null, val plain: Boolean = false)
     private data class Section(val title: String, val items: List<Item>, val loading: Boolean)
 
     private fun sections(match: TriggerMatch): List<Section> {
@@ -399,7 +399,11 @@ internal class TriggerMenu(
             ComposerTrigger.SKILL -> {
                 val catalog = skills()
                 val skillSection = Section(context.getString(R.string.composer_skills), skillItems(catalog.orEmpty(), match), catalog == null)
-                if (isRouter) listOf(Section(context.getString(R.string.composer_agent_commands), commandItems(), false), skillSection)
+                if (isRouter) listOf(
+                    Section(context.getString(R.string.composer_tools), toolItems(), false),
+                    Section(context.getString(R.string.composer_agent_commands), commandItems(), false),
+                    skillSection,
+                )
                 else listOf(skillSection)
             }
         }
@@ -428,6 +432,17 @@ internal class TriggerMenu(
             Item(skill.id, skill.name, skill.description, skill.id, insertion = "/${skill.id}")
         }
     }
+
+    private fun toolItems(): List<Item> = listOf(
+        Item(
+            id = "tool-mini-app-builder",
+            label = context.getString(R.string.mini_apps_new),
+            detail = context.getString(R.string.composer_tool_new_app),
+            search = "mini-app-builder new-app",
+            insertion = "/mini-app-builder",
+            toolIcon = R.drawable.ic_tab_apps,
+        ),
+    )
 
     private fun commandItems(): List<Item> = listOf(
         Triple("status", "status", R.string.composer_command_status),
@@ -474,6 +489,7 @@ internal class TriggerMenu(
                 setStatus(item.task.bucket, statusTint(context, item.task.bucket), spin = false)
             }, iconSize)
             item.model != null -> addView(icon(R.drawable.ic_history_thinking), iconSize)
+            item.toolIcon != null -> addView(icon(item.toolIcon), iconSize)
             item.plain -> addView(View(context), iconSize)
             !item.command -> addView(icon(R.drawable.ic_composer_slash), iconSize)
         }

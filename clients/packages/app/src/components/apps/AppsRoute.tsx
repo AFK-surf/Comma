@@ -44,6 +44,10 @@ import {
 } from "../chat-sidebar/ChatSidebarContext";
 import { animateSuggestionAcceptance } from "../chat/suggestions/suggestionAcceptanceMotion";
 import { useMiniAppHomeDraft } from "./miniAppHomeDraft";
+import {
+  NEW_APP_COMMAND_DRAFT,
+  NEW_APP_COMMAND_LABEL,
+} from "../chat/composer/toolCommands";
 import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import { findActiveRouterComposerEditor } from "../router-floating/useSyncRouterCreatedTasks";
 import { useMiniAppIcon, useMiniAppImage } from "./miniAppIcon";
@@ -166,7 +170,7 @@ export function AppsRoute({
 
   return (
     <div
-      className="flex min-h-0 min-w-0 flex-1 flex-col bg-primary"
+      className="comma-apps-route flex min-h-0 min-w-0 flex-1 flex-col bg-primary"
       data-testid="apps-route"
     >
       <ScrollArea
@@ -330,12 +334,11 @@ function ViewButton({
  * across it once and leaves the caret at its end, so the viewer finishes the sentence and sends it. Nothing is sent.
  */
 function useNewApp() {
-  const messages = useCommaMessages();
   const navigate = useNavigate();
   const draft = useMiniAppHomeDraft();
   const routerFloating = useOptionalRouterChatFloatingActions();
   return () => {
-    const prompt = messages.mini_apps_new_prompt();
+    const prompt = NEW_APP_COMMAND_DRAFT;
     void (draft?.(prompt) ?? Promise.resolve())
       .catch(() => undefined)
       .then(() => {
@@ -351,12 +354,12 @@ function useNewApp() {
           if (!editor) return;
           editor.focus();
           // The composer may write the draft into the editor after this frame, which would leave the caret before it:
-          // the caret goes to the end once the request is there.
-          whenShowing(editor, prompt.trimEnd(), () => {
+          // the caret goes to the end once the New app command pill (or fallback slash text) is there.
+          whenShowing(editor, [NEW_APP_COMMAND_LABEL, prompt.trimEnd()], () => {
             const selection = editor.ownerDocument.getSelection();
             selection?.selectAllChildren(editor);
             selection?.collapseToEnd();
-            // The composer's acceptance wave, once: the request just arrived in it. It ends on the first key.
+            // The composer's acceptance wave, once: the command just arrived in it. It ends on the first key.
             animateSuggestionAcceptance(editor);
           });
         })
@@ -364,9 +367,16 @@ function useNewApp() {
   };
 }
 
-/** Runs `then` once `editor` shows `text`: now, or when the composer writes it; a key typed first cancels it. */
-function whenShowing(editor: HTMLElement, text: string, then: () => void) {
-  const showing = () => (editor.textContent ?? "").startsWith(text);
+/** Runs `then` once `editor` shows any prefix in `prefixes`: now, or when the composer writes it; a key typed first cancels it. */
+function whenShowing(
+  editor: HTMLElement,
+  prefixes: readonly string[],
+  then: () => void
+) {
+  const showing = () => {
+    const value = editor.textContent ?? "";
+    return prefixes.some((prefix) => value.startsWith(prefix));
+  };
   if (showing()) {
     then();
     return;

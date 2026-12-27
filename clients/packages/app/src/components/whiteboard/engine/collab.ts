@@ -2234,3 +2234,49 @@ export function findExistingNodeByFilePath(
   }
   return null;
 }
+
+/**
+ * Finds an existing live node on the board matching an incoming chat attachment:
+ * first by exact `file_path`, then by `source_blob_uuid` (cross-surface dedup
+ * between Router Chat and Task Chat), then by `(source_message_id, source_attachment_index)`
+ * (and `source_conversation_id` when both sides provide it).
+ */
+export function findExistingNodeForIncoming(
+  doc: Pick<WhiteboardDocument, "nodes">,
+  asset: Pick<
+    WhiteboardNode["asset"],
+    | "file_path"
+    | "source_conversation_id"
+    | "source_message_id"
+    | "source_attachment_index"
+    | "source_blob_uuid"
+  >
+): WhiteboardNode | null {
+  const byPath = findExistingNodeByFilePath(doc, asset.file_path);
+  if (byPath) return byPath;
+  if (asset.source_blob_uuid) {
+    for (const node of doc.nodes) {
+      if (node.asset.source_blob_uuid === asset.source_blob_uuid) {
+        return node;
+      }
+    }
+  }
+  if (asset.source_message_id != null && asset.source_attachment_index != null) {
+    for (const node of doc.nodes) {
+      if (
+        node.asset.source_message_id === asset.source_message_id &&
+        node.asset.source_attachment_index === asset.source_attachment_index
+      ) {
+        if (
+          asset.source_conversation_id &&
+          node.asset.source_conversation_id &&
+          node.asset.source_conversation_id !== asset.source_conversation_id
+        ) {
+          continue;
+        }
+        return node;
+      }
+    }
+  }
+  return null;
+}

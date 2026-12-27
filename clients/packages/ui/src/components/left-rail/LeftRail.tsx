@@ -60,8 +60,10 @@ const LeftRailItemContent = ({ item }: { item: LeftRailItem }) => (
         by default, circle when `iconShape="circle"`), matching the wide sidebar's highlight. */}
     <span
       className={cx(
-        "relative flex size-7 shrink-0 items-center justify-center text-sidebar-icon-primary transition-colors duration-[50ms] [&_svg]:size-4.5",
-        item.iconShape === "circle" ? "rounded-full" : "rounded-sm",
+        "relative flex size-7 shrink-0 items-center justify-center text-sidebar-icon-primary transition-colors duration-[50ms] [&_svg]:size-[var(--comma-left-rail-glyph-size,18px)]",
+        item.iconShape === "circle"
+          ? "rounded-full"
+          : "rounded-[var(--comma-left-rail-icon-radius,var(--radius-sm))]",
         item.selected
           ? "bg-sidebar-bg-item"
           : "group-hover/left-rail-item:bg-sidebar-bg-item"

@@ -240,6 +240,84 @@ fn wb_crop_filename(title : String) -> String {
   }
 }
 
+fn wb_is_ext_token(s : String) -> Bool {
+  let n = s.length()
+  if n < 2 || n > 5 {
+    return false
+  }
+  for i in 0..<n {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn wb_last_dot_ext(name : String) -> String {
+  let mut slash = -1
+  let mut dot = -1
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 0x2F || c == 0x5C {
+      slash = i
+      dot = -1
+    } else if c == 0x2E {
+      dot = i
+    }
+  }
+  if dot <= slash + 1 || dot + 1 >= name.length() {
+    return ""
+  }
+  let ext = wb_ascii_lower(name.slice(dot + 1, name.length()))
+  if wb_is_ext_token(ext) { ext } else { "" }
+}
+
+fn wb_ext_from_mime(mime_type : String) -> String {
+  let semi = mime_type.index_of(";")
+  let head = if semi >= 0 { mime_type.slice(0, semi) } else { mime_type }
+  match wb_ascii_lower(head.trim(" \t\r\n").to_string()) {
+    "image/png" => "png"
+    "image/jpeg" | "image/jpg" => "jpg"
+    "image/webp" => "webp"
+    "image/gif" => "gif"
+    "video/mp4" => "mp4"
+    "video/quicktime" => "mov"
+    "video/webm" => "webm"
+    _ => ""
+  }
+}
+
+///|
+/// Ensures a whiteboard download filename carries a valid extension, preferring `file_path`'s extension
+/// and falling back to `mime_type` (aligned with Electron `inferDownloadExtension`).
+pub fn wb_download_filename(title : String, file_path : String, mime_type : String) -> String {
+  let clean = title.trim(" \t\r\n").to_string()
+  let base = if clean != "" { clean } else { "whiteboard-asset" }
+  if wb_last_dot_ext(base) != "" {
+    return base
+  }
+  let clean_path = {
+    let q = file_path.index_of("?")
+    let p1 = if q >= 0 { file_path.slice(0, q) } else { file_path }
+    let h = p1.index_of("#")
+    if h >= 0 { p1.slice(0, h) } else { p1 }
+  }
+  let path_ext = match wb_last_dot_ext(clean_path) {
+    "png" => "png"
+    "jpg" | "jpeg" => "jpg"
+    "webp" => "webp"
+    "gif" => "gif"
+    "mp4" => "mp4"
+    "mov" => "mov"
+    "webm" => "webm"
+    _ => ""
+  }
+  let ext = if path_ext != "" { path_ext } else { wb_ext_from_mime(mime_type) }
+  if ext != "" { base + "." + ext } else { base }
+}
+
 ///|
 /// Decodes natural pixel dimensions `(w, h)` from PNG/JPEG/WebP bytes.
 pub fn wb_decode_image_dims(src : Bytes) -> Option[(Int, Int)] {
@@ -329,6 +407,20 @@ pub fn wb_resolve_image_key(m : comma_app_state::AppModel, path : String) -> Str
 fn wb_node_picture(m : comma_app_state::AppModel, slot : comma_app_state::BoardSlot, n : comma_board::BoardNode) -> (String, String) {
   if n.is_video() {
     return (wb_video_poster_key(m, n), "")
+  }
+  if n.asset.file_path == "" {
+    match slot.local_previews.get(n.id) {
+      Some(lkey) =>
+        match m.media_of(lkey) {
+          Some(comma_app_state::MediaState::MediaHere(bytes, _)) => {
+            ui::add_image(mem_key(lkey), bytes)
+            return (mem_key(lkey), "")
+          }
+          _ => ()
+        }
+      None => ()
+    }
+    return ("", "")
   }
   let key = wb_resolve_image_key(m, n.asset.file_path)
   let chat = match slot.stand_ins.get(n.asset.file_path) {
@@ -434,7 +526,7 @@ fn wb_selection_media(sel : comma_app_state::DraftBoardSelection) -> String {
   wb_media_key_for_path(sel.media_key)
 }
 
-fn wb_active_task_id(m : comma_app_state::AppModel) -> String {
+fn wb_route_task_id(m : comma_app_state::AppModel) -> String {
   let id = match m.route.get() {
     comma_app_state::Route::Chat(id) => id
     comma_app_state::Route::InboxOpen(id) => id
@@ -442,6 +534,18 @@ fn wb_active_task_id(m : comma_app_state::AppModel) -> String {
     _ => ""
   }
   if id != "" && id != "home" && id != comma_app_state::new_task_thread { id } else { "" }
+}
+
+fn wb_active_task_id(m : comma_app_state::AppModel) -> String {
+  let route_id = wb_route_task_id(m)
+  if route_id != "" {
+    return route_id
+  }
+  match m.sidebar_view().panel {
+    comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(comma_app_state::SideTab::Task(t))) =>
+      if t.task != "" && t.task != "home" && t.task != comma_app_state::new_task_thread { t.task } else { "" }
+    _ => ""
+  }
 }
 
 fn wb_active_chat_thread(m : comma_app_state::AppModel) -> String {
@@ -474,12 +578,13 @@ fn wb_format_dims(n : comma_board::BoardNode) -> String {
 
 fn wb_checker_rects(w : Double, h : Double) -> Array[paint::Rect] {
   let out : Array[paint::Rect] = []
-  let cell = 12.0
+  let max_cells = 64.0
+  let cell = 12.0.max(w / max_cells).max(h / max_cells)
   let ca = comma_ui::colors().bg_secondary
   let cb = comma_ui::colors().bg_primary
   out.push(paint::rect(0.0, 0.0, w, h, color=cb))
-  let cols = ((w / cell).ceil().to_int()).min(64)
-  let rows = ((h / cell).ceil().to_int()).min(64)
+  let cols = (w / cell).ceil().to_int()
+  let rows = (h / cell).ceil().to_int()
   for r in 0..<rows {
     for c in 0..<cols {
       if (r + c) % 2 == 0 {
@@ -504,6 +609,28 @@ fn wb_is_running(n : comma_board::BoardNode) -> Bool {
   }
 }
 
+fn wb_is_failed(n : comma_board::BoardNode) -> Bool {
+  match n.pending_task {
+    Some(pt) => pt.error is Some(_) || pt.status == "failed"
+    None => false
+  }
+}
+
+fn wb_hit_node_at(eng : comma_board::BoardEngine, wx : Double, wy : Double) -> Option[comma_board::BoardNode] {
+  let mut best : Option[comma_board::BoardNode] = None
+  for n in eng.doc.nodes {
+    let r = eng.effective_rect(n)
+    if wx >= r.x && wx <= r.x + r.w && wy >= r.y && wy <= r.y + r.h {
+      match best {
+        None => best = Some(n)
+        Some(prev) if n.z_index > prev.z_index || (n.z_index == prev.z_index && n.id > prev.id) => best = Some(n)
+        _ => ()
+      }
+    }
+  }
+  best
+}
+
 // The skeleton's corner, in world units (scaled with the picture it stands for, as its lift's corners are).
 fn wb_skeleton_radius() -> Double {
   comma_tokens::radius_lg
@@ -522,10 +649,18 @@ fn wb_reveal_ease(p : Double, reduced : Bool) -> Double {
   }
 }
 
-// A node's corner in world units: the skeleton's while it runs, eased to square as its picture reveals (as
-// Electron's renderer does), square after. Its clip and its lift both read this, so no square corner shows behind.
+fn wb_is_local_upload(n : comma_board::BoardNode) -> Bool {
+  comma_app_state::is_transient_local_drop_node(n)
+}
+
+fn wb_is_ai_running(n : comma_board::BoardNode) -> Bool {
+  wb_is_running(n) && !wb_is_local_upload(n)
+}
+
+// A node's corner in world units: the skeleton's while an AI edit runs, eased to square as its picture reveals (as
+// Electron's renderer does), square for normal cards & local uploads so there is zero corner jump when upload finishes.
 fn wb_node_corner_radius(eng : comma_board::BoardEngine, n : comma_board::BoardNode) -> Double {
-  if wb_is_running(n) {
+  if wb_is_ai_running(n) {
     return wb_skeleton_radius()
   }
   match eng.reveal_progress(n.id) {
@@ -1100,24 +1235,31 @@ fn wb_frame_rects(out : Array[paint::Rect], x : Double, y : Double, w : Double, 
   out.push(paint::rect(x + w - h2, y + h2, t, inner_h, color~))
 }
 
-// A `side`-pt square handle centred on `(cx, cy)`: white with a 1.5pt selection-blue edge.
-fn wb_handle_rects(out : Array[paint::Rect], cx : Double, cy : Double, side : Double) -> Unit {
-  let half = side * 0.5
+// A `side`-pt square handle centred on `(cx, cy)`: white with a 1.5pt selection-blue edge, plus a 1px Figma-style
+// highlight halo when hovered or actively dragged.
+fn wb_handle_rects(out : Array[paint::Rect], cx : Double, cy : Double, side : Double, hovered~ : Bool = false) -> Unit {
+  let s = if hovered { side + 2.0 } else { side }
+  let half = s * 0.5
   let edge = 1.5
-  out.push(paint::rect(cx - half, cy - half, side, side, color=wb_selection_color(), corners=(1.5, 1.5, 1.5, 1.5)))
-  out.push(paint::rect(cx - half + edge, cy - half + edge, side - edge * 2.0, side - edge * 2.0, color=wb_handle_fill(), corners=(0.5, 0.5, 0.5, 0.5)))
+  if hovered {
+    let halo = s + 2.0
+    let hhalf = halo * 0.5
+    out.push(paint::rect(cx - hhalf, cy - hhalf, halo, halo, color=comma_ui::alpha(wb_selection_color(), 0.28), corners=(2.5, 2.5, 2.5, 2.5)))
+  }
+  out.push(paint::rect(cx - half, cy - half, s, s, color=wb_selection_color(), corners=(1.5, 1.5, 1.5, 1.5)))
+  out.push(paint::rect(cx - half + edge, cy - half + edge, s - edge * 2.0, s - edge * 2.0, color=wb_handle_fill(), corners=(0.5, 0.5, 0.5, 0.5)))
 }
 
-fn wb_push_corners(out : Array[(Double, Double)], x : Double, y : Double, w : Double, h : Double) -> Unit {
-  out.push((x, y))
-  out.push((x + w, y))
-  out.push((x, y + h))
-  out.push((x + w, y + h))
+fn wb_push_corners(out : Array[(comma_board::CornerHandle, Double, Double)], x : Double, y : Double, w : Double, h : Double) -> Unit {
+  out.push((comma_board::CornerHandle::TopLeft, x, y))
+  out.push((comma_board::CornerHandle::TopRight, x + w, y))
+  out.push((comma_board::CornerHandle::BottomLeft, x, y + h))
+  out.push((comma_board::CornerHandle::BottomRight, x + w, y + h))
 }
 
 // Screen centres of the handles drawn now (one selected node, or the one live Alt clone), so guides keep off them.
-fn wb_handle_centers(eng : comma_board::BoardEngine) -> Array[(Double, Double)] {
-  let out : Array[(Double, Double)] = []
+fn wb_handle_centers(eng : comma_board::BoardEngine) -> Array[(comma_board::CornerHandle, Double, Double)] {
+  let out : Array[(comma_board::CornerHandle, Double, Double)] = []
   if eng.mode is comma_board::TransientMode::Crop(_, _, _) {
     return out
   }
@@ -1165,7 +1307,7 @@ fn wb_build_guides(eng : comma_board::BoardEngine, vw : Double, vh : Double) -> 
     let (sx, sy) = eng.world_to_screen(cr.x, cr.y)
     let mut on_handle = false
     for hc in handles {
-      if (hc.0 - sx).abs() < 8.0 && (hc.1 - sy).abs() < 8.0 {
+      if (hc.1 - sx).abs() < 8.0 && (hc.2 - sy).abs() < 8.0 {
         on_handle = true
       }
     }
@@ -1259,8 +1401,12 @@ fn wb_build_selection(eng : comma_board::BoardEngine) -> (Array[paint::Rect], Ar
     for fr in frames {
       wb_frame_rects(rects, fr.0, fr.1, fr.2, fr.3, wb_selection_color(), 1.5)
     }
+    let active_handle = match eng.mode {
+      comma_board::TransientMode::Resize(_, h, _, _, _) => Some(h)
+      _ => eng.hovered_handle
+    }
     for hc in wb_handle_centers(eng) {
-      wb_handle_rects(rects, hc.0, hc.1, 8.0)
+      wb_handle_rects(rects, hc.1, hc.2, 8.0, hovered=active_handle == Some(hc.0))
     }
   }
   match eng.mode {
@@ -1307,8 +1453,17 @@ fn wb_build_selection(eng : comma_board::BoardEngine) -> (Array[paint::Rect], Ar
           shapes.push(wb_line_shape(cx, t1y, cx + cw, t1y, grid_col, 1.0))
           shapes.push(wb_line_shape(cx, t2y, cx + cw, t2y, grid_col, 1.0))
           wb_frame_rects(rects, cx, cy, cw, ch, wb_selection_color(), 2.0)
-          for pt in [(cx, cy), (cx + cw, cy), (cx, cy + ch), (cx + cw, cy + ch)] {
-            wb_handle_rects(rects, pt.0, pt.1, 10.0)
+          let active_crop_h = match eng.mode {
+            comma_board::TransientMode::Crop(_, _, Some((h, _, _, _))) => Some(h)
+            _ => eng.hovered_handle
+          }
+          for pt in [
+            (comma_board::CornerHandle::TopLeft, cx, cy),
+            (comma_board::CornerHandle::TopRight, cx + cw, cy),
+            (comma_board::CornerHandle::BottomLeft, cx, cy + ch),
+            (comma_board::CornerHandle::BottomRight, cx + cw, cy + ch),
+          ] {
+            wb_handle_rects(rects, pt.1, pt.2, 10.0, hovered=active_crop_h == Some(pt.0))
           }
         }
         None => ()
@@ -1365,7 +1520,7 @@ fn wb_zoom_readout_node(parent : view::View, pct : signals::Signal[Int], open : 
       .gap(view::Live::Is(comma_tokens::space_xxs))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
-      comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() {
+      comma_ui::face(b, fn() { comma_tokens::radius_lg }, fn() {
         if open.get() {
           comma_ui::colors().bg_quaternary
         } else if comma_ui::lit(b, fn() { true }) {
@@ -1410,7 +1565,7 @@ fn wb_zoom_readout_node(parent : view::View, pct : signals::Signal[Int], open : 
       })
       let _ = comma_ui::icon_node(b, ic("ChevronTopSmallIcon"), 14.0, fn() { comma_ui::colors().text_tertiary })
     },
-    radius=fn() { comma_tokens::radius_full },
+    radius=fn() { comma_tokens::radius_lg },
   )
 }
 
@@ -1478,7 +1633,7 @@ fn wb_pill_button_node(
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
       .alpha(view::Live::By(fn() { if enabled() { 1.0 } else { comma_tokens::opacity_disabled } }))
-      comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() {
+      comma_ui::face(b, fn() { comma_tokens::radius_lg }, fn() {
         if active() {
           comma_ui::colors().bg_quaternary
         } else if comma_ui::lit(b, enabled) {
@@ -1489,7 +1644,7 @@ fn wb_pill_button_node(
       })
       let _ = comma_ui::icon_node(b, ic(icon), 16.0, fn() { if active() { comma_ui::colors().text_primary } else { idle_ink() } })
     },
-    radius=fn() { comma_tokens::radius_full },
+    radius=fn() { comma_tokens::radius_lg },
   )
   comma_ui::tooltip_node(layer, btn, label)
   btn
@@ -1837,6 +1992,96 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
   let trim_held : signals::Signal[Bool] = signals::signal(false)
   let drop_hover : signals::Signal[Bool] = signals::signal(false)
   let sel_video_sig : signals::Signal[Option[(comma_board::BoardNode, comma_board::BoardVideoMeta)]] = signals::signal(None)
+  // Whiteboard-local failed generation toast state (ontological live failures vs. epistemological silence on cold load).
+  let live_failed_ids : signals::Signal[Array[String]] = signals::signal([])
+  let dismissed_sel_key : signals::Signal[String] = signals::signal("")
+  let known_node_states : signals::Ref[Map[String, String]] = signals::ref_new(Map::new())
+  let known_seeded : signals::Ref[Bool] = signals::ref_new(false)
+  let node_fail_state = fn(n : comma_board::BoardNode) -> String {
+    if wb_is_running(n) { "running" } else if wb_is_failed(n) { "failed" } else { "ready" }
+  }
+  let selected_failed_ids = fn() -> Array[String] {
+    let out : Array[String] = []
+    for id in eng.selected {
+      match eng.find_node(id) {
+        Some(n) if wb_is_failed(n) => out.push(id)
+        _ => ()
+      }
+    }
+    out
+  }
+  let failed_toast_ids = fn() -> Array[String] {
+    let _ = slot.chrome_rev.get()
+    let crop_active = eng.mode is comma_board::TransientMode::Crop(_, _, _)
+    comma_board::failed_toast_targets(
+      is_read_only(),
+      crop_active,
+      selected_failed_ids(),
+      live_failed_ids.get(),
+      dismissed_sel_key.get(),
+    )
+  }
+  if slot.load_state is comma_app_state::BoardLoadState::Loaded {
+    for n in eng.doc.nodes {
+      known_node_states.v.set(n.id, node_fail_state(n))
+    }
+    known_seeded.v = true
+  }
+  p.reacts(fn() { slot.chrome_rev.get() }, fn(_rev : Int) {
+    if !known_seeded.v {
+      if slot.load_state is comma_app_state::BoardLoadState::Loaded {
+        known_node_states.v.clear()
+        for n in eng.doc.nodes {
+          known_node_states.v.set(n.id, node_fail_state(n))
+        }
+        known_seeded.v = true
+      }
+      return
+    }
+    let cur_live = signals::untracked(fn() { live_failed_ids.get() })
+    let added : Array[String] = []
+    let next_known : Map[String, String] = Map::new()
+    for n in eng.doc.nodes {
+      let st = node_fail_state(n)
+      next_known.set(n.id, st)
+      if st == "failed" {
+        match known_node_states.v.get(n.id) {
+          Some("running") | None =>
+            if !cur_live.contains(n.id) && !added.contains(n.id) {
+              added.push(n.id)
+            }
+          _ => ()
+        }
+      }
+    }
+    known_node_states.v = next_known
+    let next_live : Array[String] = []
+    for id in cur_live {
+      match eng.find_node(id) {
+        Some(n) if wb_is_failed(n) => next_live.push(id)
+        _ => ()
+      }
+    }
+    for id in added {
+      next_live.push(id)
+    }
+    if next_live != cur_live {
+      live_failed_ids.set(next_live)
+    }
+    if added.length() > 0 {
+      if signals::untracked(fn() { dismissed_sel_key.get() }) != "" {
+        dismissed_sel_key.set("")
+      }
+    } else {
+      let cur_d = signals::untracked(fn() { dismissed_sel_key.get() })
+      if cur_d != "" {
+        let sel_key = selected_failed_ids().join(",")
+        if sel_key != cur_d {
+          dismissed_sel_key.set("")
+        }
+      }
+    }
+  })
   // Deliver completed server-side video exports queued for `"download"` intent.
   let seen_exports : signals::Ref[Int] = signals::ref_new(0)
   p.reacts(fn() { m.more.whiteboard.exported_downloads.get() }, fn(xs : Array[(String, String, String)]) {
@@ -1844,8 +2089,15 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
     while i < xs.length() {
       let (bid, title, path) = xs[i]
       if bid == board_id && path != "" {
-        let out_name = if title.ends_with(".mp4") { title } else { title + "-clip.mp4" }
-        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(path, out_name))))
+        let base_title = title.trim(" \t\r\n").to_string()
+        let out_name = if wb_ascii_lower(base_title).ends_with(".mp4") {
+          base_title
+        } else if base_title != "" {
+          wb_download_filename(base_title + "-clip", path, "video/mp4")
+        } else {
+          wb_download_filename("whiteboard-clip", path, "video/mp4")
+        }
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(wb_media_key_for_path(path), out_name))))
       }
       i += 1
     }
@@ -2045,6 +2297,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
     eng.doc.canvas.show_grid
   }
   let toggle_grid = fn() {
+    if is_read_only() { return }
     m.set_board_show_grid(board_id, !eng.doc.canvas.show_grid, wb_now_ms(m))
   }
   let canvas_size = fn() -> (Double, Double) {
@@ -2168,6 +2421,173 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
       slot.bump_chrome()
       m.save_board(board_id)
     }
+  }
+  let reorder_selection = fn(mode : comma_board::LayerOrderMode) -> Bool {
+    if is_read_only() || eng.selected.length() == 0 {
+      return false
+    }
+    m.reorder_board_nodes(board_id, eng.selected, mode, wb_now_ms(m))
+  }
+  let copy_image_node = fn(n : comma_board::BoardNode) {
+    if n.is_video() {
+      return
+    }
+    if !n.crop.is_full() {
+      match wb_crop_bytes_for_node(m, n) {
+        Some(cb) => copy_picture(m, wb_crop_filename(n.title), cb)
+        None => say_media(m, "drive_preview_copy_failed_title", "", false)
+      }
+      return
+    }
+    let key = match slot.local_previews.get(n.id) {
+      Some(lk) => lk
+      None =>
+        match slot.stand_ins.get(n.asset.file_path) {
+          Some(sk) => sk
+          None => wb_media_key_for_path(n.asset.file_path)
+        }
+    }
+    match signals::untracked(fn() { m.media_of(key) }) {
+      Some(comma_app_state::MediaState::MediaHere(bytes, _)) if bytes.length() > 0 => copy_picture(m, n.title, bytes)
+      _ =>
+        match signals::untracked(fn() { m.media_of(wb_media_key_for_path(n.asset.file_path)) }) {
+          Some(comma_app_state::MediaState::MediaHere(bytes, _)) if bytes.length() > 0 => copy_picture(m, n.title, bytes)
+          _ => say_media(m, "drive_preview_copy_failed_title", "", false)
+        }
+    }
+  }
+  let download_board_node = fn(n : comma_board::BoardNode) {
+    if n.is_video() {
+      let edited = match n.video { Some(v) => v.is_edited(); None => false }
+      if edited {
+        let _ = m.export_or_dispatch_board_video(board_id, n.id, "download", wb_active_chat_thread(m), n.asset.file_path, wb_now_ms(m))
+      } else if n.asset.file_path != "" {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(wb_media_key_for_path(n.asset.file_path), wb_download_filename(n.title, n.asset.file_path, n.asset.mime_type)))))
+      }
+      return
+    }
+    if !n.crop.is_full() {
+      match wb_crop_bytes_for_node(m, n) {
+        Some(cb) => m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SavePicture(wb_crop_filename(n.title), cb))))
+        None => slot.set_error("whiteboard_error_crop")
+      }
+    } else if n.asset.file_path != "" {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(wb_media_key_for_path(n.asset.file_path), wb_download_filename(n.title, n.asset.file_path, n.asset.mime_type)))))
+    }
+  }
+  let send_selection_to_chat = fn() {
+    let thread = wb_active_chat_thread(m)
+    let now = wb_now_ms(m)
+    for id in eng.selected {
+      match eng.find_node(id) {
+        Some(n) => {
+          if n.is_video() {
+            let edited = match n.video { Some(v) => v.is_edited(); None => false }
+            if edited {
+              let _ = m.export_or_dispatch_board_video(board_id, n.id, "chat", thread, wb_picture_path(n), now)
+            } else {
+              m.stage_board_selection(comma_app_state::DraftBoardSelection::{
+                thread,
+                board_id,
+                board_title: eng.doc.title,
+                node_id: n.id,
+                title: n.title,
+                file_path: n.asset.file_path,
+                media_key: wb_picture_path(n),
+                natural_w: n.natural_w,
+                natural_h: n.natural_h,
+                crop: comma_board::BoardCrop::full(),
+                crop_pending: false,
+              })
+            }
+          } else if !n.crop.is_full() {
+            match wb_crop_bytes_for_node(m, n) {
+              Some(cb) => {
+                m.stage_board_selection(comma_app_state::DraftBoardSelection::{
+                  thread,
+                  board_id,
+                  board_title: eng.doc.title,
+                  node_id: n.id,
+                  title: n.title,
+                  file_path: "",
+                  media_key: n.asset.file_path,
+                  natural_w: n.natural_w,
+                  natural_h: n.natural_h,
+                  crop: n.crop,
+                  crop_pending: true,
+                })
+                m.upload_board_crop("chat", board_id, n.id, thread, n.title, cb, now)
+              }
+              None => slot.set_error("whiteboard_error_crop")
+            }
+          } else {
+            m.stage_board_selection(comma_app_state::DraftBoardSelection::{
+              thread,
+              board_id,
+              board_title: eng.doc.title,
+              node_id: n.id,
+              title: n.title,
+              file_path: n.asset.file_path,
+              media_key: wb_picture_path(n),
+              natural_w: n.natural_w,
+              natural_h: n.natural_h,
+              crop: n.crop,
+              crop_pending: false,
+            })
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  let trigger_canvas_edit = fn(nid : String, action : String, prompt : String, suffix : String) {
+    if is_read_only() {
+      return
+    }
+    match eng.find_node(nid) {
+      Some(n) if !n.is_video() => {
+        let crop_bytes = if !n.crop.is_full() {
+          match wb_crop_bytes_for_node(m, n) {
+            Some(cb) => Some(cb)
+            None => {
+              slot.set_error("whiteboard_error_crop")
+              return
+            }
+          }
+        } else {
+          None
+        }
+        let now_ms = wb_now_ms(m)
+        match m.start_board_edit_task(board_id, nid, action, prompt, now_ms, crop_bytes~, label_suffix=suffix) {
+          Some(pid) => {
+            let (vw, vh) = canvas_size()
+            let t0 = now_ms.to_double()
+            let _ = eng.ensure_pair_in_view(nid, pid, vw, vh, t0)
+            start_spring_loop(t0)
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  let retry_failed_node = fn(nid : String) {
+    if is_read_only() || !m.can_retry_board_node(board_id, nid) {
+      return
+    }
+    let crop_bytes = match eng.find_node(nid) {
+      Some(fn_node) =>
+        match fn_node.lineage.parent_node_id {
+          Some(pid) =>
+            match eng.find_node(pid) {
+              Some(pn) if !pn.crop.is_full() => wb_crop_bytes_for_node(m, pn)
+              _ => None
+            }
+          None => None
+        }
+      None => None
+    }
+    let _ = m.retry_board_edit_task(board_id, nid, wb_now_ms(m), crop_bytes~)
   }
   // On-card hover video player control bar state (strictly mutually exclusive with bottom Video Editor Bar).
   let hovered_video_id : signals::Signal[String] = signals::signal("")
@@ -2481,6 +2901,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
     }
   }, at_start=false)
   let extract_frame = fn(nid : String) {
+    if is_read_only() { return }
     // (one at a time: pressed again while a frame is on its way, nothing more)
     if grab_going.v is Some(_) {
       return
@@ -2614,6 +3035,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
   }
   // Opens the bottom video editor bar on `n` in the dock's place (the dock's own popups closed with it).
   let open_video_editor = fn(n : comma_board::BoardNode, v : comma_board::BoardVideoMeta) {
+    if is_read_only() { return }
     let (ts, te) = v.effective_trim()
     video_trim_start_ms.set(ts)
     video_trim_end_ms.set(te)
@@ -2655,6 +3077,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
     }
   }
   let split_selected_video = fn() {
+    if is_read_only() { return }
     match single_selected_video() {
       Some((n, v)) => {
         let (ts, te) = v.effective_trim()
@@ -2687,8 +3110,15 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
     let mut row_h = 240.0
     let mut had_unsupported = false
     for item in files {
-      let (fname, bytes) = item
-      let (kind, mime, needs_norm) = wb_classify_dropped_file(fname)
+      let (raw_fname, bytes) = item
+      let (cls_kind, cls_mime, cls_norm) = wb_classify_dropped_file(raw_fname)
+      let (magic_mime, _) = comma_app_state::detect_image_magic(bytes)
+      let (kind, fname, mime, needs_norm) = if magic_mime != "" {
+        let (nf, nm) = comma_app_state::normalize_image_upload(raw_fname, magic_mime, bytes, fallback_stem="pasted-image")
+        ("image", nf, nm, false)
+      } else {
+        (cls_kind, raw_fname, cls_mime, cls_norm)
+      }
       if kind == "" {
         had_unsupported = true
         continue
@@ -2773,10 +3203,35 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
       canvas_ref.v = Some(canvas)
       // (the GPU skeleton's and reveal's pass, normal map and beat: one for the board, gone with its canvas)
       let skel_kit = WbSkelKit::new(canvas)
+      let canvas_cursor : signals::Signal[Option[view::Cursor]] = signals::signal(Some(view::Cursor::Arrow))
+      let sync_canvas_cursor = fn() {
+        let next = match eng.mode {
+          comma_board::TransientMode::Pan(_, _, _, _) | comma_board::TransientMode::Drag(_, _, _, _, _, _) => Some(view::Cursor::Grabbing)
+          comma_board::TransientMode::Resize(_, h, _, _, _) | comma_board::TransientMode::Crop(_, _, Some((h, _, _, _))) =>
+            match h {
+              comma_board::CornerHandle::TopLeft | comma_board::CornerHandle::BottomRight => Some(view::Cursor::ResizeX)
+              comma_board::CornerHandle::TopRight | comma_board::CornerHandle::BottomLeft => Some(view::Cursor::ResizeY)
+            }
+          _ =>
+            if space_held.v {
+              Some(view::Cursor::Grab)
+            } else {
+              match eng.hovered_handle {
+                Some(comma_board::CornerHandle::TopLeft) | Some(comma_board::CornerHandle::BottomRight) => Some(view::Cursor::ResizeX)
+                Some(comma_board::CornerHandle::TopRight) | Some(comma_board::CornerHandle::BottomLeft) => Some(view::Cursor::ResizeY)
+                None => Some(view::Cursor::Arrow)
+              }
+            }
+        }
+        if signals::untracked(fn() { canvas_cursor.get() }) != next {
+          canvas_cursor.set(next)
+        }
+      }
       let _ = canvas
       .fill()
       .clips(view::Live::Is(true))
       .focusable(view::Live::Is(true))
+      .cursor(view::Live::By(fn() { canvas_cursor.get() }))
       .ground(view::Live::By(canvas_bg))
       .says(view::Live::Is(Some(view::said(view::Role::Group, label="whiteboard-canvas:" + board_id))))
 
@@ -2817,7 +3272,9 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
       canvas.reacts(fn() { (canvas.laid_size_told(), worded_w.get()) }, fn(told : (Option[(Double, Double)], Double)) {
         let (sz, bar_w) = told
         match sz {
-          Some((w, _)) => {
+          Some((w, h)) => {
+            slot.viewport_w = w
+            slot.viewport_h = h
             let tight = w < bar_w + comma_tokens::space_lg * 2.0
             if signals::untracked(fn() { compact.get() }) != tight {
               compact.set(tight)
@@ -2865,7 +3322,167 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
       })
 
       // Wheel: Cmd/Ctrl + wheel = cursor-anchored logarithmic zoom; plain wheel = 2D pan
+      let card_ctx_menu = comma_ui::ContextMenu::new()
+      let build_card_ctx_entries = fn() -> Array[comma_ui::ContextEntry] {
+        let rows : Array[comma_ui::ContextEntry] = []
+        let ro = is_read_only()
+        let sel = eng.selected.copy()
+        if sel.length() == 0 {
+          return rows
+        }
+        let mod_g = wb_mod_glyph(m)
+        let push_order_items = fn(divided_first : Bool) {
+          rows.push(comma_ui::context_row(comma_ui::menu_item(
+            msg("whiteboard_bring_to_front"),
+            fn() { let _ = reorder_selection(comma_board::LayerOrderMode::Front) },
+            divided=divided_first,
+            disabled=!m.can_reorder_board_nodes(board_id, sel, comma_board::LayerOrderMode::Front),
+            shortcut="]",
+          )))
+          rows.push(comma_ui::context_row(comma_ui::menu_item(
+            msg("whiteboard_bring_forward"),
+            fn() { let _ = reorder_selection(comma_board::LayerOrderMode::Forward) },
+            disabled=!m.can_reorder_board_nodes(board_id, sel, comma_board::LayerOrderMode::Forward),
+            shortcut=mod_g + "]",
+          )))
+          rows.push(comma_ui::context_row(comma_ui::menu_item(
+            msg("whiteboard_send_backward"),
+            fn() { let _ = reorder_selection(comma_board::LayerOrderMode::Backward) },
+            disabled=!m.can_reorder_board_nodes(board_id, sel, comma_board::LayerOrderMode::Backward),
+            shortcut=mod_g + "[",
+          )))
+          rows.push(comma_ui::context_row(comma_ui::menu_item(
+            msg("whiteboard_send_to_back"),
+            fn() { let _ = reorder_selection(comma_board::LayerOrderMode::Back) },
+            disabled=!m.can_reorder_board_nodes(board_id, sel, comma_board::LayerOrderMode::Back),
+            shortcut="[",
+          )))
+        }
+        if sel.length() == 1 {
+          match eng.find_node(sel[0]) {
+            Some(n) => {
+              let nid = n.id
+              // Running placeholder: only Delete when writable.
+              if wb_is_running(n) {
+                if !ro {
+                  rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_delete_node"), delete_selection, icon=ic("TrashCanIcon"), danger=true)))
+                }
+                return rows
+              }
+              // Failed placeholder: Retry (when source valid & writable) + Delete.
+              if wb_is_failed(n) {
+                if !ro {
+                  let can_retry = m.can_retry_board_node(board_id, nid)
+                  if can_retry {
+                    rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_retry"), fn() { retry_failed_node(nid) }, icon=ic("ResetIcon"))))
+                  }
+                  rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_delete_node"), delete_selection, icon=ic("TrashCanIcon"), danger=true, divided=can_retry)))
+                }
+                return rows
+              }
+              // Read-only / ended collab task: Copy (single image) + Download only, zero write/AI/order/delete items.
+              if ro {
+                if !n.is_video() {
+                  rows.push(comma_ui::context_row(comma_ui::menu_item(msg("drive_preview_copy_image"), fn() { copy_image_node(n) }, icon=ic("CopyIcon"))))
+                }
+                rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_download"), fn() { download_board_node(n) }, icon=ic("DownloadIcon"))))
+                return rows
+              }
+              // Writable single video
+              if n.is_video() {
+                rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_send_to_chat"), send_selection_to_chat, icon=ic("SendIcon"))))
+                match n.video {
+                  Some(v) => {
+                    rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_video_trim"), fn() { open_video_editor(n, v) }, icon=ic("ScissorsIcon"))))
+                    if v.is_trimmed() {
+                      rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_video_reset_trim"), fn() {
+                        if !is_read_only() {
+                          let _ = m.reset_board_video_trim(board_id, nid, wb_now_ms(m))
+                        }
+                      }, icon=ic("ResetIcon"))))
+                    }
+                  }
+                  None => ()
+                }
+                rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_video_extract_frame"), fn() { extract_frame(nid) }, icon=ic("ImageIcon"))))
+                push_order_items(true)
+                rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_download"), fn() { download_board_node(n) }, icon=ic("DownloadIcon"), divided=true)))
+                rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_duplicate_node"), duplicate_selection, icon=ic("CopyIcon"))))
+                rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_delete_node"), delete_selection, icon=ic("TrashCanIcon"), danger=true, divided=true)))
+                return rows
+              }
+              // Writable single image
+              rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_quick_edit"), fn() {
+                if !is_read_only() {
+                  comma_ui::cause(fn() { quick_edit_open.set(true) })
+                }
+              }, icon=ic("EditBigIcon"))))
+              rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_remove_bg"), fn() { trigger_canvas_edit(nid, "remove_bg", "", msg("whiteboard_remove_bg")) }, icon=ic("CircleDashedIcon"))))
+              rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_upscale"), fn() { trigger_canvas_edit(nid, "upscale", "", msg("whiteboard_upscale")) }, icon=ic("HdIcon"))))
+              rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_split_layers"), fn() { trigger_canvas_edit(nid, "split_layers", "", msg("whiteboard_split_layers")) }, icon=ic("LayersTwoIcon"))))
+              rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_crop"), fn() {
+                if !is_read_only() && eng.enter_crop(nid) {
+                  slot.bump_chrome()
+                }
+              }, icon=ic("CropIcon"), divided=true)))
+              if !n.crop.is_full() && !n.locked {
+                rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_reset_crop"), fn() {
+                  if !is_read_only() && eng.reset_node_crop(nid, wb_now_ms(m)) {
+                    slot.bump_chrome()
+                    m.save_board(board_id)
+                  }
+                }, icon=ic("ResetIcon"))))
+              }
+              rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_send_to_chat"), send_selection_to_chat, icon=ic("SendIcon"))))
+              push_order_items(true)
+              rows.push(comma_ui::context_row(comma_ui::menu_item(msg("drive_preview_copy_image"), fn() { copy_image_node(n) }, icon=ic("CopyIcon"), divided=true)))
+              rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_download"), fn() { download_board_node(n) }, icon=ic("DownloadIcon"))))
+              rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_duplicate_node"), duplicate_selection, icon=ic("CopyIcon"))))
+              rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_delete_node"), delete_selection, icon=ic("TrashCanIcon"), danger=true, divided=true)))
+              return rows
+            }
+            None => return rows
+          }
+        }
+        // Multi-selection: read-only has no write/AI/order/delete items.
+        if ro {
+          return rows
+        }
+        rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_send_to_chat"), send_selection_to_chat, icon=ic("SendIcon"))))
+        push_order_items(true)
+        rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_duplicate_node"), duplicate_selection, icon=ic("CopyIcon"), divided=true)))
+        rows.push(comma_ui::context_row(comma_ui::menu_item(msg("whiteboard_delete_node"), delete_selection, icon=ic("TrashCanIcon"), danger=true, divided=true)))
+        rows
+      }
+      comma_ui::context_menu_node(layer, canvas, card_ctx_menu, build_card_ctx_entries, label="whiteboard-card-menu:" + board_id)
+      let _ = canvas.on_menu(fn(ev : view::Menu) -> Unit {
+        let (wx, wy) = eng.screen_to_world(ev.x, ev.y)
+        match wb_hit_node_at(eng, wx, wy) {
+          Some(hn) => {
+            // Figma selection semantics: right-clicking an unselected card selects it alone;
+            // right-clicking a card inside an existing multi-selection preserves the multi-selection.
+            if !eng.selected.contains(hn.id) {
+              eng.selected = [hn.id]
+              slot.bump_chrome()
+            }
+            if build_card_ctx_entries().length() > 0 {
+              card_ctx_menu.open_at(ev.x, ev.y)
+            } else if card_ctx_menu.is_open() {
+              card_ctx_menu.close()
+            }
+          }
+          None => {
+            if card_ctx_menu.is_open() {
+              card_ctx_menu.close()
+            }
+          }
+        }
+      })
+
       let _ = canvas.on_wheel_moves(fn(ev : view::Wheel) -> Bool {
+        if card_ctx_menu.is_open() {
+          card_ctx_menu.close()
+        }
         if signals::untracked(fn() { video_editor_id.get() }) != "" {
           user_moved_camera_during_edit.v = true
         }
@@ -2883,6 +3500,9 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
       // Trackpad pinch: cursor-anchored continuous zoom (`magnification` is delta `scale/prev - 1.0`, so factor = 1 + mag)
       let _ = canvas.on_pinch(fn(ev : view::Pinch) -> Bool {
         if ev.magnification != 0.0 || ev.dx != 0.0 || ev.dy != 0.0 {
+          if card_ctx_menu.is_open() {
+            card_ctx_menu.close()
+          }
           if signals::untracked(fn() { video_editor_id.get() }) != "" {
             user_moved_camera_during_edit.v = true
           }
@@ -2894,7 +3514,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
         true
       })
 
-      // Pointer hover -> Alt-hover Figma distance measurement + on-card hover video player bar
+      // Pointer hover -> corner/crop handle hover cursor & highlight + Alt-hover Figma distance + on-card video bar
       let _ = canvas.on_pointer_moved(fn() -> Unit {
         match canvas.pointer_here() {
           Some((px, py)) => {
@@ -2902,9 +3522,11 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
             let (wx, wy) = eng.screen_to_world(px, py)
             let prev_len = eng.hover_distances.length()
             eng.set_hover(wx, wy)
-            if eng.hover_distances.length() > 0 || prev_len > 0 {
+            let handle_changed = eng.update_hovered_handle(wx, wy)
+            if handle_changed || eng.hover_distances.length() > 0 || prev_len > 0 {
               slot.bump_paint()
             }
+            sync_canvas_cursor()
             if !signals::untracked(fn() { card_scrub_dragging.get() }) {
               let next_hv = match eng.hovered_id {
                 Some(hid) =>
@@ -2932,6 +3554,11 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
         }
         (canvas.pointed(), on_bar, card_scrub_dragging.get())
       }, fn(st : (Bool, Bool, Bool)) {
+        if !st.0 && eng.hovered_handle is Some(_) {
+          eng.hovered_handle = None
+          slot.bump_paint()
+          sync_canvas_cursor()
+        }
         if !st.0 && !st.1 && !st.2 && signals::untracked(fn() { hovered_video_id.get() }) != "" {
           hovered_video_id.set("")
         }
@@ -2944,8 +3571,12 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
           let ro = is_read_only()
           match d.kind {
             view::DragIs::Down => {
+              if card_ctx_menu.is_open() {
+                card_ctx_menu.close()
+              }
               let _ = canvas.ask_focus()
               eng.pointer_down(d.x, d.y, space_held.v || ro, now)
+              sync_canvas_cursor()
               if !(eng.mode is comma_board::TransientMode::Pan(_, _, _, _)) {
                 slot.bump_chrome()
               } else {
@@ -2995,6 +3626,9 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               if was_live {
                 wb_collab_emit_live(m, board_id, [], now, force=true)
               }
+              let (wx, wy) = eng.screen_to_world(d.x, d.y)
+              let _ = eng.update_hovered_handle(wx, wy)
+              sync_canvas_cursor()
               slot.bump_chrome()
               if changed && !ro {
                 m.save_board(board_id)
@@ -3010,6 +3644,8 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               if was_live {
                 wb_collab_emit_live(m, board_id, [], now, force=true)
               }
+              eng.hovered_handle = None
+              sync_canvas_cursor()
               slot.bump_chrome()
             }
           }
@@ -3092,7 +3728,8 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                     if got.files.length() > 0 {
                       drop_media_files(got.files, cx - 160.0, cy - 120.0)
                     } else if got.picture == hostapi::clip_png && got.png.length() > 0 {
-                      drop_media_files([("Pasted image.png", got.png)], cx - 160.0, cy - 120.0)
+                      let (pname, _) = comma_app_state::normalize_image_upload("Pasted image", "image/png", got.png, fallback_stem="pasted-image")
+                      drop_media_files([(pname, got.png)], cx - 160.0, cy - 120.0)
                     }
                   }
                   None => ui::wake_after(16.0)
@@ -3144,6 +3781,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
 
         if k.code == ui::key_space && k.mods == 0 {
           space_held.v = !space_held.v
+          sync_canvas_cursor()
           return true
         }
 
@@ -3167,6 +3805,28 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
           return true
         }
 
+        // Figma layer ordering shortcuts: `]` Bring to front, `[` Send to back, `⌘]`/`Ctrl+]` Bring forward, `⌘[`/`Ctrl+[` Send backward
+        if !is_read_only() && !alt && eng.selected.length() > 0 {
+          if k.code == ui::key_of_char(']') {
+            if cmd_ctrl {
+              let _ = reorder_selection(comma_board::LayerOrderMode::Forward)
+              return true
+            } else if !shift {
+              let _ = reorder_selection(comma_board::LayerOrderMode::Front)
+              return true
+            }
+          }
+          if k.code == ui::key_of_char('[') {
+            if cmd_ctrl {
+              let _ = reorder_selection(comma_board::LayerOrderMode::Backward)
+              return true
+            } else if !shift {
+              let _ = reorder_selection(comma_board::LayerOrderMode::Back)
+              return true
+            }
+          }
+        }
+
         if k.code == ui::key_code_left {
           if !is_read_only() && eng.nudge_selected(-1, 0, shift, now) { slot.bump_chrome(); m.save_board(board_id) }
           return true
@@ -3185,6 +3845,10 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
         }
 
         if k.code == ui::key_escape {
+          if card_ctx_menu.is_open() {
+            card_ctx_menu.close()
+            return true
+          }
           if signals::untracked(fn() { rate_menu_open.get() }) {
             comma_ui::cause(fn() { rate_menu_open.set(false) })
             return true
@@ -3357,6 +4021,11 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                 Some(n) =>
                   if wb_is_running(n) {
                     []
+                  } else if wb_is_failed(n) {
+                    [
+                      paint::rect(0.0, 0.0, n.w, n.h, color=comma_ui::colors().bg_primary),
+                      paint::rect(0.0, 0.0, n.w, n.h, color=comma_ui::alpha(wb_failed_border(), 0.08)),
+                    ]
                   } else if eng.has_reveal_anim(nid) {
                     wb_skeleton_rects(n.w, n.h, canvas_bg())
                   } else {
@@ -3469,10 +4138,44 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                 )
               })
             })
-            // A running edit's light band: drawn once, slid across by a look of the clock (Ctx::cycle_look), so the
-            // sweep builds, lays out and paints nothing; only shown, so only drawing frames, while the edit runs.
-            // A running edit's skeleton: what the node holds, so its clip cuts it round to the skeleton's corners.
-            nv.show(fn() { wb_is_running(n_sig.get()) }, at_once=true, fn(skel : view::View) -> Unit {
+            // Standard restrained upload loading overlay for local drag/paste uploads (NEVER AI normal-map skeleton):
+            // - With optimistic 0ms local preview: subtle scrim over the real image + centered thin ring spinner.
+            // - Without preview (video / HEIC normalize): neutral card ground + subtle 1px border + centered spinner.
+            nv.show(fn() { wb_is_running(n_sig.get()) && wb_is_local_upload(n_sig.get()) }, at_once=true, fn(ul : view::View) -> Unit {
+              let has_preview = fn() -> Bool {
+                let _ = slot.chrome_rev.get()
+                slot.local_previews.contains(nid)
+              }
+              let _ = ul
+              .over(view::Live::Is(true))
+              .points(view::Live::Is(false))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              .says(view::Live::By(fn() {
+                match n_sig.get().pending_task {
+                  Some(pt) => Some(view::said(view::Role::Status, label=wb_status_text(pt)))
+                  None => None
+                }
+              }))
+              comma_ui::face(
+                ul,
+                fn() { 0.0 },
+                fn() { if has_preview() { comma_ui::alpha(comma_ui::colors().bg_overlay, 0.35) } else { comma_ui::colors().bg_quaternary } },
+                edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+              )
+              let spin = comma_ui::icon_node(ul, comma_icons::outlined_loading_circle, comma_ui::tw(5.0), fn() {
+                if has_preview() { comma_ui::colors().fg_white } else { comma_ui::colors().text_secondary }
+              })
+              let _ = spin.alpha(view::Live::By(fn() {
+                let _ = slot.paint_rev.get()
+                let n = n_sig.get()
+                let zoom = eng.doc.camera.zoom
+                if n.w * zoom >= 32.0 && n.h * zoom >= 32.0 { 1.0 } else { 0.0 }
+              }))
+              ui::cycle_spin(spin, comma_tokens::ms_task_status_spin)
+            })
+            // A running AI edit's skeleton: what the node holds, so its clip cuts it round to the skeleton's corners.
+            nv.show(fn() { wb_is_ai_running(n_sig.get()) }, at_once=true, fn(skel : view::View) -> Unit {
               let _ = skel
               .over(view::Live::Is(true))
               .points(view::Live::Is(false))
@@ -3488,7 +4191,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               }))
             })
             // The loading skeleton on the GPU (normal-map clouds and a prism wave), over the flat one, where layers draw.
-            nv.show(fn() { wb_is_running(n_sig.get()) && wb_skel_gpu_able() && skel_gpu_ok.get() }, at_once=true, fn(gl : view::View) -> Unit {
+            nv.show(fn() { wb_is_ai_running(n_sig.get()) && wb_skel_gpu_able() && skel_gpu_ok.get() }, at_once=true, fn(gl : view::View) -> Unit {
               let _ = gl.over(view::Live::Is(true)).points(view::Live::Is(false))
               wb_skeleton_gpu_layer(gl, skel_kit, nid, node_size, canvas_bg, node_dark, node_on_screen, skel_gpu_ok)
             })
@@ -3527,7 +4230,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                 None => ()
               }
             })
-            nv.show(fn() { wb_is_running(n_sig.get()) && !(wb_skel_gpu_able() && skel_gpu_ok.get()) }, at_once=true, fn(sweep : view::View) -> Unit {
+            nv.show(fn() { wb_is_ai_running(n_sig.get()) && !(wb_skel_gpu_able() && skel_gpu_ok.get()) }, at_once=true, fn(sweep : view::View) -> Unit {
               let _ = sweep
               .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
               .row(view::Live::Is(true))
@@ -3783,126 +4486,80 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
         )
       })
 
-      // Layer 3b: failed AI edit's concise error pill + Retry + Delete, centred at its placeholder's foot.
-      // Running AI edits are pure minimal Skeleton surfaces with NO floating status capsule, dot, or text.
+      // Layer 3b: centered muted status label on failed cards in screen space (240Hz zero-layout: laid == 0).
+      // Action buttons (Retry / Delete) live in the whiteboard-local failed toast above the bottom dock.
       canvas.each(
         fn() {
           let _ = slot.chrome_rev.get()
           let out : Array[comma_board::BoardNode] = []
           for n in eng.doc.nodes {
-            match n.pending_task {
-              Some(pt) if pt.error is Some(_) || pt.status == "failed" => out.push(n)
-              _ => ()
+            if wb_is_failed(n) {
+              out.push(n)
             }
           }
           out
         },
         fn(n : comma_board::BoardNode) { n.id },
         fn(bv : view::View, n_sig : signals::Signal[comma_board::BoardNode]) -> Unit {
-          let n = signals::untracked(fn() { n_sig.get() })
-          let nid = n.id
-          let _ = bv
-          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
-          .row(view::Live::Is(true))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .gap(view::Live::Is(comma_tokens::space_xs))
-          // (4pt above and below: the 28pt capsule's press room reaches 36pt, as the toolbar's buttons' does)
-          .padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs)))
-          .on_drag(fn(_d : view::Drag) { () })
-          .drawn_off(view::Live::By(fn() {
+          let n0 = signals::untracked(fn() { n_sig.get() })
+          let nid = n0.id
+          let label_pos = fn() -> Option[(Double, Double)] {
             let _ = slot.paint_rev.get()
             match eng.find_node(nid) {
-              Some(cur) => {
+              Some(cur) if wb_is_failed(cur) => {
                 let r = eng.effective_rect(cur)
                 let zoom = eng.doc.camera.zoom
                 let (sx, sy) = eng.world_to_screen(r.x, r.y)
-                let (cw, ch) = match bv.laid_size_told() {
-                  Some((lw, lh)) if lw > 1.0 => (lw, lh)
-                  _ => (180.0, wb_toolbar_height)
+                let sw = r.w * zoom
+                let sh = r.h * zoom
+                let (vw, vh) = wb_told_size(canvas)
+                if !(vw > 0.0 && vh > 0.0 && comma_board::failed_card_label_visible(sw, sh)) {
+                  return None
                 }
-                (sx + (r.w * zoom - cw) * 0.5, sy + r.h * zoom - ch - comma_tokens::space_xs)
+                if !(sx + sw > 0.0 && sx < vw && sy + sh > 0.0 && sy < vh) {
+                  return None
+                }
+                let (lw, lh) = match bv.laid_size_told() {
+                  Some((w0, h0)) if w0 > 1.0 && h0 > 1.0 => (w0, h0)
+                  _ => (0.0, 0.0)
+                }
+                if lw > 0.0 && (sw < lw + comma_tokens::space_xl || sh < lh + comma_tokens::space_md) {
+                  return None
+                }
+                Some((sx + (sw - lw) * 0.5, sy + (sh - lh) * 0.5))
               }
+              _ => None
+            }
+          }
+          let _ = bv
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .max_width(view::Live::Is(Some(comma_ui::tw(56.0))))
+          .clips(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .alpha(view::Live::By(fn() { if label_pos() is Some(_) { 1.0 } else { 0.0 } }))
+          .drawn_off(view::Live::By(fn() {
+            match label_pos() {
+              Some(p) => p
               None => (-99999.0, -99999.0)
             }
           }), exact=true)
-          let cur_pt = fn() -> Option[comma_board::PendingTask] {
-            let _ = slot.chrome_rev.get()
-            match eng.find_node(nid) {
-              Some(cur) => cur.pending_task
-              None => None
-            }
-          }
-          let pill_face = fn(v : view::View, interactive : Bool) {
-            let _ = v
-            .row(view::Live::Is(true))
-            .lines_up(view::Live::Is(Some(view::Along::Middle)))
-            .gap(view::Live::Is(comma_tokens::space_sm))
-            .height(view::Live::Is(Some(wb_pill_button)))
-            .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_lg, 0.0)))
-            comma_ui::face(
-              v,
-              fn() { comma_tokens::radius_full },
-              fn() { if interactive && comma_ui::lit(v, fn() { true }) { comma_ui::colors().bg_secondary_hover } else { comma_ui::colors().bg_popup_secondary } },
-              edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
-              shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) },
-            )
-          }
-          let _ = bv.box(fn(pill : view::View) -> Unit {
-            pill_face(pill, false)
-            let _ = comma_ui::icon_node(pill, ic("ExclamationTriangleIcon"), 14.0, wb_failed_border)
-            let _ = words_node(
-              pill,
-              fn() {
-                match cur_pt() {
-                  Some(pt) => wb_status_text(pt)
-                  None => msg("whiteboard_status_failed")
-                }
-              },
-              comma_tokens::type_mini,
-              fn() { comma_ui::colors().text_primary },
-              max_lines=1,
-              weight=comma_tokens::weight_medium,
-            )
-          })
-          let _ = comma_ui::plain_button_node(
+          let _ = words_node(
             bv,
-            fn() { msg("whiteboard_retry") },
             fn() {
-              let crop_bytes = match eng.find_node(nid) {
+              let _ = slot.chrome_rev.get()
+              match eng.find_node(nid) {
                 Some(cur) =>
-                match cur.lineage.parent_node_id {
-                  Some(pid) => match eng.find_node(pid) { Some(src) => wb_crop_bytes_for_node(m, src); None => None }
-                  None => None
-                }
-                None => None
-              }
-              let _ = m.retry_board_edit_task(board_id, nid, wb_now_ms(m), crop_bytes~)
-            },
-            fn(btn : view::View) -> Unit {
-              pill_face(btn, true)
-              let _ = comma_ui::icon_node(btn, ic("ReloadIcon"), 14.0, fn() { comma_ui::colors().text_secondary })
-              let _ = words_node(btn, fn() { msg("whiteboard_retry") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, max_lines=1, weight=comma_tokens::weight_medium)
-            },
-            radius=fn() { comma_tokens::radius_full },
-          )
-          let _ = comma_ui::plain_button_node(
-            bv,
-            fn() { msg("whiteboard_delete_node") },
-            fn() {
-              eng.selected = [nid]
-              let removed = eng.delete_selected_ids(wb_now_ms(m))
-              if removed.length() > 0 {
-                m.remove_board_task_watches(board_id, removed)
-                slot.bump_chrome()
-                m.save_board(board_id)
+                  match cur.pending_task {
+                    Some(pt) => wb_status_text(pt)
+                    None => msg("whiteboard_status_failed")
+                  }
+                None => msg("whiteboard_status_failed")
               }
             },
-            fn(btn : view::View) -> Unit {
-              pill_face(btn, true)
-              let _ = comma_ui::icon_node(btn, ic("TrashCanIcon"), 14.0, fn() { comma_ui::colors().fg_error_primary })
-              let _ = words_node(btn, fn() { msg("whiteboard_delete_node") }, comma_tokens::type_mini, fn() { comma_ui::colors().fg_error_primary }, max_lines=1, weight=comma_tokens::weight_medium)
-            },
-            radius=fn() { comma_tokens::radius_full },
+            comma_tokens::type_small,
+            wb_failed_border,
+            max_lines=1,
+            weight=comma_tokens::weight_medium,
           )
         },
       )
@@ -4092,7 +4749,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
           let _ = wb_clock_node(tc, cp_total_ms, false, comma_tokens::type_micro, tot_ink)
         })
 
-        // 4) Mute / Unmute (26x26)
+        // 4) Mute / Unmute (26x26) — persists to board doc, so guard in read-only mode
         let mute_btn = comma_ui::plain_button_node(
           cp,
           fn() {
@@ -4100,6 +4757,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
             if muted { msg("whiteboard_video_unmute") } else { msg("whiteboard_video_mute") }
           },
           fn() {
+            if is_read_only() { return }
             let (nid, _, _, _) = signals::untracked(cp_cur_trim)
             if nid != "" {
               match eng.find_node(nid) {
@@ -4139,7 +4797,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
 
       // Layer 3c: selection toolbar over the name row (below the frame where the top is crowded), clamped clear of the
       // canvas top edge and the dock, opaque surface, .Place positioned.
-      // Never shown while every selected node is a running Skeleton placeholder (uploading/transcoding/generating).
+      // Never shown while every selected node still has a pending task (running or failed placeholder).
       canvas.show(fn() {
         let _ = slot.chrome_rev.get()
         if eng.selected.length() == 0 || eng.mode is comma_board::TransientMode::Crop(_, _, _) {
@@ -4148,7 +4806,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
         let mut any_ready = false
         for sid in eng.selected {
           match eng.find_node(sid) {
-            Some(n) if !wb_is_running(n) => {
+            Some(n) if n.pending_task is None => {
               any_ready = true
               break
             }
@@ -4359,10 +5017,10 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
           // Switch between dedicated 3-zone Video Toolbar (single video selected) and 3-zone Image Toolbar.
           bar.show(fn() { sel_video_sig.get() is Some(_) }, at_once=true, fn(vbar : view::View) -> Unit {
             let _ = vbar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
-            let vtool = fn(icon_name : String, label : () -> String, on_click : () -> Unit, lead : Bool, held : () -> Bool, off : () -> Bool) -> view::View {
+            let vtool = fn(host : view::View, icon_name : String, label : () -> String, on_click : () -> Unit, lead : Bool, held : () -> Bool, off : () -> Bool) -> view::View {
               let worded = fn() { !compact.get() }
               let btn = comma_ui::plain_button_node(
-                vbar,
+                host,
                 label,
                 fn() { if !signals::untracked(off) { on_click() } },
                 fn(btn : view::View) -> Unit {
@@ -4386,9 +5044,9 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                       return 0L
                     }
                     let hot = comma_ui::lit(btn, fn() { true })
-                    if lead {
-                      if hot || held() { comma_ui::colors().bg_quaternary_hover } else { comma_ui::colors().bg_quaternary }
-                    } else if hot || held() {
+                    if held() {
+                      if hot { comma_ui::colors().bg_quaternary_hover } else { comma_ui::colors().bg_quaternary }
+                    } else if hot {
                       comma_ui::colors().bg_secondary_hover
                     } else {
                       0L
@@ -4404,9 +5062,9 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               comma_ui::tooltip_node(layer, btn, label, disabled=fn() { worded() }, drawn_by=bar_at)
               btn
             }
-            let vicon = fn(icon_name : () -> String, label : () -> String, on_click : () -> Unit, held : () -> Bool, busy : () -> Bool) -> view::View {
+            let vicon = fn(host : view::View, icon_name : () -> String, label : () -> String, on_click : () -> Unit, held : () -> Bool, busy : () -> Bool) -> view::View {
               let btn = comma_ui::plain_button_node(
-                vbar,
+                host,
                 label,
                 fn() { if !signals::untracked(busy) { on_click() } },
                 fn(btn : view::View) -> Unit {
@@ -4418,7 +5076,14 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                   .lies_along(view::Live::Is(view::Lies::Middle))
                   .alpha(view::Live::By(fn() { if busy() { 0.55 } else { 1.0 } }))
                   comma_ui::face(btn, fn() { comma_tokens::radius_md }, fn() {
-                    if comma_ui::lit(btn, fn() { true }) || held() { comma_ui::colors().bg_secondary_hover } else { 0L }
+                    let hot = comma_ui::lit(btn, fn() { true })
+                    if held() {
+                      if hot { comma_ui::colors().bg_quaternary_hover } else { comma_ui::colors().bg_quaternary }
+                    } else if hot {
+                      comma_ui::colors().bg_secondary_hover
+                    } else {
+                      0L
+                    }
                   })
                   btn.switch_by(icon_name, fn(iv : view::View, name : String) -> Unit {
                     let _ = comma_ui::icon_node(iv, ic(name), 16.0, fn() { comma_ui::colors().text_primary })
@@ -4431,39 +5096,48 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
             }
 
             // Zone 1: [ 视频编辑 ] (P1-6: video nodes never send MP4 to image-ops quick_edit; extract frame to edit as PNG)
-            let _ = vtool(
-              "VideoIcon",
-              fn() { msg("whiteboard_video_editor") },
-              fn() {
-                match single_selected_video() {
-                  Some((n, v)) =>
-                    if signals::untracked(fn() { video_editor_id.get() }) == n.id {
-                      close_video_editor()
-                    } else {
-                      open_video_editor(n, v)
-                    }
-                  None => ()
-                }
-              },
-              false,
-              fn() { video_editor_id.get() != "" && video_editor_id.get() == primary_id() },
-              fn() { false },
-            )
-            wb_bar_divider(vbar)
-            // Zone 2: [ 抽帧 ] [ 下载 ] [ 发送到对话 ] (true-export routing when edited, 0ms direct when unedited)
+            vbar.show(fn() { !is_read_only() }, at_once=true, fn(vz1 : view::View) -> Unit {
+              let _ = vz1.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+              let _ = vtool(
+                vz1,
+                "VideoIcon",
+                fn() { msg("whiteboard_video_editor") },
+                fn() {
+                  if is_read_only() { return }
+                  match single_selected_video() {
+                    Some((n, v)) =>
+                      if signals::untracked(fn() { video_editor_id.get() }) == n.id {
+                        close_video_editor()
+                      } else {
+                        open_video_editor(n, v)
+                      }
+                    None => ()
+                  }
+                },
+                false,
+                fn() { video_editor_id.get() != "" && video_editor_id.get() == primary_id() },
+                fn() { false },
+              )
+              wb_bar_divider(vz1)
+              // Zone 2 (write): [ 抽帧 ]
+              let _ = vicon(
+                vz1,
+                fn() { "CameraIcon" },
+                fn() { msg("whiteboard_video_extract_frame") },
+                fn() {
+                  if is_read_only() { return }
+                  match single_selected_video() {
+                    Some((n, _)) => extract_frame(n.id)
+                    None => ()
+                  }
+                },
+                fn() { false },
+                fn() { false },
+              )
+            })
+            // Zone 2 (read-only safe): [ 下载 ] [ 发送到对话 ] (true-export routing when edited, 0ms direct when unedited)
             let _ = vicon(
-              fn() { "CameraIcon" },
-              fn() { msg("whiteboard_video_extract_frame") },
-              fn() {
-                match single_selected_video() {
-                  Some((n, _)) => extract_frame(n.id)
-                  None => ()
-                }
-              },
-              fn() { false },
-              fn() { false },
-            )
-            let _ = vicon(
+              vbar,
               fn() { "DownloadIcon" },
               fn() {
                 if m.is_board_node_exporting(primary_id()) { msg("whiteboard_video_exporting") } else { msg("whiteboard_download") }
@@ -4472,7 +5146,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                 match single_selected_video() {
                   Some((n, _)) =>
                     match m.export_or_dispatch_board_video(board_id, n.id, "download", wb_active_chat_thread(m), n.asset.file_path, wb_now_ms(m)) {
-                      Some(fp) => m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(fp, n.title))))
+                      Some(fp) => m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(wb_media_key_for_path(fp), wb_download_filename(n.title, fp, n.asset.mime_type)))))
                       None => ()
                     }
                   None => ()
@@ -4482,6 +5156,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               fn() { m.is_board_node_exporting(primary_id()) },
             )
             let _ = vicon(
+              vbar,
               fn() { "SendIcon" },
               fn() {
                 if m.is_board_node_exporting(primary_id()) { msg("whiteboard_video_exporting") } else { msg("whiteboard_send_to_chat") }
@@ -4501,6 +5176,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
             // Zone 3: [ ··· ] (Play / Pause, Duplicate, Reset trim while trimmed │ Delete); speed, loop and mute live in
             // the bottom editor bar's header.
             let vmore_btn = vicon(
+              vbar,
               fn() { "MoreHorizontalIcon" },
               fn() { msg("whiteboard_more_actions") },
               fn() { comma_ui::cause(fn() { more_open.set(!signals::untracked(fn() { more_open.get() })) }) },
@@ -4523,13 +5199,16 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                       icon=ic(if playing { "PauseIcon" } else { "PlayIcon" }),
                       shortcut="Space",
                     ))
-                    rows.push(comma_ui::menu_item(msg("whiteboard_duplicate_node"), duplicate_selection, icon=ic("CopyIcon"), shortcut=wb_mod_glyph(m) + "D"))
-                    if v.is_trimmed() && !n.locked {
-                      rows.push(comma_ui::menu_item(msg("whiteboard_video_reset_trim"), fn() {
-                        let _ = m.reset_board_video_trim(board_id, nid, wb_now_ms(m))
-                      }, icon=ic("ResetIcon")))
+                    if !is_read_only() {
+                      rows.push(comma_ui::menu_item(msg("whiteboard_duplicate_node"), duplicate_selection, icon=ic("CopyIcon"), shortcut=wb_mod_glyph(m) + "D"))
+                      if v.is_trimmed() && !n.locked {
+                        rows.push(comma_ui::menu_item(msg("whiteboard_video_reset_trim"), fn() {
+                          if is_read_only() { return }
+                          let _ = m.reset_board_video_trim(board_id, nid, wb_now_ms(m))
+                        }, icon=ic("ResetIcon")))
+                      }
+                      rows.push(comma_ui::menu_item(msg("whiteboard_delete_node"), delete_selection, icon=ic("TrashCanIcon"), danger=true, divided=true, shortcut="⌫"))
                     }
-                    rows.push(comma_ui::menu_item(msg("whiteboard_delete_node"), delete_selection, icon=ic("TrashCanIcon"), danger=true, divided=true, shortcut="⌫"))
                   }
                   None => ()
                 }
@@ -4545,10 +5224,10 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
           // Image Toolbar (3 zones: Quick edit + Remove BG + HD Upscale │ Crop + Download + Send │ ···)
           bar.show(fn() { sel_video_sig.get() is None }, at_once=true, fn(ibar : view::View) -> Unit {
             let _ = ibar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
-            let itool = fn(icon_name : String, label : () -> String, on_click : () -> Unit, lead : Bool, keeps : Bool, held : () -> Bool) -> view::View {
+            let itool = fn(host : view::View, icon_name : String, label : () -> String, on_click : () -> Unit, lead : Bool, keeps : Bool, held : () -> Bool) -> view::View {
               let worded = fn() { keeps || !compact.get() }
               let btn = comma_ui::plain_button_node(
-                ibar,
+                host,
                 label,
                 on_click,
                 fn(btn : view::View) -> Unit {
@@ -4568,9 +5247,9 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                   }))
                   comma_ui::face(btn, fn() { comma_tokens::radius_md }, fn() {
                     let hot = comma_ui::lit(btn, fn() { true })
-                    if lead {
-                      if hot || held() { comma_ui::colors().bg_quaternary_hover } else { comma_ui::colors().bg_quaternary }
-                    } else if hot || held() {
+                    if held() {
+                      if hot { comma_ui::colors().bg_quaternary_hover } else { comma_ui::colors().bg_quaternary }
+                    } else if hot {
                       comma_ui::colors().bg_secondary_hover
                     } else {
                       0L
@@ -4603,9 +5282,9 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               comma_ui::tooltip_node(layer, btn, label, disabled=fn() { worded() }, drawn_by=bar_at)
               btn
             }
-            let iicon = fn(icon_name : String, label : () -> String, on_click : () -> Unit, held : () -> Bool) -> view::View {
+            let iicon = fn(host : view::View, icon_name : String, label : () -> String, on_click : () -> Unit, held : () -> Bool) -> view::View {
               let btn = comma_ui::plain_button_node(
-                ibar,
+                host,
                 label,
                 on_click,
                 fn(btn : view::View) -> Unit {
@@ -4616,7 +5295,14 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                   .lines_up(view::Live::Is(Some(view::Along::Middle)))
                   .lies_along(view::Live::Is(view::Lies::Middle))
                   comma_ui::face(btn, fn() { comma_tokens::radius_md }, fn() {
-                    if comma_ui::lit(btn, fn() { true }) || held() { comma_ui::colors().bg_secondary_hover } else { 0L }
+                    let hot = comma_ui::lit(btn, fn() { true })
+                    if held() {
+                      if hot { comma_ui::colors().bg_quaternary_hover } else { comma_ui::colors().bg_quaternary }
+                    } else if hot {
+                      comma_ui::colors().bg_secondary_hover
+                    } else {
+                      0L
+                    }
                   })
                   if icon_name == "__video_split__" {
                     let _ = btn.box(fn(iv : view::View) -> Unit {
@@ -4635,21 +5321,24 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               comma_ui::tooltip_node(layer, btn, label, disabled=held, drawn_by=bar_at)
               btn
             }
-            let _ = itool("EditBigIcon", fn() { msg("whiteboard_quick_edit") }, fn() {
-              if is_read_only() { return }
-              comma_ui::cause(fn() { quick_edit_open.set(!signals::untracked(fn() { quick_edit_open.get() })) })
-            }, true, true, fn() { quick_edit_open.get() })
-            let _ = itool("CircleDashedIcon", fn() { msg("whiteboard_remove_bg") }, fn() { trigger_edit("remove_bg", "", msg("whiteboard_remove_bg")) }, false, false, fn() { false })
-            let _ = itool("HdIcon", fn() { msg("whiteboard_upscale") }, fn() { trigger_edit("upscale", "", msg("whiteboard_upscale")) }, false, false, fn() { false })
-            wb_bar_divider(ibar)
-            let _ = iicon("CropIcon", fn() { msg("whiteboard_crop") }, fn() {
-              if is_read_only() { return }
-              let nid = primary_id()
-              if nid != "" && eng.enter_crop(nid) {
-                slot.bump_chrome()
-              }
-            }, fn() { false })
-            let _ = iicon("DownloadIcon", fn() { msg("whiteboard_download") }, fn() {
+            ibar.show(fn() { !is_read_only() }, at_once=true, fn(iz1 : view::View) -> Unit {
+              let _ = iz1.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+              let _ = itool(iz1, "EditBigIcon", fn() { msg("whiteboard_quick_edit") }, fn() {
+                if is_read_only() { return }
+                comma_ui::cause(fn() { quick_edit_open.set(!signals::untracked(fn() { quick_edit_open.get() })) })
+              }, true, true, fn() { quick_edit_open.get() })
+              let _ = itool(iz1, "CircleDashedIcon", fn() { msg("whiteboard_remove_bg") }, fn() { if !is_read_only() { trigger_edit("remove_bg", "", msg("whiteboard_remove_bg")) } }, false, false, fn() { false })
+              let _ = itool(iz1, "HdIcon", fn() { msg("whiteboard_upscale") }, fn() { if !is_read_only() { trigger_edit("upscale", "", msg("whiteboard_upscale")) } }, false, false, fn() { false })
+              wb_bar_divider(iz1)
+              let _ = iicon(iz1, "CropIcon", fn() { msg("whiteboard_crop") }, fn() {
+                if is_read_only() { return }
+                let nid = primary_id()
+                if nid != "" && eng.enter_crop(nid) {
+                  slot.bump_chrome()
+                }
+              }, fn() { false })
+            })
+            let _ = iicon(ibar, "DownloadIcon", fn() { msg("whiteboard_download") }, fn() {
               let nid = primary_id()
               match eng.find_node(nid) {
                 Some(n) => {
@@ -4659,13 +5348,13 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                       None => slot.set_error("whiteboard_error_crop")
                     }
                   } else if n.asset.file_path != "" {
-                    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(n.asset.file_path, n.title))))
+                    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(wb_media_key_for_path(n.asset.file_path), wb_download_filename(n.title, n.asset.file_path, n.asset.mime_type)))))
                   }
                 }
                 None => ()
               }
             }, fn() { false })
-            let _ = iicon("SendIcon", fn() { msg("whiteboard_send_to_chat") }, fn() {
+            let _ = iicon(ibar, "SendIcon", fn() { msg("whiteboard_send_to_chat") }, fn() {
               let thread = wb_active_chat_thread(m)
               let now = wb_now_ms(m)
               for id in eng.selected {
@@ -4711,40 +5400,43 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                 }
               }
             }, fn() { false })
-            wb_bar_divider(ibar)
-            let more_btn = iicon("MoreHorizontalIcon", fn() { msg("whiteboard_more_actions") }, fn() {
-              comma_ui::cause(fn() { more_open.set(!signals::untracked(fn() { more_open.get() })) })
-            }, fn() { more_open.get() })
-            comma_ui::menu_node(
-              layer,
-              more_btn,
-              more_open,
-              fn() {
-                let rows : Array[comma_ui::MenuRow] = [
-                  comma_ui::menu_item(msg("whiteboard_split_layers"), fn() { trigger_edit("split_layers", "", msg("whiteboard_split_layers")) }, icon=ic("LayersTwoIcon")),
-                  comma_ui::menu_item(msg("whiteboard_duplicate_node"), duplicate_selection, icon=ic("CopyIcon"), divided=true),
-                ]
-                match eng.find_node(primary_id()) {
-                  Some(n) if !n.crop.is_full() && !n.locked => {
-                    let nid = n.id
-                    rows.push(comma_ui::menu_item(msg("whiteboard_reset_crop"), fn() {
-                      if is_read_only() { return }
-                      if eng.reset_node_crop(nid, wb_now_ms(m)) {
-                        slot.bump_chrome()
-                        m.save_board(board_id)
-                      }
-                    }, icon=ic("ResetIcon")))
+            ibar.show(fn() { !is_read_only() }, at_once=true, fn(iz3 : view::View) -> Unit {
+              let _ = iz3.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+              wb_bar_divider(iz3)
+              let more_btn = iicon(iz3, "MoreHorizontalIcon", fn() { msg("whiteboard_more_actions") }, fn() {
+                comma_ui::cause(fn() { more_open.set(!signals::untracked(fn() { more_open.get() })) })
+              }, fn() { more_open.get() })
+              comma_ui::menu_node(
+                layer,
+                more_btn,
+                more_open,
+                fn() {
+                  let rows : Array[comma_ui::MenuRow] = [
+                    comma_ui::menu_item(msg("whiteboard_split_layers"), fn() { trigger_edit("split_layers", "", msg("whiteboard_split_layers")) }, icon=ic("LayersTwoIcon")),
+                    comma_ui::menu_item(msg("whiteboard_duplicate_node"), duplicate_selection, icon=ic("CopyIcon"), divided=true),
+                  ]
+                  match eng.find_node(primary_id()) {
+                    Some(n) if !n.crop.is_full() && !n.locked => {
+                      let nid = n.id
+                      rows.push(comma_ui::menu_item(msg("whiteboard_reset_crop"), fn() {
+                        if is_read_only() { return }
+                        if eng.reset_node_crop(nid, wb_now_ms(m)) {
+                          slot.bump_chrome()
+                          m.save_board(board_id)
+                        }
+                      }, icon=ic("ResetIcon")))
+                    }
+                    _ => ()
                   }
-                  _ => ()
-                }
-                rows.push(comma_ui::menu_item(msg("whiteboard_delete_node"), delete_selection, icon=ic("TrashCanIcon"), danger=true, divided=true))
-                rows
-              },
-              label=msg("whiteboard_more_actions"),
-              width=comma_ui::tw(44.0),
-              along=view::Along::End,
-              drawn_by=bar_at,
-            )
+                  rows.push(comma_ui::menu_item(msg("whiteboard_delete_node"), delete_selection, icon=ic("TrashCanIcon"), danger=true, divided=true))
+                  rows
+                },
+                label=msg("whiteboard_more_actions"),
+                width=comma_ui::tw(44.0),
+                along=view::Along::End,
+                drawn_by=bar_at,
+              )
+            })
           })
         })
 
@@ -4980,7 +5672,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               let split_btn = comma_ui::plain_button_node(
                 lc,
                 fn() { msg("whiteboard_video_split") },
-                fn() { if !signals::untracked(split_off) { split_selected_video() } },
+                fn() { if !is_read_only() && !signals::untracked(split_off) { split_selected_video() } },
                 fn(b : view::View) -> Unit {
                   let worded = fn() { ed_w() >= (if trimmed() { wb_editor_worded_trimmed_from } else { wb_editor_worded_from }) }
                   let _ = b
@@ -5018,6 +5710,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               comma_ui::tooltip_node(layer, split_btn, fn() { msg("whiteboard_video_split") }, shortcut=["S"])
               lc.show(trimmed, at_once=true, fn(rv : view::View) -> Unit {
                 let _ = ed_btn(rv, fn() { "ResetIcon" }, fn() { msg("whiteboard_video_reset_trim") }, fn() {
+                  if is_read_only() { return }
                   match single_selected_video() {
                     Some((n, _)) => { let _ = m.reset_board_video_trim(board_id, n.id, wb_now_ms(m)) }
                     None => ()
@@ -5145,6 +5838,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                         comma_ui::menu_item(
                           wb_rate_label(target),
                           fn() {
+                            if is_read_only() { return }
                             match single_selected_video() {
                               Some((n, _)) => { let _ = m.set_board_video_rate(board_id, n.id, target, wb_now_ms(m)) }
                               None => ()
@@ -5164,6 +5858,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                   along=view::Along::End,
                 )
                 let _ = ed_btn(sl, fn() { "ArrowsRepeatIcon" }, fn() { msg("whiteboard_video_loop") }, fn() {
+                  if is_read_only() { return }
                   match single_selected_video() {
                     Some((n, v)) => { let _ = m.set_board_video_loop(board_id, n.id, !v.loop_play, wb_now_ms(m)) }
                     None => ()
@@ -5175,6 +5870,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                 fn() { match sel_video_sig.get() { Some((_, v)) if v.muted => "VolumeOffIcon"; _ => "VolumeUpIcon" } },
                 fn() { match sel_video_sig.get() { Some((_, v)) if v.muted => msg("whiteboard_video_unmute"); _ => msg("whiteboard_video_mute") } },
                 fn() {
+                  if is_read_only() { return }
                   match single_selected_video() {
                     Some((n, v)) => { let _ = m.set_board_video_muted(board_id, n.id, !v.muted, wb_now_ms(m)) }
                     None => ()
@@ -5329,10 +6025,10 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
                         if held_trim {
                           let cur_s = signals::untracked(fn() { video_trim_start_ms.get() })
                           let cur_e = signals::untracked(fn() { video_trim_end_ms.get() })
-                          if d.kind is view::DragIs::Up && (cur_s != os || cur_e != oe) {
+                          if d.kind is view::DragIs::Up && !is_read_only() && (cur_s != os || cur_e != oe) {
                             // (let go: the trim kept as one undoable step)
                             let _ = m.apply_board_video_trim(board_id, n.id, cur_s, cur_e, wb_now_ms(m))
-                          } else if d.kind is view::DragIs::Off {
+                          } else if d.kind is view::DragIs::Off || is_read_only() {
                             // (taken away mid-drag: the node's trim back on the handles, nothing kept)
                             video_trim_start_ms.set(os)
                             video_trim_end_ms.set(oe)
@@ -5514,6 +6210,139 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
         })
       })
 
+      // Layer 3e: whiteboard-local failed generation toast floating centred directly above the bottom dock / video editor bar.
+      let on_failed_toast_retry = fn() {
+        if is_read_only() {
+          return
+        }
+        let targets = signals::untracked(failed_toast_ids)
+        if targets.length() == 0 {
+          return
+        }
+        for nid in targets {
+          if m.can_retry_board_node(board_id, nid) {
+            retry_failed_node(nid)
+          }
+        }
+        let next_live : Array[String] = []
+        for id in signals::untracked(fn() { live_failed_ids.get() }) {
+          if !targets.contains(id) {
+            next_live.push(id)
+          }
+        }
+        live_failed_ids.set(next_live)
+      }
+      let on_failed_toast_dismiss = fn() {
+        live_failed_ids.set([])
+        let sel = selected_failed_ids()
+        if sel.length() > 0 {
+          dismissed_sel_key.set(sel.join(","))
+        }
+      }
+      canvas.show(fn() { failed_toast_ids().length() > 0 }, at_once=true, fn(lane : view::View) -> Unit {
+        let _ = lane
+        .over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), None, Some(comma_tokens::space_lg), Some(0.0)))
+        .points(view::Live::Is(false))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::By(fn() {
+          let foot_h = if video_editor_id.get() != "" && sel_video_sig.get() is Some(_) {
+            wb_editor_height
+          } else {
+            wb_dock_height
+          }
+          (0.0, 0.0, 0.0, wb_hud_foot + foot_h + comma_tokens::space_lg)
+        }))
+        let _ = lane.box(fn(bar : view::View) -> Unit {
+          let _ = bar
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .height(view::Live::Is(Some(wb_dock_height)))
+          .gap(view::Live::Is(comma_tokens::space_md))
+          .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_sm, 0.0)))
+          .points(view::Live::Is(true))
+          .on_press(fn() { () })
+          .on_drag(fn(_d : view::Drag) { () })
+          comma_ui::face(
+            bar,
+            fn() { comma_tokens::radius_xl },
+            fn() { comma_ui::colors().bg_popup_secondary },
+            edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+            shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) },
+          )
+          let _ = comma_ui::icon_node(bar, comma_ui::intent_glyph(comma_ui::Intent::Error), 16.0, fn() { comma_ui::colors().fg_error_primary })
+          let _ = bar.box(fn(tw : view::View) -> Unit {
+            let _ = tw
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+            .max_width(view::Live::Is(Some(comma_ui::tw(56.0))))
+            .clips(view::Live::Is(true))
+            let _ = words_node(
+              tw,
+              fn() {
+                let targets = failed_toast_ids()
+                let count = targets.length()
+                if count <= 1 {
+                  if count == 1 {
+                    match eng.find_node(targets[0]) {
+                      Some(cur) =>
+                        match cur.pending_task {
+                          Some(pt) => wb_status_text(pt)
+                          None => msg("whiteboard_status_failed")
+                        }
+                      None => msg("whiteboard_status_failed")
+                    }
+                  } else {
+                    msg("whiteboard_status_failed")
+                  }
+                } else {
+                  msg("whiteboard_status_failed") + " (\{count})"
+                }
+              },
+              comma_tokens::type_small,
+              fn() { comma_ui::colors().text_primary },
+              max_lines=1,
+              weight=comma_tokens::weight_medium,
+            )
+          })
+          let _ = bar.box(fn(acts : view::View) -> Unit {
+            let _ = acts
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(comma_tokens::space_xs))
+            .shrink(view::Live::Is(0.0))
+            acts.show(fn() {
+              let targets = failed_toast_ids()
+              for nid in targets {
+                if m.can_retry_board_node(board_id, nid) {
+                  return true
+                }
+              }
+              false
+            }, at_once=true, fn(rv : view::View) -> Unit {
+              let _ = comma_ui::button_node(
+                rv,
+                fn() { msg("whiteboard_retry") },
+                on_failed_toast_retry,
+                hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                size=comma_ui::Size::Medium,
+                leading=comma_icons::outlined_arrows_repeat,
+                corner=comma_tokens::radius_lg,
+              )
+            })
+            let _ = comma_ui::button_node(
+              acts,
+              fn() { msg("whiteboard_dismiss") },
+              on_failed_toast_dismiss,
+              hierarchy=comma_ui::Hierarchy::TertiaryGray,
+              size=comma_ui::Size::Medium,
+              leading=ic("XIcon"),
+              icon_only=true,
+              corner=comma_tokens::radius_lg,
+            )
+          })
+        })
+      })
+
       // Empty board: quiet words on the grid, then the two shortcuts worth knowing as keycaps.
       canvas.show(fn() {
         let _ = slot.chrome_rev.get()
@@ -5669,290 +6498,327 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
         })
         let _ = wb_pill_button_node(dk, layer, "ExpandSimpleIcon", fn() { msg("whiteboard_fit_view") }, fit_view)
         wb_pill_divider(dk, comma_tokens::space_xl)
-        dk.show(fn() { !narrow.get() }, at_once=true, fn(ur : view::View) -> Unit {
-          let _ = ur.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
-          let _ = wb_pill_button_node(ur, layer, "ResetIcon", fn() { msg("whiteboard_undo") }, do_undo, enabled=fn() {
-            let _ = slot.chrome_rev.get()
-            eng.undo_stack.length() > 0
+        dk.show(fn() { !is_read_only() }, at_once=true, fn(edit_dk : view::View) -> Unit {
+          let _ = edit_dk.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+          edit_dk.show(fn() { !narrow.get() }, at_once=true, fn(ur : view::View) -> Unit {
+            let _ = ur.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+            let _ = wb_pill_button_node(ur, layer, "ResetIcon", fn() { msg("whiteboard_undo") }, do_undo, enabled=fn() {
+              let _ = slot.chrome_rev.get()
+              eng.undo_stack.length() > 0
+            })
+            let _ = wb_pill_button_node(ur, layer, "ReloadIcon", fn() { msg("whiteboard_redo") }, do_redo, enabled=fn() {
+              let _ = slot.chrome_rev.get()
+              eng.redo_stack.length() > 0
+            })
           })
-          let _ = wb_pill_button_node(ur, layer, "ReloadIcon", fn() { msg("whiteboard_redo") }, do_redo, enabled=fn() {
-            let _ = slot.chrome_rev.get()
-            eng.redo_stack.length() > 0
-          })
-        })
-        let _ = wb_pill_button_node(
-          dk,
-          layer,
-          "LayoutGridIcon",
-          fn() { if show_grid() { msg("whiteboard_grid_hide") } else { msg("whiteboard_grid_show") } },
-          toggle_grid,
-          active=show_grid,
-          idle_ink=fn() { comma_ui::colors().text_tertiary },
-        )
-        let bg_btn = comma_ui::plain_button_node(
-          dk,
-          fn() { msg("whiteboard_bg_title") },
-          fn() { comma_ui::cause(fn() { bg_open.set(!signals::untracked(fn() { bg_open.get() })) }) },
-          fn(b : view::View) -> Unit {
-            let _ = b
-            .width(view::Live::Is(Some(wb_dock_button)))
-            .height(view::Live::Is(Some(wb_dock_button)))
-            .shrink(view::Live::Is(0.0))
-            .lines_up(view::Live::Is(Some(view::Along::Middle)))
-            .lies_along(view::Live::Is(view::Lies::Middle))
-            comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() {
-              if bg_open.get() {
-                comma_ui::colors().bg_quaternary
-              } else if comma_ui::lit(b, fn() { true }) {
-                comma_ui::colors().bg_secondary_hover
-              } else {
-                0L
-              }
-            })
-            let _ = b.box(fn(dot : view::View) -> Unit {
-              let _ = dot.width(view::Live::Is(Some(14.0))).height(view::Live::Is(Some(14.0))).shrink(view::Live::Is(0.0))
-              comma_ui::face(dot, fn() { comma_tokens::radius_full }, canvas_bg, edge=fn() {
-                (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().text_primary, 0.24))
-              })
-            })
-          },
-          radius=fn() { comma_tokens::radius_full },
-        )
-        comma_ui::tooltip_node(layer, bg_btn, fn() { msg("whiteboard_bg_title") }, disabled=fn() { bg_open.get() })
-        comma_ui::popup_node(
-          layer,
-          bg_btn,
-          bg_open,
-          fn(body : view::View) -> Unit {
-            let _ = body.gap(view::Live::Is(comma_tokens::space_md))
-            // (the field holds a custom ground's `#RRGGBB`, empty on a preset as its swatch already says it)
-            let ground_now = signals::untracked(fn() { canvas_bg() })
-            let bg_key = signals::untracked(fn() { eng.doc.canvas.background })
-            let hex_field = ui::Field::new(text=if comma_board::is_canvas_hex(bg_key) { bg_key } else { "" })
-            let hex_bad = signals::signal(false)
-            pick_from(ground_now)
-            let _ = words_node(body, fn() { msg("whiteboard_bg_title") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
-            let _ = body.box(fn(row : view::View) -> Unit {
-              let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-              for key in comma_board::canvas_bg_presets {
-                let k = key
-                let sw = comma_ui::plain_button_node(
-                  row,
-                  fn() { wb_bg_name(k) },
-                  fn() {
-                    m.set_board_canvas_background(board_id, k, wb_now_ms(m))
-                    pick_from(comma_board::resolve_canvas_bg(k, comma_ui::is_dark()))
-                  },
-                  fn(b : view::View) -> Unit {
-                    let _ = b
-                    .width(view::Live::Is(Some(wb_swatch_outer)))
-                    .height(view::Live::Is(Some(wb_swatch_outer)))
-                    .shrink(view::Live::Is(0.0))
-                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                    .lies_along(view::Live::Is(view::Lies::Middle))
-                    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { 0L }, edge=fn() {
-                      let _ = slot.canvas_rev.get()
-                      let _ = slot.chrome_rev.get()
-                      if eng.doc.canvas.background == k {
-                        (1.5, wb_selection_color())
-                      } else if comma_ui::lit(b, fn() { true }) {
-                        (1.5, comma_ui::colors().border_primary)
-                      } else {
-                        (1.5, 0L)
-                      }
-                    })
-                    let _ = b.box(fn(chip : view::View) -> Unit {
-                      let _ = chip.width(view::Live::Is(Some(wb_swatch_inner))).height(view::Live::Is(Some(wb_swatch_inner))).shrink(view::Live::Is(0.0))
-                      comma_ui::face(chip, fn() { comma_tokens::radius_full }, fn() { comma_board::resolve_canvas_bg(k, comma_ui::is_dark()) }, edge=fn() {
-                        (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().text_primary, 0.16))
-                      })
-                    })
-                  },
-                  radius=fn() { comma_tokens::radius_full },
-                )
-                comma_ui::tooltip_node(layer, sw, fn() { wb_bg_name(k) })
-              }
-            })
-            // The colour plane (saturation across, value down, at the hue below) and the hue rail: dragged, the ground
-            // follows at once by paint alone (the handles placed, nothing laid out); let go, it is saved.
-            let plane_w = wb_swatch_outer * 6.0 + comma_tokens::space_xs * 5.0
-            let plane_h = comma_ui::tw(29.0)
-            let knob = comma_tokens::space_xl
-            let held_sv = signals::signal(false)
-            let held_hue = signals::signal(false)
-            let picked = fn() { comma_board::hsv_to_color(pick_h.get(), pick_s.get(), pick_v.get()) }
-            // (held: the ground alone, by paint; let go: the field's words too, then saved)
-            let show_pick = fn(done : Bool) {
-              let c = signals::untracked(picked)
-              if done {
-                hex_field.set(comma_board::canvas_hex_of(c))
-                if signals::untracked(fn() { hex_bad.get() }) {
-                  hex_bad.set(false)
-                }
-                bg_preview.set(0L)
-                m.set_board_canvas_background(board_id, comma_board::canvas_hex_of(c), wb_now_ms(m))
-              } else {
-                bg_preview.set(c)
-              }
-            }
-            let _ = body.box(fn(sv : view::View) -> Unit {
-              let _ = sv
-              .width(view::Live::Is(Some(plane_w)))
-              .height(view::Live::Is(Some(plane_h)))
-              .shrink(view::Live::Is(0.0))
-              .says(view::Live::Is(Some(view::said(view::Role::Group, label="whiteboard-bg-plane"))))
-              let take = fn(d : view::Drag) {
-                pick_s.set(wb_clamp(d.x / plane_w, 0.0, 1.0))
-                pick_v.set(1.0 - wb_clamp(d.y / plane_h, 0.0, 1.0))
-              }
-              let _ = sv.on_drag(fn(d : view::Drag) -> Unit {
-                match d.kind {
-                  view::DragIs::Down => {
-                    held_sv.set(true)
-                    take(d)
-                    show_pick(false)
-                  }
-                  view::DragIs::Moved => {
-                    take(d)
-                    show_pick(false)
-                  }
-                  view::DragIs::Up => {
-                    take(d)
-                    held_sv.set(false)
-                    show_pick(true)
-                  }
-                  view::DragIs::Off => {
-                    held_sv.set(false)
-                    show_pick(true)
-                  }
-                }
-              })
-              // (the hue at full strength, washed to white across, then darkened to black down: the plane's 2D field)
-              let _ = sv.box(fn(hue_ground : view::View) -> Unit {
-                let _ = hue_ground.over(view::Live::Is(true)).points(view::Live::Is(false))
-                comma_ui::face(
-                  hue_ground,
-                  fn() { comma_tokens::radius_md },
-                  fn() { comma_board::hsv_to_color(pick_h.get(), 1.0, 1.0) },
-                  gradient=fn() { Some(paint::linear_gradient(from=comma_tokens::palette_base_white, to=comma_ui::alpha(comma_tokens::palette_base_white, 0.0), angle=90.0)) },
-                )
-              })
-              let _ = sv.box(fn(dark : view::View) -> Unit {
-                let _ = dark.over(view::Live::Is(true)).points(view::Live::Is(false))
-                comma_ui::face(
-                  dark,
-                  fn() { comma_tokens::radius_md },
-                  fn() { 0L },
-                  gradient=fn() { Some(paint::linear_gradient(from=comma_ui::alpha(comma_tokens::palette_base_black, 0.0), to=comma_tokens::palette_base_black, angle=180.0)) },
-                  edge=fn() { (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().text_primary, 0.16)) },
-                )
-              })
-              let _ = sv.box(fn(h : view::View) -> Unit {
-                let _ = h
-                .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
-                .width(view::Live::Is(Some(knob)))
-                .height(view::Live::Is(Some(knob)))
-                .points(view::Live::Is(false))
-                .drawn_off(view::Live::By(fn() { (pick_s.get() * plane_w - knob * 0.5, (1.0 - pick_v.get()) * plane_h - knob * 0.5) }), exact=true)
-                .scale(view::Live::By(fn() { if held_sv.get() { 1.2 } else { 1.0 } }), about=view::Pivot::At(0.5, 0.5), moves_besides=false)
-                comma_ui::face(h, fn() { comma_tokens::radius_full }, picked, edge=fn() { (2.0, comma_tokens::palette_base_white) }, shadow=fn() {
-                  comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm)
-                })
-              })
-            })
-            let _ = body.box(fn(hr : view::View) -> Unit {
-              let _ = hr
-              .width(view::Live::Is(Some(plane_w)))
-              .height(view::Live::Is(Some(knob)))
+          let _ = wb_pill_button_node(
+            edit_dk,
+            layer,
+            "LayoutGridIcon",
+            fn() { if show_grid() { msg("whiteboard_grid_hide") } else { msg("whiteboard_grid_show") } },
+            toggle_grid,
+            active=show_grid,
+            idle_ink=fn() { comma_ui::colors().text_tertiary },
+          )
+          let bg_btn = comma_ui::plain_button_node(
+            edit_dk,
+            fn() { msg("whiteboard_bg_title") },
+            fn() {
+              if is_read_only() { return }
+              comma_ui::cause(fn() { bg_open.set(!signals::untracked(fn() { bg_open.get() })) })
+            },
+            fn(b : view::View) -> Unit {
+              let _ = b
+              .width(view::Live::Is(Some(wb_dock_button)))
+              .height(view::Live::Is(Some(wb_dock_button)))
               .shrink(view::Live::Is(0.0))
               .lines_up(view::Live::Is(Some(view::Along::Middle)))
               .lies_along(view::Live::Is(view::Lies::Middle))
-              .says(view::Live::Is(Some(view::said(view::Role::Group, label="whiteboard-bg-hue"))))
-              let take = fn(d : view::Drag) { pick_h.set(wb_clamp(d.x / plane_w, 0.0, 1.0) * 359.999) }
-              let _ = hr.on_drag(fn(d : view::Drag) -> Unit {
-                match d.kind {
-                  view::DragIs::Down => {
-                    held_hue.set(true)
-                    take(d)
-                    show_pick(false)
-                  }
-                  view::DragIs::Moved => {
-                    take(d)
-                    show_pick(false)
-                  }
-                  view::DragIs::Up => {
-                    take(d)
-                    held_hue.set(false)
-                    show_pick(true)
-                  }
-                  view::DragIs::Off => {
-                    held_hue.set(false)
-                    show_pick(true)
-                  }
+              comma_ui::face(b, fn() { comma_tokens::radius_lg }, fn() {
+                if bg_open.get() {
+                  comma_ui::colors().bg_quaternary
+                } else if comma_ui::lit(b, fn() { true }) {
+                  comma_ui::colors().bg_secondary_hover
+                } else {
+                  0L
                 }
               })
-              // (the spectrum, red round to red, in six two-stop runs inside a 12pt capsule)
-              let _ = hr.box(fn(rail : view::View) -> Unit {
-                let _ = rail
-                .row(view::Live::Is(true))
-                .width(view::Live::Is(Some(plane_w)))
-                .height(view::Live::Is(Some(comma_tokens::space_lg)))
-                .clips(view::Live::Is(true))
-                .points(view::Live::Is(false))
-                comma_ui::face(rail, fn() { comma_tokens::radius_full }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().text_primary, 0.16)) })
-                for i in 0..<6 {
-                  let from = comma_board::hsv_to_color(i.to_double() * 60.0, 1.0, 1.0)
-                  let to = comma_board::hsv_to_color((i + 1).to_double() * 60.0, 1.0, 1.0)
-                  let _ = rail.box(fn(run : view::View) -> Unit {
-                    let _ = run.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                    comma_ui::face(run, fn() { 0.0 }, fn() { from }, gradient=fn() { Some(paint::linear_gradient(from~, to~, angle=90.0)) })
-                  })
+              let _ = b.box(fn(dot : view::View) -> Unit {
+                let _ = dot.width(view::Live::Is(Some(14.0))).height(view::Live::Is(Some(14.0))).shrink(view::Live::Is(0.0))
+                comma_ui::face(dot, fn() { comma_tokens::radius_full }, canvas_bg, edge=fn() {
+                  (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().text_primary, 0.24))
+                })
+              })
+            },
+            radius=fn() { comma_tokens::radius_lg },
+          )
+          comma_ui::tooltip_node(layer, bg_btn, fn() { msg("whiteboard_bg_title") }, disabled=fn() { bg_open.get() })
+          comma_ui::popup_node(
+            layer,
+            bg_btn,
+            bg_open,
+            fn(body : view::View) -> Unit {
+              let plane_w = wb_swatch_outer * 6.0 + comma_tokens::space_xs * 5.0
+              let plane_h = comma_ui::tw(29.0)
+              let knob = comma_tokens::space_xl
+              let pad = knob * 0.5
+              let _ = body.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, comma_tokens::space_xs)))
+              // (the field holds a custom ground's `#RRGGBB`, empty on a preset as its swatch already says it)
+              let ground_now = signals::untracked(fn() { canvas_bg() })
+              let bg_key = signals::untracked(fn() { eng.doc.canvas.background })
+              let hex_field = ui::Field::new(text=if comma_board::is_canvas_hex(bg_key) { bg_key } else { "" })
+              let hex_bad = signals::signal(false)
+              pick_from(ground_now)
+              let _ = body.box(fn(hdr : view::View) -> Unit {
+                let _ = hdr.padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+                let _ = words_node(hdr, fn() { msg("whiteboard_bg_title") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+              })
+              let _ = body.box(fn(row : view::View) -> Unit {
+                let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+                for key in comma_board::canvas_bg_presets {
+                  let k = key
+                  let sw = comma_ui::plain_button_node(
+                    row,
+                    fn() { wb_bg_name(k) },
+                    fn() {
+                      if is_read_only() { return }
+                      m.set_board_canvas_background(board_id, k, wb_now_ms(m))
+                      pick_from(comma_board::resolve_canvas_bg(k, comma_ui::is_dark()))
+                    },
+                    fn(b : view::View) -> Unit {
+                      let _ = b
+                      .width(view::Live::Is(Some(wb_swatch_outer)))
+                      .height(view::Live::Is(Some(wb_swatch_outer)))
+                      .shrink(view::Live::Is(0.0))
+                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      .lies_along(view::Live::Is(view::Lies::Middle))
+                      comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { 0L }, edge=fn() {
+                        let _ = slot.canvas_rev.get()
+                        let _ = slot.chrome_rev.get()
+                        if eng.doc.canvas.background == k {
+                          (1.5, wb_selection_color())
+                        } else if comma_ui::lit(b, fn() { true }) {
+                          (1.5, comma_ui::colors().border_primary)
+                        } else {
+                          (1.5, 0L)
+                        }
+                      })
+                      let _ = b.box(fn(chip : view::View) -> Unit {
+                        let _ = chip.width(view::Live::Is(Some(wb_swatch_inner))).height(view::Live::Is(Some(wb_swatch_inner))).shrink(view::Live::Is(0.0))
+                        comma_ui::face(chip, fn() { comma_tokens::radius_full }, fn() { comma_board::resolve_canvas_bg(k, comma_ui::is_dark()) }, edge=fn() {
+                          (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().text_primary, 0.16))
+                        })
+                      })
+                    },
+                    radius=fn() { comma_tokens::radius_full },
+                  )
+                  comma_ui::tooltip_node(layer, sw, fn() { wb_bg_name(k) })
                 }
               })
-              let _ = hr.box(fn(h : view::View) -> Unit {
-                let _ = h
-                .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
-                .width(view::Live::Is(Some(knob)))
-                .height(view::Live::Is(Some(knob)))
-                .points(view::Live::Is(false))
-                .drawn_off(view::Live::By(fn() { (pick_h.get() / 360.0 * plane_w - knob * 0.5, 0.0) }), exact=true)
-                .scale(view::Live::By(fn() { if held_hue.get() { 1.2 } else { 1.0 } }), about=view::Pivot::At(0.5, 0.5), moves_besides=false)
-                comma_ui::face(h, fn() { comma_tokens::radius_full }, fn() { comma_board::hsv_to_color(pick_h.get(), 1.0, 1.0) }, edge=fn() {
-                  (2.0, comma_tokens::palette_base_white)
-                }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
-              })
-            })
-            let _ = comma_ui::input_node(
-              body,
-              hex_field,
-              placeholder="#RRGGBB",
-              label=msg("whiteboard_bg_title"),
-              size=comma_ui::ControlSize::ControlSm,
-              max_length=7,
-              invalid=fn() { hex_bad.get() },
-              edited=fn(_s : String) { if signals::untracked(fn() { hex_bad.get() }) { hex_bad.set(false) } },
-              submitted=fn(typed : String) {
-                match wb_parse_hex(typed) {
-                  Some(hex) => {
+              // The colour plane (saturation across, value down, at the hue below) and the hue rail: wrapped in an
+              // expanded hit container (`+pad` = `+knob * 0.5` on every side) so the circular indicator can be dragged
+              // from any pixel even when parked on a corner or end, with 0px visual offset.
+              let held_sv = signals::signal(false)
+              let held_hue = signals::signal(false)
+              let picked = fn() { comma_board::hsv_to_color(pick_h.get(), pick_s.get(), pick_v.get()) }
+              // (held: the ground alone, by paint; let go: the field's words too, then saved)
+              let show_pick = fn(done : Bool) {
+                if is_read_only() { return }
+                let c = signals::untracked(picked)
+                if done {
+                  hex_field.set(comma_board::canvas_hex_of(c))
+                  if signals::untracked(fn() { hex_bad.get() }) {
                     hex_bad.set(false)
-                    m.set_board_canvas_background(board_id, hex, wb_now_ms(m))
-                    pick_from(comma_board::resolve_canvas_bg(comma_board::normalize_canvas_bg(hex), comma_ui::is_dark()))
                   }
-                  None => hex_bad.set(true)
+                  bg_preview.set(0L)
+                  m.set_board_canvas_background(board_id, comma_board::canvas_hex_of(c), wb_now_ms(m))
+                } else {
+                  bg_preview.set(c)
                 }
-              },
-            )
-          },
-          label=msg("whiteboard_bg_title"),
-          px=wb_swatch_outer * 6.0 + comma_tokens::space_xs * 5.0 + comma_tokens::space_xl * 2.0,
-          // (measured from the swatch button, which sits inset in the dock: the extra `space_xs` keeps the card clear of
-          // the dock's own edge rather than touching its shadow)
-          offset=comma_tokens::space_md + comma_tokens::space_xs,
-          menu_surface=true,
-          shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) },
-          side=view::Side::Top,
-          along=view::Along::Middle,
-        )
+              }
+              let _ = body.box(fn(sv_wrap : view::View) -> Unit {
+                let _ = sv_wrap
+                .width(view::Live::Is(Some(plane_w + knob)))
+                .height(view::Live::Is(Some(plane_h + knob)))
+                .padding(view::Live::Is((pad, pad, pad, pad)))
+                .shrink(view::Live::Is(0.0))
+                .cursor(view::Live::By(fn() { Some(if held_sv.get() { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
+                let take = fn(d : view::Drag) {
+                  pick_s.set(wb_clamp((d.x - pad) / plane_w, 0.0, 1.0))
+                  pick_v.set(1.0 - wb_clamp((d.y - pad) / plane_h, 0.0, 1.0))
+                }
+                let _ = sv_wrap.on_drag(fn(d : view::Drag) -> Unit {
+                  match d.kind {
+                    view::DragIs::Down => {
+                      held_sv.set(true)
+                      take(d)
+                      show_pick(false)
+                    }
+                    view::DragIs::Moved => {
+                      take(d)
+                      show_pick(false)
+                    }
+                    view::DragIs::Up => {
+                      take(d)
+                      held_sv.set(false)
+                      show_pick(true)
+                    }
+                    view::DragIs::Off => {
+                      held_sv.set(false)
+                      show_pick(true)
+                    }
+                  }
+                })
+                let _ = sv_wrap.box(fn(sv : view::View) -> Unit {
+                  let _ = sv
+                  .width(view::Live::Is(Some(plane_w)))
+                  .height(view::Live::Is(Some(plane_h)))
+                  .shrink(view::Live::Is(0.0))
+                  .points(view::Live::Is(false))
+                  .says(view::Live::Is(Some(view::said(view::Role::Group, label="whiteboard-bg-plane"))))
+                  // (the hue at full strength, washed to white across, then darkened to black down: the plane's 2D field)
+                  let _ = sv.box(fn(hue_ground : view::View) -> Unit {
+                    let _ = hue_ground.over(view::Live::Is(true)).points(view::Live::Is(false))
+                    comma_ui::face(
+                      hue_ground,
+                      fn() { comma_tokens::radius_md },
+                      fn() { comma_board::hsv_to_color(pick_h.get(), 1.0, 1.0) },
+                      gradient=fn() { Some(paint::linear_gradient(from=comma_tokens::palette_base_white, to=comma_ui::alpha(comma_tokens::palette_base_white, 0.0), angle=90.0)) },
+                    )
+                  })
+                  let _ = sv.box(fn(dark : view::View) -> Unit {
+                    let _ = dark.over(view::Live::Is(true)).points(view::Live::Is(false))
+                    comma_ui::face(
+                      dark,
+                      fn() { comma_tokens::radius_md },
+                      fn() { 0L },
+                      gradient=fn() { Some(paint::linear_gradient(from=comma_ui::alpha(comma_tokens::palette_base_black, 0.0), to=comma_tokens::palette_base_black, angle=180.0)) },
+                      edge=fn() { (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().text_primary, 0.16)) },
+                    )
+                  })
+                })
+                let _ = sv_wrap.box(fn(h : view::View) -> Unit {
+                  let _ = h
+                  .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+                  .width(view::Live::Is(Some(knob)))
+                  .height(view::Live::Is(Some(knob)))
+                  .points(view::Live::Is(false))
+                  .drawn_off(view::Live::By(fn() { (pick_s.get() * plane_w, (1.0 - pick_v.get()) * plane_h) }), exact=true)
+                  .scale(view::Live::By(fn() { if held_sv.get() { 1.2 } else { 1.0 } }), about=view::Pivot::At(0.5, 0.5), moves_besides=false)
+                  comma_ui::face(h, fn() { comma_tokens::radius_full }, picked, edge=fn() { (2.0, comma_tokens::palette_base_white) }, shadow=fn() {
+                    comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm)
+                  })
+                })
+              })
+              let _ = body.box(fn(hr_wrap : view::View) -> Unit {
+                let _ = hr_wrap
+                .width(view::Live::Is(Some(plane_w + knob)))
+                .height(view::Live::Is(Some(knob)))
+                .padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+                .shrink(view::Live::Is(0.0))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .lies_along(view::Live::Is(view::Lies::Middle))
+                .cursor(view::Live::By(fn() { Some(if held_hue.get() { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
+                let take = fn(d : view::Drag) { pick_h.set(wb_clamp((d.x - pad) / plane_w, 0.0, 1.0) * 359.999) }
+                let _ = hr_wrap.on_drag(fn(d : view::Drag) -> Unit {
+                  match d.kind {
+                    view::DragIs::Down => {
+                      held_hue.set(true)
+                      take(d)
+                      show_pick(false)
+                    }
+                    view::DragIs::Moved => {
+                      take(d)
+                      show_pick(false)
+                    }
+                    view::DragIs::Up => {
+                      take(d)
+                      held_hue.set(false)
+                      show_pick(true)
+                    }
+                    view::DragIs::Off => {
+                      held_hue.set(false)
+                      show_pick(true)
+                    }
+                  }
+                })
+                let _ = hr_wrap.box(fn(hr : view::View) -> Unit {
+                  let _ = hr
+                  .width(view::Live::Is(Some(plane_w)))
+                  .height(view::Live::Is(Some(knob)))
+                  .shrink(view::Live::Is(0.0))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .lies_along(view::Live::Is(view::Lies::Middle))
+                  .points(view::Live::Is(false))
+                  .says(view::Live::Is(Some(view::said(view::Role::Group, label="whiteboard-bg-hue"))))
+                  // (the spectrum, red round to red, in six two-stop runs inside a 12pt capsule)
+                  let _ = hr.box(fn(rail : view::View) -> Unit {
+                    let _ = rail
+                    .row(view::Live::Is(true))
+                    .width(view::Live::Is(Some(plane_w)))
+                    .height(view::Live::Is(Some(comma_tokens::space_lg)))
+                    .clips(view::Live::Is(true))
+                    .points(view::Live::Is(false))
+                    comma_ui::face(rail, fn() { comma_tokens::radius_full }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().text_primary, 0.16)) })
+                    for i in 0..<6 {
+                      let from = comma_board::hsv_to_color(i.to_double() * 60.0, 1.0, 1.0)
+                      let to = comma_board::hsv_to_color((i + 1).to_double() * 60.0, 1.0, 1.0)
+                      let _ = rail.box(fn(run : view::View) -> Unit {
+                        let _ = run.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                        comma_ui::face(run, fn() { 0.0 }, fn() { from }, gradient=fn() { Some(paint::linear_gradient(from~, to~, angle=90.0)) })
+                      })
+                    }
+                  })
+                })
+                let _ = hr_wrap.box(fn(h : view::View) -> Unit {
+                  let _ = h
+                  .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+                  .width(view::Live::Is(Some(knob)))
+                  .height(view::Live::Is(Some(knob)))
+                  .points(view::Live::Is(false))
+                  .drawn_off(view::Live::By(fn() { (pick_h.get() / 360.0 * plane_w, 0.0) }), exact=true)
+                  .scale(view::Live::By(fn() { if held_hue.get() { 1.2 } else { 1.0 } }), about=view::Pivot::At(0.5, 0.5), moves_besides=false)
+                  comma_ui::face(h, fn() { comma_tokens::radius_full }, fn() { comma_board::hsv_to_color(pick_h.get(), 1.0, 1.0) }, edge=fn() {
+                    (2.0, comma_tokens::palette_base_white)
+                  }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+                })
+              })
+              let _ = body.box(fn(hex_wrap : view::View) -> Unit {
+                let _ = hex_wrap.padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+                let _ = comma_ui::input_node(
+                  hex_wrap,
+                  hex_field,
+                  placeholder="#RRGGBB",
+                  label=msg("whiteboard_bg_title"),
+                  size=comma_ui::ControlSize::ControlSm,
+                  max_length=7,
+                  invalid=fn() { hex_bad.get() },
+                  edited=fn(_s : String) { if signals::untracked(fn() { hex_bad.get() }) { hex_bad.set(false) } },
+                  submitted=fn(typed : String) {
+                    if is_read_only() { return }
+                    match wb_parse_hex(typed) {
+                      Some(hex) => {
+                        hex_bad.set(false)
+                        m.set_board_canvas_background(board_id, hex, wb_now_ms(m))
+                        pick_from(comma_board::resolve_canvas_bg(comma_board::normalize_canvas_bg(hex), comma_ui::is_dark()))
+                      }
+                      None => hex_bad.set(true)
+                    }
+                  },
+                )
+              })
+            },
+            label=msg("whiteboard_bg_title"),
+            px=wb_swatch_outer * 6.0 + comma_tokens::space_xs * 5.0 + comma_tokens::space_xl + comma_tokens::space_xs * 2.0 + comma_tokens::space_xl * 2.0,
+            // (measured from the swatch button, which sits inset in the dock: the extra `space_xs` keeps the card clear of
+            // the dock's own edge rather than touching its shadow)
+            offset=comma_tokens::space_md + comma_tokens::space_xs,
+            menu_surface=true,
+            shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) },
+            side=view::Side::Top,
+            along=view::Along::Middle,
+          )
+        })
         wb_pill_divider(dk, comma_tokens::space_xl)
         let zoom_btn = wb_zoom_readout_node(dk, zoom_pct, zoom_menu_open)
         comma_ui::menu_node(
@@ -6042,7 +6908,7 @@ pub fn whiteboard_panel_node(p : view::View, f : Frame, tab : comma_app_state::B
               let _ = slot.paint_rev.get()
               match eng.find_node(nid) {
                 Some(n) => {
-                  let key = wb_resolve_image_key(m, n.asset.file_path)
+                  let key = if n.is_video() { wb_video_poster_key(m, n) } else { wb_resolve_image_key(m, n.asset.file_path) }
                   if key == "" { None } else { Some((key, "", comma_board::lod_max_px(pic_w, pic_h, 2.0))) }
                 }
                 None => None

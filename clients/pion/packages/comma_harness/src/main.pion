@@ -73,9 +73,10 @@ fn make_signed_in(seed : Int64) -> (comma_bridge::DemoApp, comma_bridge::Bridge)
 }
 
 fn run_reduced_motion_check(w : Double, h : Double, epoch_ms : Double) -> Bool {
-  ui::set_reduced_motion(Some(true))
   let m = comma_app_state::AppModel::new(w=w, h=h, tasks=[])
   let t = ui::Tester::tree(fn(root : view::View) { comma_app::app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
+  // (once the window is there: made, it takes the choice from the app's own setting)
+  ui::set_reduced_motion(Some(true))
   t.set_frame_period(16.0)
   t.check_looks(true)
   t.set_wall(epoch_ms)

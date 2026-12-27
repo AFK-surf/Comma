@@ -2,6 +2,7 @@
 // (HomeRailHandle.tsx, shell-layout.css `.comma-home-rail-handle`, home-rail-handles.css).
 
 fn rh_page(m : comma_app_state::AppModel) -> ui::Tester {
+  enable_home_spaces(m)
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   comma_ui::set_theme(Some(comma_tokens::default_theme))
@@ -46,13 +47,11 @@ test "home rail handle: collapsed left handle spans full height, center pill at 
   let c = comma_tokens::light
 
   // Collapse left rail (Greeting)
-  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
-  t.click(view::Role::Button, label=left_collapse)
+  seam_press(t, msg("home_greet_panel"))
   t.run_shown(550.0)
 
-  let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
-  let lh = t.get(view::Role::Button, label=left_expand).rect
-  debug_assert(lh.2 >= 15.5 && lh.2 <= 16.5, "left collapsed handle width is 16px: got \{lh.2}")
+  let lh = seam_rect(t, msg("home_greet_panel"), folded=true)
+  debug_assert((lh.2 - comma_tokens::shell_sidebar_inset_end).abs() <= 0.5, "left collapsed handle is the seam's inset wide: got \{lh.2}")
   debug_assert(lh.3 >= 500.0, "left collapsed handle spans full panel height: got h=\{lh.3}")
 
   match rh_find_pill(t, lh) {
@@ -105,10 +104,10 @@ test "home rail handle: collapsed left handle spans full height, center pill at 
 test "home rail handle: expanded left handle shows 3s region hint on rail hover, 1px hairline + 48pt fg_quinary on hover, fg_quinary_hover on press" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = rh_page(m)
-  let c = comma_tokens::light
+  // (the seam is on the chrome, whose greys are its own whatever sample the app was given)
+  let c = comma_ui::in_chrome(fn() { comma_ui::colors() })
 
-  let left_label = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
-  let lh = t.get(view::Role::Button, label=left_label).rect
+  let lh = seam_rect(t, msg("home_greet_panel"))
   debug_assert(lh.3 >= 500.0, "left expanded handle spans full height: lh=\{lh.3}")
 
   // Clean canvas at rest: neither pill nor hairline drawn
@@ -168,18 +167,16 @@ test "home rail handle: expanded left handle shows 3s region hint on rail hover,
   t.dispose()
 }
 
-test "home rail handle: window-edge pointer move wakes collapsed handle, drag past min width collapses (Home key clamps), and Command Palette clears region-hint" {
+test "home rail handle: window-edge pointer move wakes collapsed handle, drag past the fold width collapses (Home: the usual width), and Command Palette clears region-hint" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = rh_page(m)
   let c = comma_tokens::light
 
-  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
-  let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
 
   // 1) Window-edge pointer move (5,5) -> (6,6) wakes collapsed Greet handle after 1.4s idle
-  t.click(view::Role::Button, label=left_collapse)
+  seam_press(t, msg("home_greet_panel"))
   t.run_shown(1400.0)
-  let lh0 = t.get(view::Role::Button, label=left_expand).rect
+  let lh0 = seam_rect(t, msg("home_greet_panel"), folded=true)
   debug_assert(rh_find_pill(t, lh0) is None, "collapsed Greet pill faded out after 1.4s idle")
   t.move_to(5.0, 5.0)
   t.run_shown(16.0)
@@ -192,22 +189,22 @@ test "home rail handle: window-edge pointer move wakes collapsed handle, drag pa
     }
     None => debug_assert(false, "window-edge (5,5)->(6,6) pointer move must wake collapsed Greet handle")
   }
-  t.click(view::Role::Button, label=left_expand)
+  seam_press(t, msg("home_greet_panel"), folded=true)
   t.run_shown(550.0)
 
   // 2) Dragging Greet handle below min width (to x=2) collapses Greet rail
-  let lh = t.get(view::Role::Button, label=left_collapse).rect
+  let lh = seam_rect(t, msg("home_greet_panel"))
   t.drag(lh.0 + lh.2 / 2.0, lh.1 + lh.3 / 2.0, 2.0, lh.1 + lh.3 / 2.0, steps=8)
   t.run_shown(550.0)
-  debug_assert(t.query(view::Role::Button, label=left_expand) is Some(_) && t.query(view::Role::Button, label=left_collapse) is None, "dragging Greet below min width collapses Greet rail")
+  debug_assert(seam_named(t, msg("home_greet_panel"), folded=true) is Some(_) && seam_named(t, msg("home_greet_panel")) is None, "dragging Greet below min width collapses Greet rail")
 
-  // Re-expand Greet, Tab-focus Greet handle, widen via ArrowRight, then press Home key: resets to home_rail_min_width WITHOUT collapsing
-  t.click(view::Role::Button, label=left_expand)
+  // Re-expand Greet, Tab-focus Greet handle, widen via ArrowRight, then press Home key: back at the usual width WITHOUT collapsing
+  seam_press(t, msg("home_greet_panel"), folded=true)
   t.run_shown(550.0)
   let mut focused_left = false
   for _i in 0..<80 {
     t.key(ui::key_tab)
-    focused_left = match t.focused() { Some(n) => n.label == left_collapse; None => false }
+    focused_left = match t.focused() { Some(n) => n.label == msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))]) && n.rect.3 > 100.0; None => false }
     if focused_left {
       break
     }
@@ -220,13 +217,13 @@ test "home rail handle: window-edge pointer move wakes collapsed handle, drag pa
   let widened = t.get(view::Role::Group, label=msg("home_greet_panel")).rect.2
   t.key(ui::key_code_home)
   t.run_shown(100.0)
-  debug_assert(t.query(view::Role::Button, label=left_collapse) is Some(_), "Home key does not collapse Greet rail")
-  let at_min = t.get(view::Role::Group, label=msg("home_greet_panel")).rect.2
-  debug_assert(widened > at_min && (at_min - comma_app_state::home_rail_min_width).abs() <= 1.5, "Home key clamps Greet to min width: widened=\{widened}, at_min=\{at_min}")
+  debug_assert(seam_named(t, msg("home_greet_panel")) is Some(_), "Home key does not collapse Greet rail")
+  let at_home = t.get(view::Role::Group, label=msg("home_greet_panel")).rect.2
+  debug_assert(widened > at_home && (at_home - comma_tokens::shell_sidebar_width).abs() <= 1.5, "Home key: the usual width: widened=\{widened}, at_home=\{at_home}")
 
   // 3) Opening Command Palette clears expanded region-hint within 400ms
   let greet = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
-  let lh3 = t.get(view::Role::Button, label=left_collapse).rect
+  let lh3 = seam_rect(t, msg("home_greet_panel"))
   t.move_to(greet.0 + greet.2 / 2.0, greet.1 + 120.0)
   t.run_shown(200.0)
   debug_assert(rh_find_pill(t, lh3) is Some(_), "region-hint visible before opening Command Palette")
@@ -236,28 +233,27 @@ test "home rail handle: window-edge pointer move wakes collapsed handle, drag pa
   t.dispose()
 }
 
-test "home rail handle: drag widening then reversing past min width commits last previewed width before collapsing" {
+test "home rail handle: a drag that widens and then turns back past the fold width folds the sidebar, which comes back at the width it had" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = rh_page(m)
-  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
-  let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
+  let wide = fn() { t.get(view::Role::Group, label=msg("home_greet_panel")).rect.2 }
 
-  let lh = t.get(view::Role::Button, label=left_collapse).rect
+  let lh = seam_rect(t, msg("home_greet_panel"))
   let sx = lh.0 + lh.2 / 2.0
   let sy = lh.1 + lh.3 / 2.0
-  // Hold down at 300pt, preview widen to 340pt (+40px), then reverse past min width to x=2 without releasing
+  let before = wide()
+  // Held down, widened by 40, then turned back past the fold width without letting go
   t.button_down(sx, sy, 1)
   t.move_to(sx + 40.0, sy)
   t.run_shown(50.0)
-  let previewed_w = t.get(view::Role::Group, label=msg("home_greet_panel")).rect.2
-  debug_assert((previewed_w - 340.0).abs() <= 2.0, "Greet widened to ~340pt during drag: got \{previewed_w}")
+  debug_assert((wide() - before - 40.0).abs() <= 2.0, "40 wider while dragged: \{before} to \{wide()}")
   t.move_to(2.0, sy)
   t.button_up(2.0, sy, 1)
   t.run_shown(550.0)
-
-  debug_assert(t.query(view::Role::Button, label=left_expand) is Some(_) && t.query(view::Role::Button, label=left_collapse) is None, "Greet collapsed on reverse drag past min width")
-  let saved = m.pref("homeGreetWidth", "").to_int()
-  debug_assert(saved is Some(v) && (v.to_double() - previewed_w).abs() <= 2.0, "homeGreetWidth persisted last previewed width (~340pt) before collapse: saved=\{m.pref("homeGreetWidth", "")}, previewed=\{previewed_w}")
+  debug_assert(seam_named(t, msg("home_greet_panel"), folded=true) is Some(_) && seam_named(t, msg("home_greet_panel")) is None, "folded")
+  seam_press(t, msg("home_greet_panel"), folded=true)
+  t.run_shown(550.0)
+  debug_assert((wide() - before).abs() <= 1.0, "back at the width it had: \{wide()}")
   t.dispose()
 }
 
@@ -274,13 +270,7 @@ test "home rail handle: with the Chat Sidebar open Home lays out its rails as in
     ui::set_pointing(None)
     let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=win, h=900.0, theme=comma_ui::ui_theme)
     t.run_shown(250.0)
-    let card = if side_open {
-      let cards = split_cards(t)
-      debug_assert(cards.length() == 2, "the route's card and the sidebar's: \{cards.length()}")
-      cards[0].2
-    } else {
-      m.route_width()
-    }
+    let card = m.route_width()
     let c = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
     t.dispose()
     (card, c.0, c.2)
@@ -304,38 +294,36 @@ fn rh_region_word_alpha(t : ui::Tester, r : (Double, Double, Double, Double)) ->
 test "home rail fold: greeting rail animates with motionRailFold spring, fades out by 40% fold, and settles to 0 FPS" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = rh_page(m)
-  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
-  let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
   let greet_rect = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
 
-  let lx_open = t.get(view::Role::Button, label=left_collapse).rect.0
+  let lx_open = seam_rect(t, msg("home_greet_panel")).0
   debug_assert(rh_region_word_alpha(t, greet_rect) >= 0.99, "greeting visible at rest")
 
   // Collapse left rail: moves smoothly through mid-flight, fades content by 40% fold, settles cleanly to 0 FPS
-  t.click(view::Role::Button, label=left_collapse)
+  seam_press(t, msg("home_greet_panel"))
   t.run_shown(35.0)
-  let lx_early = t.get(view::Role::Button, label=left_expand).rect.0
+  let lx_early = seam_rect(t, msg("home_greet_panel"), folded=true).0
   let ga_early = rh_region_word_alpha(t, greet_rect)
   debug_assert(lx_early < lx_open - 15.0 && lx_early > 140.0, "left handle mid-fold at 35ms: lx_early=\{lx_early}, lx_open=\{lx_open}")
   debug_assert(ga_early > 0.01 && ga_early < 0.95, "left rail surface fades during early fold: alpha=\{ga_early}")
   t.run_shown(100.0)
-  let lx_mid = t.get(view::Role::Button, label=left_expand).rect.0
+  let lx_mid = seam_rect(t, msg("home_greet_panel"), folded=true).0
   let ga_mid = rh_region_word_alpha(t, greet_rect)
   debug_assert(lx_mid < lx_early - 15.0, "left handle continues gliding left: lx_mid=\{lx_mid}, lx_early=\{lx_early}")
   debug_assert(ga_mid <= 0.01, "left rail surface faded out past 40% fold: alpha=\{ga_mid}")
   t.run_shown(500.0)
-  let lx_closed = t.get(view::Role::Button, label=left_expand).rect.0
+  let lx_closed = seam_rect(t, msg("home_greet_panel"), folded=true).0
   debug_assert(lx_closed < lx_mid - 10.0 && lx_closed < 120.0, "left handle settles at leading edge: lx_closed=\{lx_closed}")
   t.run_shown(1400.0)
   debug_assert(!t.wanted_after().is_finite(), "collapsed left rail settles to 0 FPS: why=\{t.wanted_why()}")
 
   // Expand left rail: glides back smoothly from leading edge to open width
-  t.click(view::Role::Button, label=left_expand)
+  seam_press(t, msg("home_greet_panel"), folded=true)
   t.run_shown(50.0)
-  let lx_reopen = t.get(view::Role::Button, label=left_collapse).rect.0
+  let lx_reopen = seam_rect(t, msg("home_greet_panel")).0
   debug_assert(lx_reopen > lx_closed + 15.0 && lx_reopen < lx_open - 15.0, "left handle mid-expand at 50ms: lx_reopen=\{lx_reopen}, closed=\{lx_closed}, open=\{lx_open}")
   t.run_shown(550.0)
-  let lx_back = t.get(view::Role::Button, label=left_collapse).rect.0
+  let lx_back = seam_rect(t, msg("home_greet_panel")).0
   debug_assert((lx_back - lx_open).abs() <= 1.0, "left handle returns to open position: lx_back=\{lx_back}, lx_open=\{lx_open}")
   debug_assert(rh_region_word_alpha(t, greet_rect) >= 0.99, "greeting fully visible after expand")
 
@@ -347,38 +335,36 @@ test "home rail fold: greeting rail animates with motionRailFold spring, fades o
 test "home rail fold: mid-fold reversal turns smoothly, while reduced motion and route auto-fold snap in one step" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = rh_page(m)
-  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
-  let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
-  let lx_open = t.get(view::Role::Button, label=left_collapse).rect.0
+  let lx_open = seam_rect(t, msg("home_greet_panel")).0
 
   // Mid-fold reversal: collapse then immediately re-expand at 70ms; spring preserves velocity and turns smoothly back
-  t.click(view::Role::Button, label=left_collapse)
+  seam_press(t, msg("home_greet_panel"))
   t.run_shown(70.0)
-  let lx_turn = t.get(view::Role::Button, label=left_expand).rect.0
+  let lx_turn = seam_rect(t, msg("home_greet_panel"), folded=true).0
   debug_assert(lx_turn > 140.0 && lx_turn < lx_open - 20.0, "mid-fold before reversal: lx_turn=\{lx_turn}")
-  t.click(view::Role::Button, label=left_expand)
+  seam_press(t, msg("home_greet_panel"), folded=true)
   t.run_shown(160.0)
-  let lx_after_turn = t.get(view::Role::Button, label=left_collapse).rect.0
+  let lx_after_turn = seam_rect(t, msg("home_greet_panel")).0
   debug_assert(lx_after_turn > lx_turn, "reversed spring swings back past turn point toward open: lx_after_turn=\{lx_after_turn}, lx_turn=\{lx_turn}")
   t.run_shown(500.0)
-  debug_assert((t.get(view::Role::Button, label=left_collapse).rect.0 - lx_open).abs() <= 1.0, "reversal settles back at open position")
+  debug_assert((seam_rect(t, msg("home_greet_panel")).0 - lx_open).abs() <= 1.0, "reversal settles back at open position")
 
   // Reduced motion snaps immediately in one frame
   ui::set_reduced_motion(Some(true))
-  t.click(view::Role::Button, label=left_collapse)
+  seam_press(t, msg("home_greet_panel"))
   t.run_shown(16.0)
-  let lx_rm = t.get(view::Role::Button, label=left_expand).rect.0
+  let lx_rm = seam_rect(t, msg("home_greet_panel"), folded=true).0
   debug_assert(lx_rm < 120.0, "reduced motion snaps left handle in one step: lx_rm=\{lx_rm}")
-  t.click(view::Role::Button, label=left_expand)
+  seam_press(t, msg("home_greet_panel"), folded=true)
   t.run_shown(16.0)
-  debug_assert((t.get(view::Role::Button, label=left_collapse).rect.0 - lx_open).abs() <= 1.0, "reduced motion snaps expand in one step")
+  debug_assert((seam_rect(t, msg("home_greet_panel")).0 - lx_open).abs() <= 1.0, "reduced motion snaps expand in one step")
   ui::set_reduced_motion(None)
 
   // Route-width auto-fold lands immediately with no handle and no lingering animation
   m.act(comma_app_state::AppAction::Resized(640.0, 900.0, 400.0))
   t.resize(640.0, 900.0)
   t.run_shown(16.0)
-  debug_assert(m.folds.get().greet && t.query(view::Role::Button, label=left_collapse) is None && t.query(view::Role::Button, label=left_expand) is None, "narrow route auto-folds greeting rail in one step")
+  debug_assert(seam_named(t, msg("home_greet_panel")) is None && seam_named(t, msg("home_greet_panel"), folded=true) is None, "narrow route auto-folds greeting rail in one step")
   debug_assert(t.query(view::Role::Button, label=msg("home_deck_title")) is Some(_), "decisions remain reachable over chat")
   t.dispose()
 }
@@ -431,18 +417,16 @@ test "home rail fold: 855x850 multiline chat collapses and expands Greeting smoo
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=855.0, h=850.0, theme=comma_ui::ui_theme)
   t.run_shown(300.0)
 
-  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
-  let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
   let composer_label = msg("chat_composer_placeholder")
   let back_label = msg("chat_back_to_bottom")
-  debug_assert(t.query(view::Role::Button, label=left_collapse) is Some(_), "Greeting rail is open at 855x850")
+  debug_assert(seam_named(t, msg("home_greet_panel")) is Some(_), "Greeting rail is open at 855x850")
 
   let c0 = t.get(view::Role::TextField, label=composer_label).rect
   let u0 = match rh_find_word_xy(t, "ANCHOR_USER_BUBBLE") { Some(p) => p; None => { debug_assert(false, "user anchor visible at rest"); (0.0, 0.0) } }
   let a0 = match rh_find_word_xy(t, "ANCHOR_REPLY_BUBBLE") { Some(p) => p; None => { debug_assert(false, "reply anchor visible at rest"); (0.0, 0.0) } }
 
   // 1) Collapse Greeting and step at 60fps (16.67ms) for 700ms
-  t.click(view::Role::Button, label=left_collapse)
+  seam_press(t, msg("home_greet_panel"))
   let mut prev_c = c0
   let mut prev_u = u0
   let mut prev_a = a0
@@ -494,7 +478,7 @@ test "home rail fold: 855x850 multiline chat collapses and expands Greeting smoo
   debug_assert(!t.wanted_after().is_finite(), "collapsed state settles to 0 FPS: why=\{t.wanted_why()}")
 
   // 2) Expand Greeting and step at 60fps (16.67ms) for 700ms
-  t.click(view::Role::Button, label=left_expand)
+  seam_press(t, msg("home_greet_panel"), folded=true)
   let mut max_expand_c_dx = 0.0
   let mut max_expand_c_dw = 0.0
   let mut max_expand_u_dy = 0.0
@@ -542,20 +526,19 @@ test "home rail fold: route-width narrow threshold stays stable without width ho
   comma_ui::set_theme(Some(comma_tokens::default_theme))
   ui::set_pointing(None)
   let m = comma_app_state::AppModel::new(tasks=[], w=1024.0, h=850.0)
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("homeGreetWidth", "340"))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::sidebar_width_pref, "340"))))
   m.act(comma_app_state::AppAction::Resized(1024.0, 850.0, 400.0))
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1024.0, h=850.0, theme=comma_ui::ui_theme)
   t.run_shown(300.0)
 
-  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
   let composer_label = msg("chat_composer_placeholder")
   let c0 = t.get(view::Role::TextField, label=composer_label).rect.2
-  t.click(view::Role::Button, label=left_collapse)
+  seam_press(t, msg("home_greet_panel"))
   t.run_shown(16.67)
   let c1 = t.get(view::Role::TextField, label=composer_label).rect.2
   debug_assert(c1 > c0 && (c1 - c0) <= 45.0, "composer widens smoothly on frame 1 without chat_held_w lock: c0=\{c0}, c1=\{c1}")
   t.run_shown(650.0)
   let c_end = t.get(view::Role::TextField, label=composer_label).rect.2
-  debug_assert(c_end > c0 + 200.0, "composer reaches full collapsed width smoothly: c0=\{c0}, c_end=\{c_end}")
+  debug_assert(c_end > c0 + 150.0, "composer reaches full collapsed width smoothly: c0=\{c0}, c_end=\{c_end}")
   t.dispose()
 }

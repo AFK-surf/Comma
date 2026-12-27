@@ -307,10 +307,21 @@ extension ChatTranscriptView {
     private func extras(_ message: ChatItem, taskPresentation: ChatTaskPresentation? = nil, availableWidth: CGFloat, includeAttachments: Bool = true) -> some View {
         MessageExtras(message: message, taskPresentation: taskPresentation, store: store, workspace: pane.workspace, people: people, taskSummary: resolvedTaskSummary(id:), openTask: openTask,
                       openMiniApp: { app in
-            let review = pane.conversation
-            let publication = pane.isTask && pane.conversationID == app.conversationID && review?.canAcceptReview == true
-                ? review?.reviewVersion.map { MiniAppPublication(appID: app.appID, version: app.version,
-                                                                 conversationID: app.conversationID, reviewVersion: $0) } : nil
+            let publication: MiniAppPublication?
+            if pane.isTask && pane.conversationID == app.conversationID {
+                let review = pane.conversation
+                publication = review?.canAcceptReview == true
+                    ? review?.reviewVersion.map { MiniAppPublication(appID: app.appID, version: app.version,
+                                                                     conversationID: app.conversationID, reviewVersion: $0) }
+                    : nil
+            } else if let summary = resolvedTaskSummary(id: app.conversationID),
+                      summary.canAcceptReview,
+                      let rv = summary.reviewVersion {
+                publication = MiniAppPublication(appID: app.appID, version: app.version,
+                                                 conversationID: app.conversationID, reviewVersion: rv)
+            } else {
+                publication = nil
+            }
             store.miniAppTarget = MiniAppTarget(workspaceID: pane.workspace.id, appID: app.appID, version: app.version, publication: publication)
         }, openDynamicUI: { if $0.isSupported { dynamicUI = $0 } }, openAttachment: { openAttachment(message, $0) },
                       availableWidth: availableWidth, includeAttachments: includeAttachments)

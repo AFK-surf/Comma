@@ -672,4 +672,66 @@ defmodule Comma.WhiteboardsTest do
                if_match: "none"
              )
   end
+
+  test "validates node.video.poster_path and matches it in board_references_upload_path?", %{
+    scope: scope
+  } do
+    poster_path = valid_upload_path("video-poster.png")
+    video_path = valid_upload_path("clip.mp4")
+
+    for bad_video <- [
+          "not-an-object",
+          %{"poster_path" => "../etc/passwd"},
+          %{"poster_path" => "/uploads/short-poster.png"},
+          %{"poster_path" => 123}
+        ] do
+      bad_board =
+        sample_board("wb_bad_video", %{
+          "nodes" => [
+            %{
+              "id" => "n_bad_video",
+              "kind" => "video",
+              "asset" => %{"file_path" => video_path, "mime_type" => "video/mp4"},
+              "video" => bad_video
+            }
+          ]
+        })
+
+      assert {:error, {:bad_request, msg}} =
+               Whiteboards.put(scope, "wb_bad_video", bad_board, if_match: "none")
+
+      assert msg =~ "video"
+    end
+
+    valid_board =
+      sample_board("wb_valid_video", %{
+        "nodes" => [
+          %{
+            "id" => "n_video_1",
+            "kind" => "video",
+            "asset" => %{"file_path" => video_path, "mime_type" => "video/mp4"},
+            "video" => %{"poster_path" => poster_path, "duration_ms" => 5_000}
+          },
+          %{
+            "id" => "n_video_empty_poster",
+            "kind" => "video",
+            "asset" => %{"file_path" => video_path, "mime_type" => "video/mp4"},
+            "video" => %{"poster_path" => ""}
+          },
+          %{
+            "id" => "n_video_nil_poster",
+            "kind" => "video",
+            "asset" => %{"file_path" => video_path, "mime_type" => "video/mp4"},
+            "video" => %{"poster_path" => nil}
+          }
+        ]
+      })
+
+    assert {:ok, %{"board" => saved}} =
+             Whiteboards.put(scope, "wb_valid_video", valid_board, if_match: "none")
+
+    assert Whiteboards.board_references_upload_path?(saved, poster_path)
+    assert Whiteboards.board_references_upload_path?(saved, video_path)
+    refute Whiteboards.board_references_upload_path?(saved, valid_upload_path("other.png"))
+  end
 end

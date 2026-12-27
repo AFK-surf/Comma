@@ -60,7 +60,7 @@ fn inbox_state(m : comma_app_state::AppModel, which : Int) -> Unit {
         comma_app_state::TaskMeta::{ requested_by_avatar: comma_app::sender_avatar_key("ws-1", "rq-smoke", "p2"), host: None, id: "t-smoke", activity: "", labels: [], origin: "task_request", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "Ray Ortiz", requested_by_id: "u-ray", created_ms: 0L, client_platform: "" },
         comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id: "t-q4", activity: "", labels: [], origin: "", pull: None, repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::EveryMinutes(60), next_run_ms: 0L }), together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
       ]))))
-      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("inboxRailWidth", "360"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::sidebar_width_pref, "360"))))
     }
     // (someone's Task request that waits: open in the Inbox with an invitation to a workspace waiting too (1301), and
     // just arrived over Home (1302); who asks has a picture. Made-up people)

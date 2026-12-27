@@ -11,7 +11,16 @@ defmodule SalixMedia.MockMedia do
 
   def start_link(_ \\ []),
     do:
-      Agent.start_link(fn -> %{responses: %{}, last_request: nil, last_path: nil} end,
+      Agent.start_link(
+        fn ->
+          %{
+            responses: %{},
+            last_request: nil,
+            last_raw_body: nil,
+            last_content_type: nil,
+            last_path: nil
+          }
+        end,
         name: __MODULE__
       )
 
@@ -20,16 +29,35 @@ defmodule SalixMedia.MockMedia do
     do: Agent.update(__MODULE__, fn s -> put_in(s, [:responses, path], resp) end)
 
   def last_request, do: Agent.get(__MODULE__, & &1.last_request)
+  def last_raw_body, do: Agent.get(__MODULE__, & &1.last_raw_body)
+  def last_content_type, do: Agent.get(__MODULE__, & &1.last_content_type)
   def last_path, do: Agent.get(__MODULE__, & &1.last_path)
 
   def init(opts), do: opts
 
   def call(conn, _opts) do
     {:ok, raw, conn} = read_body(conn)
-    req = Jason.decode!(raw)
+    content_type = conn |> get_req_header("content-type") |> List.first() || ""
+
+    req =
+      if String.contains?(String.downcase(content_type), "multipart/form-data") do
+        nil
+      else
+        Jason.decode!(raw)
+      end
+
     path = conn.request_path
 
-    Agent.update(__MODULE__, fn s -> %{s | last_request: req, last_path: path} end)
+    Agent.update(__MODULE__, fn s ->
+      %{
+        s
+        | last_request: req,
+          last_raw_body: raw,
+          last_content_type: content_type,
+          last_path: path
+      }
+    end)
+
     resp = Agent.get(__MODULE__, fn s -> s.responses[path] || %{} end)
 
     conn

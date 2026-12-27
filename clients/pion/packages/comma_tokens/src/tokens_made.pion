@@ -3138,6 +3138,46 @@ pub let meeting_recorder_start_button_height : Double = 26.0
 pub let meeting_recorder_viewport_inset_top : Double = 56.0
 
 ///|
+/// shellLayout `sidebarWidth`.
+pub let shell_sidebar_width : Double = 336.0
+
+///|
+/// shellLayout `sidebarMinWidth`.
+pub let shell_sidebar_min_width : Double = 312.0
+
+///|
+/// shellLayout `sidebarMaxWidth`.
+pub let shell_sidebar_max_width : Double = 456.0
+
+///|
+/// shellLayout `sidebarFoldWidth`.
+pub let shell_sidebar_fold_width : Double = 240.0
+
+///|
+/// shellLayout `sidebarInsetStart`.
+pub let shell_sidebar_inset_start : Double = 4.0
+
+///|
+/// shellLayout `sidebarInsetEnd`.
+pub let shell_sidebar_inset_end : Double = 12.0
+
+///|
+/// shellLayout `canvasMinWidth`.
+pub let shell_canvas_min_width : Double = 425.0
+
+///|
+/// shellLayout `singlePageWidth`.
+pub let shell_single_page_width : Double = 772.0
+
+///|
+/// shellLayout `footerHeight`.
+pub let shell_footer_height : Double = 38.0
+
+///|
+/// shellLayout `footerInset`.
+pub let shell_footer_inset : Double = 16.0
+
+///|
 /// taskWorkspaceLayout `filterMenuWidth`.
 pub let task_workspace_filter_menu_width : Double = 200.0
 
@@ -3164,6 +3204,46 @@ pub let toast_viewport_inset : Double = 24.0
 ///|
 /// toastLayout `closeIconInset`.
 pub let toast_close_icon_inset : Double = 32.29
+
+///|
+/// shellInk (%) `hover`.
+pub let shell_ink_hover : Double = 5.0
+
+///|
+/// shellInk (%) `selected`.
+pub let shell_ink_selected : Double = 10.0
+
+///|
+/// shellInk (%) `line`.
+pub let shell_ink_line : Double = 10.0
+
+///|
+/// shellInk (%) `disabled`.
+pub let shell_ink_disabled : Double = 30.0
+
+///|
+/// shellInk (%) `primary`.
+pub let shell_ink_primary : Double = 90.0
+
+///|
+/// shellInk (%) `secondary`.
+pub let shell_ink_secondary : Double = 72.0
+
+///|
+/// shellInk (%) `tertiary`.
+pub let shell_ink_tertiary : Double = 64.0
+
+///|
+/// shellInk (%) `primaryDark`.
+pub let shell_ink_primary_dark : Double = 96.0
+
+///|
+/// shellInk (%) `secondaryDark`.
+pub let shell_ink_secondary_dark : Double = 82.0
+
+///|
+/// shellInk (%) `tertiaryDark`.
+pub let shell_ink_tertiary_dark : Double = 64.0
 
 ///|
 /// One layer of a CSS box-shadow (px; `color` 0xRRGGBBAA). `blur` is CSS's blur radius (a Gaussian of σ = blur/2).

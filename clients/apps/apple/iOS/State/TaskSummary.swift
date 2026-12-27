@@ -46,6 +46,8 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
     let latestCollabMessage: CollabLatestMessage?
     /// What the Task's Worker said last, as one line.
     let latestAgentText: String?
+    /// The Comma App linked to this build Task, when active and visible to the member.
+    let miniApp: TaskMiniApp?
 
     var isTask: Bool { kind == "agent_task" }
     /// Its Loop still runs it: it never waits for a review to accept.
@@ -69,6 +71,7 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         archiveVersion = nil; archiveAvailability = nil; reviewVersion = nil; loop = nil; model = nil; host = nil
         unsupported = []; together = []; togetherCount = nil; requestedByName = nil; requestedByAvatar = nil
         originThreadPreview = nil; originThreadRootMessageID = nil; latestCollabMessage = nil; latestAgentText = nil
+        miniApp = nil
     }
 
     init?(_ item: NSDictionary) {
@@ -103,6 +106,7 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         originThreadRootMessageID = item.trimmed("originThreadRootMessageId") ?? item.trimmed("origin_thread_root_message_id")
         latestCollabMessage = CollabLatestMessage(item.object("latestCollabMessage") ?? item.object("latest_collab_message"))
         latestAgentText = item.trimmed("latestAgentText") ?? item.trimmed("latest_agent_text")
+        miniApp = TaskMiniApp(item.object("miniApp") ?? item.object("mini_app"))
         listBucket = bucket
     }
 
@@ -128,7 +132,7 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         archiveAvailability = item.object("archive_availability").map {
             ArchiveAvailability(allowed: $0.bool("allowed"), reason: $0.string("reason"))
         }
-        reviewVersion = nil
+        reviewVersion = item.int("review_version") ?? item.int("reviewVersion")
         loop = TaskLoop(item.object("loop"))
         model = TaskModelSummary(item.object("model"))
         host = nil
@@ -141,6 +145,27 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         originThreadRootMessageID = item.trimmed("origin_thread_root_message_id") ?? item.trimmed("originThreadRootMessageId")
         latestCollabMessage = CollabLatestMessage(item.object("latest_collab_message") ?? item.object("latestCollabMessage"))
         latestAgentText = item.trimmed("latest_agent_text") ?? item.trimmed("latestAgentText")
+        miniApp = TaskMiniApp(item.object("mini_app") ?? item.object("miniApp"))
+    }
+}
+
+/// The Comma App a build Task creates or updates, projected onto its summary.
+struct TaskMiniApp: Equatable, Sendable {
+    let appID: String
+    let name: String
+    let latestVersion: Int
+
+    init(appID: String, name: String, latestVersion: Int) {
+        self.appID = appID
+        self.name = name
+        self.latestVersion = latestVersion
+    }
+
+    init?(_ dict: NSDictionary?) {
+        guard let dict, let appID = dict.trimmed("appId") ?? dict.trimmed("app_id") else { return nil }
+        self.appID = appID
+        name = dict.trimmed("name") ?? ""
+        latestVersion = dict.int("latestVersion") ?? dict.int("latest_version") ?? 0
     }
 }
 

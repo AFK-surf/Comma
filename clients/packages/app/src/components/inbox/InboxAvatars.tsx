@@ -5,10 +5,12 @@ import { commaProductMarkPathData } from "@comma/config";
 import { cx } from "@comma/ui/components/utils";
 import type { TaskStatusBucket } from "@comma/i18n";
 import type { ReactNode } from "react";
-import type { InboxItemBadgeTone } from "@comma/ui/components/inbox-item";
+import type {
+  InboxItemBadgeShape,
+  InboxItemBadgeTone,
+} from "@comma/ui/components/inbox-item";
 import {
   ArchiveFilledIcon,
-  BubbleAlertFilledIcon,
   CircleCheckFilledIcon,
   CircleXFilledIcon,
   InfinityFilledIcon,
@@ -16,6 +18,7 @@ import {
   LinearBrandIcon,
   SlackBrandIcon,
   TelegramBrandIcon,
+  ToastWarningIcon,
   WechatBrandIcon,
 } from "@comma/ui/components/icons";
 import {
@@ -146,23 +149,37 @@ function OriginMark({ origin }: { origin: InboxOrigin | undefined }) {
   }
 }
 
-/** A Task's status as an Inbox badge: the status's filled glyph and its colour. */
+/** A Task's status as an Inbox badge: the status's filled glyph and its colour; what waits for the reader, a round "!". */
 export function inboxStatusBadge(bucket: TaskStatusBucket): {
   badge: ReactNode;
   badgeTone: InboxItemBadgeTone;
+  badgeShape?: InboxItemBadgeShape;
 } {
   switch (bucket) {
     case "in_progress":
       return {
         badge: <LoaderFilledIcon className="comma-task-status-spin" />,
         badgeTone: "gray",
+        badgeShape: "bare",
       };
     case "needs_review":
-      return { badge: <BubbleAlertFilledIcon />, badgeTone: "warning" };
+      return {
+        badge: <ToastWarningIcon />,
+        badgeTone: "warning",
+        badgeShape: "round",
+      };
     case "done":
-      return { badge: <CircleCheckFilledIcon />, badgeTone: "success" };
+      return {
+        badge: <CircleCheckFilledIcon />,
+        badgeTone: "success",
+        badgeShape: "round",
+      };
     case "cancelled":
-      return { badge: <CircleXFilledIcon />, badgeTone: "error" };
+      return {
+        badge: <CircleXFilledIcon />,
+        badgeTone: "error",
+        badgeShape: "round",
+      };
     case "loops":
       return { badge: <InfinityFilledIcon />, badgeTone: "brand" };
     case "archived":

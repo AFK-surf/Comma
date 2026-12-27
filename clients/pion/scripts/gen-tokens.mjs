@@ -216,6 +216,7 @@ for (const [name, set] of Object.entries(layout)) {
   if (!name.endsWith("Layout")) continue;
   scalars(name.replace(/Layout$/, ""), set, name);
 }
+scalars("shell_ink", layout.shellInk, "shellInk (%)");
 
 // effects
 doc("One layer of a CSS box-shadow (px; `color` 0xRRGGBBAA). `blur` is CSS's blur radius (a Gaussian of σ = blur/2).");

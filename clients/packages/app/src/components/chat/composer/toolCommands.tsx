@@ -2,9 +2,14 @@ import type { ReactNode } from "react";
 import type { useCommaMessages } from "@comma/i18n/react";
 import {
   ListChecksIcon,
+  SquareGridCircleIcon,
   WindowAppIcon,
   WindowCursorIcon,
 } from "@comma/ui/components/icons";
+
+export const NEW_APP_COMMAND_SKILL_ID = "mini-app-builder";
+export const NEW_APP_COMMAND_LABEL = "New app";
+export const NEW_APP_COMMAND_DRAFT = `/${NEW_APP_COMMAND_SKILL_ID} `;
 
 export interface ToolCommand {
   skillId: string;
@@ -36,6 +41,12 @@ export const toolCommands: readonly ToolCommand[] = [
     label: "New task",
     icon: <ListChecksIcon className="size-4!" />,
     describe: (messages) => messages.chat_command_new_task(),
+  },
+  {
+    skillId: NEW_APP_COMMAND_SKILL_ID,
+    label: NEW_APP_COMMAND_LABEL,
+    icon: <SquareGridCircleIcon className="size-4!" />,
+    describe: (messages) => messages.chat_command_new_app(),
   },
 ];
 

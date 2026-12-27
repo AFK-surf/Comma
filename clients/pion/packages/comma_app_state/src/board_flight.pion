@@ -132,8 +132,9 @@ fn AppModel::fail_board_flight(self : AppModel, board_id : String, media_key? : 
   }
 }
 
-// The card of the chat's picture `media_key` is on its board, there already or just put: it is brought into view, drawn
-// from that picture till the board has read its own asset, and where that picture goes if it is on its way.
+// The card of the chat's picture `media_key` is on its board, there already or just put: it is brought into view
+// (if outside the safe viewport), drawn from that picture till the board has read its own asset, and where that
+// picture goes if it is on its way.
 fn AppModel::board_media_here(self : AppModel, board_id : String, node_id : String, media_key : String) -> Unit {
   let slot = self.board_slot(board_id)
   let n = match slot.engine.find_node(node_id) {

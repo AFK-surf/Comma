@@ -355,6 +355,7 @@ defmodule SalixAgent.ToolDisclosure do
       |> Enum.filter(&SalixAgent.PluginPolicy.allowed_tool?(ctx, &1["name"]))
       |> Enum.filter(&SalixAgent.RecommendationPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.GuestPolicy.allowed_disclosure?(ctx, &1))
+      |> Enum.filter(&SalixAgent.HomeSpacesPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.CollaborationPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.PrivacyCftPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.CrossSwarmAskPolicy.allowed_disclosure?(ctx, &1))
@@ -367,6 +368,7 @@ defmodule SalixAgent.ToolDisclosure do
         &WorkspacePolicy.allowed_tool?(workspace_grants, &1["__workspace_capability__"])
       )
       |> Enum.map(&SalixAgent.Tools.GroupSearch.describe(&1, ctx))
+      |> Enum.map(&SalixAgent.Tools.DynamicUI.describe(&1, normalize_role(role), ctx))
       |> reject_for_sandboxes(role, ctx)
       |> Enum.with_index()
       |> Enum.map(fn {candidate, index} -> Map.put(candidate, "__order__", index) end)
@@ -624,9 +626,6 @@ defmodule SalixAgent.ToolDisclosure do
         "input_schema" => schema,
         "manual" =>
           case name do
-            "ui.create" ->
-              SalixAgent.Tools.DynamicUI.manual()
-
             "meeting.preparation.publish_report" ->
               SalixAgent.Tools.MeetingPreparation.manual(name)
 
@@ -649,7 +648,6 @@ defmodule SalixAgent.ToolDisclosure do
 
   defp candidate_to_disclosure(candidate, role, runtime_kind, visibility) do
     normalized_role = normalize_role(role)
-    candidate = adapt_candidate_for_role(candidate, normalized_role)
     name = candidate["name"]
 
     %{
@@ -674,18 +672,6 @@ defmodule SalixAgent.ToolDisclosure do
     |> maybe_put_safety(candidate["safety"])
     |> maybe_mark_router_only(candidate, role)
   end
-
-  defp adapt_candidate_for_role(%{"name" => "ui.create"} = candidate, "router") do
-    schema = SalixAgent.Tools.DynamicUI.router_schema()
-
-    candidate
-    |> Map.put("summary", SalixAgent.Tools.DynamicUI.router_summary())
-    |> Map.put("manual", SalixAgent.Tools.DynamicUI.router_manual())
-    |> Map.put("input_schema", schema)
-    |> Map.put("examples", Tools.help_examples("ui.create", schema))
-  end
-
-  defp adapt_candidate_for_role(candidate, _role), do: candidate
 
   # A Router delegates to Workers, so it must know which of its tools a Worker
   # lacks. The mark comes from the same role metadata that removes the tool
@@ -1047,6 +1033,8 @@ defmodule SalixAgent.ToolDisclosure do
   defp default_visibility(_candidate, _role, true), do: @hidden
 
   defp default_visibility(%{"name" => "ui.create"}, "router", false), do: @summary
+
+  defp default_visibility(%{"name" => "home." <> _}, "router", false), do: @summary
 
   defp default_visibility(%{"name" => name}, "router", false)
        when name in @router_summary_im_tools,

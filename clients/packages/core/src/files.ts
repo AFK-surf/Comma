@@ -41,7 +41,11 @@ import type { FileBytes, FileRange } from "./contract.ts";
 type FileRequest =
   | { method: "GET"; path: string }
   | { method: "POST"; path: string; body: unknown };
-import { collaborationTaskPath, conversationBasePath } from "./collaborations.ts";
+import {
+  collaborationTaskPath,
+  conversationBasePath,
+  isCollaboratorWhiteboardUpload,
+} from "./collaborations.ts";
 import type { Ctx } from "./ctx.ts";
 import { header, MEDIA_TOO_LARGE_ERROR } from "./host.ts";
 import { ACTIVE_WORKSPACE_META } from "./workspaces.ts";
@@ -871,6 +875,21 @@ export function fileRequest(
                 // A Task together's file, read from its own folder by its host or a member.
                 method: "GET" as const,
                 path: `${collaborationTaskPath({ groupId: source.group, conversationId: taskId })}/files?${new URLSearchParams({ path: source.path })}`,
+              };
+            }
+            if (
+              source.task &&
+              source.path.startsWith("/uploads/") &&
+              ctx &&
+              isCollaboratorWhiteboardUpload(
+                ctx,
+                { groupId: source.group, conversationId: source.task },
+                activeWorkspaceId
+              )
+            ) {
+              return {
+                method: "GET" as const,
+                path: `${collaborationTaskPath({ groupId: source.group, conversationId: source.task })}${route`/whiteboard/uploads/${source.path.slice("/uploads/".length)}`}`,
               };
             }
             return isGroupImagePreviewPath(source.path)

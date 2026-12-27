@@ -2152,64 +2152,53 @@ fn Bridge::record_task_refs(self : Bridge, group : String, rows : Array[comma_co
   for row in rows {
     match row {
       comma_core::ChatRow::Message(msg) => {
-        for p in msg.content {
-          match p {
-            comma_protocol::ContentPart::Other("conversation_ref", block) => {
-              if block.get_bool("unavailable").unwrap_or(false) || block.get_str("kind").unwrap_or("agent_task") != "agent_task" {
-                continue
+        for block in msg.conversation_refs() {
+          let cid = comma_protocol::task_ref_id(block, summary=true)
+          if cid == "" { continue }
+          let explicit = block.get_str("group_id").unwrap_or("").trim().to_string()
+          add(if explicit == "" { group } else { explicit }, cid)
+          let title = block.get_str("title").unwrap_or("").trim().to_string()
+          let status = block.get_str("status").unwrap_or("")
+          let updated_ms = match block.get_i64("updated_at") {
+            Some(ts) => if ts < 100000000000L { ts * 1000L } else { ts }
+            None => 0L
+          }
+          let candidate = comma_app_state::TaskItem::{
+            id: cid,
+            title,
+            state: task_ref_state_of(status),
+            assignee: "",
+            priority: 0,
+            updated_ms,
+            report: "",
+          }
+          let should_update = match self.task_ref_snapshots.get(cid) {
+            None => true
+            Some(prev) =>
+              if candidate == prev || (prev.title != "" && candidate.title == "") {
+                false
+              } else if candidate.updated_ms > prev.updated_ms {
+                true
+              } else if prev.title == "" && candidate.title != "" {
+                true
+              } else {
+                false
               }
-              match block.get_str("conversation_id") {
-                Some(cid) if cid != "" => {
-                  let explicit = block.get_str("group_id").unwrap_or("").trim().to_string()
-                  add(if explicit == "" { group } else { explicit }, cid)
-                  let title = block.get_str("title").unwrap_or("").trim().to_string()
-                  let status = block.get_str("status").unwrap_or("")
-                  let updated_ms = match block.get_i64("updated_at") {
-                    Some(ts) => if ts < 100000000000L { ts * 1000L } else { ts }
-                    None => 0L
-                  }
-                  let candidate = comma_app_state::TaskItem::{
-                    id: cid,
-                    title,
-                    state: task_ref_state_of(status),
-                    assignee: "",
-                    priority: 0,
-                    updated_ms,
-                    report: "",
-                  }
-                  let should_update = match self.task_ref_snapshots.get(cid) {
-                    None => true
-                    Some(prev) =>
-                      if candidate == prev || (prev.title != "" && candidate.title == "") {
-                        false
-                      } else if candidate.updated_ms > prev.updated_ms {
-                        true
-                      } else if prev.title == "" && candidate.title != "" {
-                        true
-                      } else {
-                        false
-                      }
-                  }
-                  // (the newest of its messages says when it changed and what it did)
-                  let activity = block.get_str("activity_status").unwrap_or("")
-                  let news = match self.task_refs.said.get(cid) {
-                    Some((at, did)) => updated_ms > at || (updated_ms == at && did == "" && activity != "")
-                    None => true
-                  }
-                  if news {
-                    self.task_refs.said.set(cid, (updated_ms, activity))
-                    facts_changed = true
-                  }
-                  if should_update {
-                    self.task_ref_snapshots.set(cid, candidate)
-                    self.task_ref_archived.set(cid, task_ref_ended(status))
-                    changed = true
-                  }
-                }
-                _ => ()
-              }
-            }
-            _ => ()
+          }
+          // (the newest of its messages says when it changed and what it did)
+          let activity = block.get_str("activity_status").unwrap_or("")
+          let news = match self.task_refs.said.get(cid) {
+            Some((at, did)) => updated_ms > at || (updated_ms == at && did == "" && activity != "")
+            None => true
+          }
+          if news {
+            self.task_refs.said.set(cid, (updated_ms, activity))
+            facts_changed = true
+          }
+          if should_update {
+            self.task_ref_snapshots.set(cid, candidate)
+            self.task_ref_archived.set(cid, task_ref_ended(status))
+            changed = true
           }
         }
       }

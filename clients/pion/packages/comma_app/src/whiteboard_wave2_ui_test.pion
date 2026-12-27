@@ -1,0 +1,293 @@
+// Wave 2 UI tests for comma_app:
+// - Task Properties `whiteboard_section` (plain-text silence, Apply N -> Applying -> Open Whiteboard, read-only convergence)
+// - Chat image & video context menus in Task & Router Chat ("home") with deterministic target task navigation
+// - Whiteboard canvas card context menu (Figma selection semantics, all 6 states, boundary disabled, read-only convergence) & layer shortcuts
+
+import "comma_app_state"
+import "comma_board"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn w2_right_click_labels(t : ui::Tester, x : Double, y : Double) -> Array[String] {
+  t.right_click(x, y)
+  t.run_shown(300.0)
+  let out : Array[String] = []
+  for n in t.all(view::Role::MenuItem) {
+    out.push(n.label)
+  }
+  out
+}
+
+test "Wave 2 UI: Task Properties whiteboard_section renders Apply N -> Applying -> Open Whiteboard and converges in read-only / plain-text tasks" {
+  let (m, cmds) = wb_test_model()
+  let task_id = "t-w2-prop"
+  m.tasks.set([
+    comma_app_state::TaskItem::{ id: task_id, title: "Design Hero", state: comma_app_state::TaskState::InProgress, assignee: "p-lin", priority: 2, updated_ms: 1000L, report: "" },
+  ])
+  m.threads.set([(task_id, [
+    said_msg("u1", "Make two hero renders"),
+    agent_msg("a1", "Done!"),
+  ])])
+  m.route.set(comma_app_state::Route::Chat(task_id))
+  m.right_sidebar_open.set(true)
+
+  // 1) Plain-text task (no generated media, no board nodes): zero whiteboard noise in Properties
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      task_details_sections(root, Frame::{ layer, model: m }, task_id, signals::signal(false))
+    },
+    w=320.0,
+    h=720.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_open")) is None, "plain-text task hides Open Whiteboard")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply_count", args=[("count", "1")])) is None, "plain-text task hides Apply button")
+
+  // 2) Add 2 agent-generated media items (1 image + 1 video) -> shows "Apply 2 to whiteboard"
+  ctc_fed(m, comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "a1", index: 0, name: "hero.png", mime: "image/png", kind: "image", path: "", size: 100L, local: false, hosted: false },
+    comma_app_state::ChatFile::{ message: "a1", index: 1, name: "motion.mp4", mime: "video/mp4", kind: "video", path: "", size: 200L, local: false, hosted: false },
+  ]))
+  t.run_shown(200.0)
+  let apply_label = msg("whiteboard_apply_count", args=[("count", "2")])
+  debug_assert(t.query(view::Role::Button, label=apply_label) is Some(_), "Properties shows Apply 2 to whiteboard")
+
+  // 3) Pre-mark board Loaded and click Apply 2 -> transitions to "Applying to whiteboard…", then "Open Whiteboard" once pins complete
+  let bid = comma_app_state::default_conversation_board_id(task_id)
+  let slot = m.board_slot(bid, title="Whiteboard", conversation_id=task_id)
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  cmds.clear()
+  let _ = m.apply_task_media_to_whiteboard(task_id, 2000L, default_title=msg("whiteboard_default_title"))
+  t.run_shown(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_applying")) is Some(_), "Properties shows Applying to whiteboard… while in-flight")
+
+  // Complete both pins
+  let mut idx = 0
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::PinBoardFile(pk, _, _, _) => {
+        idx += 1
+        let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+          op: "wb_pin",
+          task: "",
+          key: pk,
+          ok: true,
+          status: 200,
+          code: "",
+          words: "",
+          says: [("path", "/uploads/aaaaaaaaaaaaaaaaaaaa0" + idx.to_string() + "-item.png"), ("name", "item.png")],
+        })))))
+      }
+      _ => ()
+    }
+  }
+  t.run_shown(200.0)
+  debug_assert(slot.engine.doc.nodes.length() == 2, "both items applied to board")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_open")) is Some(_), "Properties converges to Open Whiteboard once all media applied")
+
+  // 4) Read-only ended collab task: with nodes still shows Open Whiteboard; without nodes hides section completely
+  slot.collab.conn_state = comma_board::CollabConnState::ReadOnlyEnded
+  slot.bump_collab()
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_open")) is Some(_), "read-only board with nodes still shows Open Whiteboard")
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: [] }
+  slot.bump_chrome()
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_open")) is None, "read-only board with 0 nodes hides whiteboard section")
+  debug_assert(t.query(view::Role::Button, label=apply_label) is None, "read-only board never shows disabled Apply button")
+  t.dispose()
+}
+
+test "Wave 2 UI: Router Chat image context menu shows Open in Whiteboard when linked to a Task and navigates + pins from home" {
+  let png = png_of(6, 4, fn(_x : Int, _y : Int) { 0x3366CC })
+  let (m, cmds) = wb_test_model()
+  let target_task = "t-router-linked"
+  m.tasks.set([
+    comma_app_state::TaskItem::{ id: target_task, title: "Linked Task", state: comma_app_state::TaskState::InProgress, assignee: "p-lin", priority: 2, updated_ms: 1000L, report: "" },
+  ])
+  m.chat.set([
+    comma_app_state::Message::{ id: "hm-1", from: "Comma", at_ms: 100L, parts: [comma_app_state::Part::TaskCard(target_task), comma_app_state::Part::Markdown("Here is the render")] },
+  ])
+  ctc_fed(m, comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "hm-1", index: 0, name: "router-render.png", mime: "image/png", kind: "image", path: "", size: 1024L, local: false, hosted: false },
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:hm-1:0", comma_app_state::MediaState::MediaHere(png, "image/png")))
+  let t = page(m)
+  t.run_shown(500.0)
+
+  let items = cmn_right_in(t, rect_of_button(t, "router-render.png"))
+  debug_assert(items == cmn_picture_menu(whiteboard=true), "Router Chat image linked to Task shows Open in Whiteboard: \{items}")
+  // Click "Open in Whiteboard" -> navigates to Route::Chat(target_task) and opens its whiteboard
+  cmds.clear()
+  let bid = comma_app_state::default_conversation_board_id(target_task)
+  let slot = m.board_slot(bid, title="Whiteboard", conversation_id=target_task)
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  t.click(view::Role::MenuItem, label=msg("image_context_add_to_whiteboard"))
+  t.run_shown(250.0)
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Chat(target_task), "navigated to linked target Task")
+  let mut saw_pin = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::PinBoardFile(_, _, msg_id, idx) if msg_id == "hm-1" && idx == 0 => saw_pin = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_pin, "dispatched PinBoardFile for Router Chat attachment")
+  t.dispose()
+}
+
+test "Wave 2 UI: canvas card context menu (Figma selection, writable/video/multi/running/failed/read-only) and layer ordering shortcuts" {
+  let (m, _) = wb_test_model()
+  let bid = "wb_w2_ctx"
+  let slot = m.board_slot(bid, title="Ctx Board", conversation_id="t_ctx")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let img_a = comma_board::BoardNode::new_image("a", "A.png", 60.0, 80.0, 140.0, 100.0, 140, 100, 1, comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-a.png" }, 1000L)
+  let img_b = comma_board::BoardNode::new_image("b", "B.png", 260.0, 80.0, 140.0, 100.0, 140, 100, 2, comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-b.png" }, 1000L)
+  let vid_c = comma_board::BoardNode::new_video("c", "C.mp4", 460.0, 80.0, 140.0, 100.0, 1280, 720, 3, comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/cccccccccccccccccccccc-c.mp4", mime_type: "video/mp4" }, comma_board::BoardVideoMeta::new(5000), 1000L)
+  let run_d = comma_board::BoardNode::{
+    ..comma_board::BoardNode::new_image("d", "Running", 60.0, 240.0, 140.0, 100.0, 140, 100, 4, comma_board::BoardAsset::empty(), 1000L),
+    pending_task: Some(comma_board::PendingTask::{ task_id: "pt_run", action: "upscale", status: "running", prompt: None, error: None }),
+  }
+  let fail_e = comma_board::BoardNode::{
+    ..comma_board::BoardNode::new_image("e", "Failed", 260.0, 240.0, 140.0, 100.0, 140, 100, 5, comma_board::BoardAsset::empty(), 1000L),
+    lineage: comma_board::BoardLineage::{ parent_node_id: Some("a"), source_task_id: Some("t_ctx"), action: Some("upscale"), prompt: None },
+    pending_task: Some(comma_board::PendingTask::{ task_id: "pt_fail", action: "upscale", status: "failed", prompt: None, error: Some("err") }),
+  }
+  let _ = slot.engine.add_nodes_batch([img_a, img_b, vid_c, run_d, fail_e], select=false, 1000L)
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, camera: comma_board::BoardCamera::{ x: 0.0, y: 0.0, zoom: 1.0 } }
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, bid, w=760.0, h=520.0)
+  t.run_for(250.0)
+
+  // 1) Right-click unselected image A -> Figma rule: selects A alone and opens full writable single-image menu
+  let menu_a = w2_right_click_labels(t, 120.0, 130.0)
+  debug_assert(slot.engine.selected == ["a"], "right-clicking unselected card selects it alone")
+  debug_assert(menu_a.contains(msg("whiteboard_quick_edit")), "single image has Quick edit")
+  debug_assert(menu_a.contains(msg("whiteboard_remove_bg")), "single image has Remove BG")
+  debug_assert(menu_a.contains(msg("whiteboard_upscale")), "single image has HD Upscale")
+  debug_assert(menu_a.contains(msg("whiteboard_split_layers")), "single image has Split layers")
+  debug_assert(menu_a.contains(msg("whiteboard_crop")), "single image has Crop")
+  debug_assert(menu_a.contains(msg("whiteboard_bring_to_front")), "single image has Bring to front")
+  debug_assert(menu_a.contains(msg("whiteboard_send_to_back")), "single image has Send to back")
+  debug_assert(menu_a.contains(msg("drive_preview_copy_image")), "single image has Copy")
+  debug_assert(menu_a.contains(msg("whiteboard_download")), "single image has Download")
+  debug_assert(menu_a.contains(msg("whiteboard_duplicate_node")), "single image has Duplicate")
+  debug_assert(menu_a.contains(msg("whiteboard_delete_node")), "single image has Delete")
+  cmn_shut(t)
+
+  // 2) Right-click single video C -> selects C alone and shows video menu
+  let menu_v = w2_right_click_labels(t, 520.0, 130.0)
+  debug_assert(slot.engine.selected == ["c"], "right-clicking video selects C")
+  debug_assert(menu_v.contains(msg("whiteboard_video_trim")), "single video has Trim")
+  debug_assert(menu_v.contains(msg("whiteboard_video_extract_frame")), "single video has Extract frame")
+  debug_assert(menu_v.contains(msg("whiteboard_send_to_back")), "single video has Send to back")
+  debug_assert(!menu_v.contains(msg("whiteboard_quick_edit")), "video menu omits image Quick edit")
+  cmn_shut(t)
+
+  // 3) Right-click running placeholder D -> Delete only; failed card E -> Retry + Delete
+  let menu_run = w2_right_click_labels(t, 120.0, 290.0)
+  debug_assert(menu_run == [msg("whiteboard_delete_node")], "running card menu has Delete only")
+  cmn_shut(t)
+  let menu_fail = w2_right_click_labels(t, 320.0, 290.0)
+  debug_assert(menu_fail == [msg("whiteboard_retry"), msg("whiteboard_delete_node")], "failed card menu has Retry + Delete")
+  cmn_shut(t)
+
+  // 4) Multi-select [a, b] then right-click b -> preserves multi-selection and shows multi-select menu
+  slot.engine.selected = ["a", "b"]
+  slot.bump_chrome()
+  t.run_for(60.0)
+  let menu_multi = w2_right_click_labels(t, 320.0, 130.0)
+  debug_assert(slot.engine.selected == ["a", "b"], "right-clicking inside multi-selection preserves selection")
+  debug_assert(menu_multi.contains(msg("whiteboard_send_to_chat")), "multi-select has Send to Chat")
+  debug_assert(menu_multi.contains(msg("whiteboard_bring_to_front")), "multi-select has layer order")
+  debug_assert(menu_multi.contains(msg("whiteboard_duplicate_node")), "multi-select has Duplicate")
+  debug_assert(menu_multi.contains(msg("whiteboard_delete_node")), "multi-select has Delete")
+  debug_assert(!menu_multi.contains(msg("whiteboard_crop")), "multi-select omits single-node Crop")
+  cmn_shut(t)
+
+  // 5) Keyboard shortcuts on focused canvas: `]` brings A to front, `[` sends A to back, `⌘]` brings A forward, `⌘[` sends A backward
+  slot.engine.selected = []
+  slot.bump_chrome()
+  t.run_for(60.0)
+  t.tap(120.0, 130.0)
+  t.run_for(60.0)
+  debug_assert(slot.engine.selected == ["a"], "clicking A selects & focuses canvas")
+  t.key(ui::key_of_char(']'))
+  t.run_for(60.0)
+  debug_assert(slot.engine.find_node("a").unwrap_or(img_a).z_index == 5, "`]` brings A to front (z=5)")
+  t.key(ui::key_of_char('['))
+  t.run_for(60.0)
+  debug_assert(slot.engine.find_node("a").unwrap_or(img_a).z_index == 1, "`[` sends A to back (z=1)")
+  t.key(ui::key_of_char(']'), mods=ui::mod_cmd)
+  t.run_for(60.0)
+  debug_assert(slot.engine.find_node("a").unwrap_or(img_a).z_index == 2, "`⌘]` brings A forward 1 layer (z=2)")
+  t.key(ui::key_of_char('['), mods=ui::mod_cmd)
+  t.run_for(60.0)
+  debug_assert(slot.engine.find_node("a").unwrap_or(img_a).z_index == 1, "`⌘[` sends A backward 1 layer (z=1)")
+
+  // 6) Read-only mode: single image menu converges to Copy + Download ONLY, shortcuts are no-ops
+  slot.collab.conn_state = comma_board::CollabConnState::ReadOnlyEnded
+  slot.bump_collab()
+  t.run_for(60.0)
+  let menu_ro = w2_right_click_labels(t, 120.0, 130.0)
+  debug_assert(menu_ro == [msg("drive_preview_copy_image"), msg("whiteboard_download")], "read-only single image shows Copy + Download only")
+  cmn_shut(t)
+  t.key(ui::key_of_char(']'))
+  t.run_for(60.0)
+  debug_assert(slot.engine.find_node("a").unwrap_or(img_a).z_index == 1, "read-only ignores `]` reorder shortcut")
+
+  t.dispose()
+}
+
+test "Wave 2 UI: chat video context menu includes Open in Whiteboard in both Task and linked Router Chat" {
+  // 1) Task inline video
+  let (m, _fx, t) = task_with([agent_msg("vm1", "Rendered clip.")])
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("whiteboardEnabled", "true"))))
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("vm1", 0, "demo.mp4")]))
+  t.run_for(400.0)
+  let pid = w45_video(t)
+  t.set_player(pid, duration=12000.0, natural=(1280.0, 720.0), playing=false)
+  t.run_for(200.0)
+  let r = t.get(view::Role::Group, label="demo.mp4").rect
+  let menu_task = cmn_right_in(t, (r.0, r.1, r.2, r.3 * 0.6))
+  debug_assert(menu_task.contains(msg("image_context_add_to_whiteboard")), "Task video menu includes Open in Whiteboard: \{menu_task}")
+  cmn_shut(t)
+  t.dispose()
+
+  // 2) Router Chat ("home") inline video linked to a Task -> includes Open in Whiteboard and navigates to Task
+  let (mh, cmds_h) = wb_test_model()
+  let target_task = "t-router-vid"
+  mh.tasks.set([
+    comma_app_state::TaskItem::{ id: target_task, title: "Video Task", state: comma_app_state::TaskState::InProgress, assignee: "p-lin", priority: 2, updated_ms: 1000L, report: "" },
+  ])
+  mh.chat.set([
+    comma_app_state::Message::{ id: "hvm-1", from: "Comma", at_ms: 100L, parts: [comma_app_state::Part::TaskCard(target_task), comma_app_state::Part::Markdown("Video ready")] },
+  ])
+  ui::sizes_across_known([("", 8)])
+  ctc_fed(mh, comma_app_state::MoreFeed::ChatFiles([pip_file("hvm-1", 0, "router-clip.mp4")]))
+  let th = page(mh)
+  th.run_for(400.0)
+  let hpid = w45_video(th)
+  th.set_player(hpid, duration=8000.0, natural=(1280.0, 720.0), playing=false)
+  th.run_for(200.0)
+  let hr = th.get(view::Role::Group, label="router-clip.mp4").rect
+  let menu_home = cmn_right_in(th, (hr.0, hr.1, hr.2, hr.3 * 0.6))
+  debug_assert(menu_home.contains(msg("image_context_add_to_whiteboard")), "Router Chat linked video menu includes Open in Whiteboard: \{menu_home}")
+  let hbid = comma_app_state::default_conversation_board_id(target_task)
+  let hslot = mh.board_slot(hbid, title="Whiteboard", conversation_id=target_task)
+  hslot.load_state = comma_app_state::BoardLoadState::Loaded
+  cmds_h.clear()
+  th.click(view::Role::MenuItem, label=msg("image_context_add_to_whiteboard"))
+  th.run_shown(250.0)
+  debug_assert(signals::untracked(fn() { mh.route.get() }) == comma_app_state::Route::Chat(target_task), "Router video Open in Whiteboard navigates to target Task")
+  th.dispose()
+}

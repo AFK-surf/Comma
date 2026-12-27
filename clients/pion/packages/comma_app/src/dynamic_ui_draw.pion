@@ -1,0 +1,853 @@
+// What a generated widget draws of its numbers: a gauge, a bar of progress and a chart as a small drawing
+// (DeclarativeUiView.tsx `DeclarativeGauge`, `DeclarativeProgress`, `DeclarativeMicroChart`), and the measures all of a
+// view's figures are set by (viewTree.ts: `microChart`, `gaugePath`, `figureSize`, `segmentShares`).
+
+// --- Measures ------------------------------------------------------------------------------------------------------
+
+///|
+/// A chart's number as it is read: thousands apart (viewTree.ts `formatFigure`).
+pub fn duv_format_figure(d : Double) -> String {
+  let s = duv_format_double(d)
+  let (sign, rest) = if s.starts_with("-") { ("-", s.slice(1, s.length()).to_string()) } else { ("", s) }
+  let dot = rest.index_of(".")
+  let whole = if dot < 0 { rest } else { rest.slice(0, dot).to_string() }
+  for i in 0..<whole.length() {
+    let c = whole.code_unit_at(i).to_int()
+    if c < 48 || c > 57 { return s }
+  }
+  let b = StringBuilder::new()
+  b.write_string(sign)
+  for i in 0..<whole.length() {
+    if i > 0 && (whole.length() - i) % 3 == 0 { b.write_string(",") }
+    b.write_string(whole.slice(i, i + 1).to_string())
+  }
+  if dot >= 0 { b.write_string(rest.slice(dot, rest.length()).to_string()) }
+  b.to_string()
+}
+
+///|
+/// A unit that is a currency's sign, which stands before its figure: `$`, `¥`, `US$` (viewTree.ts `isCurrencySign`).
+/// The sign, or "" for any other unit.
+pub fn duv_currency_sign(unit : String) -> String {
+  let t = unit.trim()
+  for sign in ["$", "€", "£", "¥", "₩", "₹"] {
+    if t.ends_with(sign) {
+      let k = t.length() - sign.length()
+      if k > 3 { return "" }
+      for i in 0..<k {
+        let c = t.code_unit_at(i).to_int()
+        if c < 65 || c > 90 { return "" }
+      }
+      return t
+    }
+  }
+  ""
+}
+
+///|
+/// About how wide `s` is, in ems of the text face (viewTree.ts `textEms`).
+pub fn duv_text_ems(s : String) -> Double {
+  let mut sum = 0.0
+  let mut i = 0
+  while i < s.length() {
+    let (cp, step) = duv_utf8_at(s, i)
+    let ch = s.slice(i, i + step).to_string()
+    sum += if cp >= 0x1100 { 1.0 } else if " .,:;'|!°ilj".contains(ch) { 0.3 } else if ch == "%" { 0.85 } else { 0.62 }
+    i += step
+  }
+  sum
+}
+
+// (a figure's types, the largest first: `text-title-1`, `text-display-sm`, `text-title-2`, `text-title-3`, `text-md`)
+fn duv_figure_roles() -> Array[comma_tokens::TypeRole] {
+  let tight = comma_tokens::type_title2.tracking
+  [
+    comma_tokens::type_title1,
+    comma_tokens::TypeRole::{ ..comma_tokens::type_scale_display_sm, tracking: tight },
+    comma_tokens::type_title2,
+    comma_tokens::TypeRole::{ ..comma_tokens::type_title3, tracking: tight },
+    comma_tokens::TypeRole::{ ..comma_tokens::type_regular, tracking: tight },
+  ]
+}
+
+fn duv_figure_role(size : Double) -> comma_tokens::TypeRole {
+  let roles = duv_figure_roles()
+  for r in roles {
+    if r.size <= size { return r }
+  }
+  roles[roles.length() - 1]
+}
+
+///|
+/// The largest type, up to `most`, a figure and its unit take one line of `room` in (viewTree.ts `figureSize`).
+pub fn duv_figure_size(value : String, unit : String, room : Double, most : Double) -> Double {
+  let ems = duv_text_ems(value) + (if unit == "" { 0.0 } else { duv_text_ems(unit) * 0.6 + 0.15 })
+  for r in duv_figure_roles() {
+    if r.size <= most && r.size * ems <= room { return r.size }
+  }
+  comma_tokens::type_regular.size
+}
+
+// (the width a view's body is laid out for: viewTree.ts `VIEW_ROOM`)
+fn duv_view_room(size : ViewSize) -> Double {
+  match size {
+    ViewSize::Regular => comma_ui::tw(30.5)
+    ViewSize::Large => comma_ui::tw(72.0)
+    ViewSize::Expanded => comma_ui::tw(100.0)
+    ViewSize::Chat => comma_ui::tw(90.0)
+  }
+}
+
+///|
+/// A unit that stands on its figure (`12°`, `80%`), or "" for one said beside the title (viewTree.ts `tightUnit`).
+pub fn duv_tight_unit(unit : String) -> String {
+  let t = unit.trim()
+  if t == "%" || t == "°" || t == "°C" || t == "°F" { t } else { "" }
+}
+
+///|
+/// A metric's figure as it reads (DeclarativeUiView.tsx `figureWords`): its currency's sign in front of the digits,
+/// large numbers with thousands apart, a percent sign on them, and its other unit on its own. Words with no digit (N/A, —)
+/// take no sign, and a sign already there is not set twice.
+pub fn duv_figure_words(node : json::Json, st : Array[(String, DuvVal)]) -> (String, String) {
+  let unit = match node.get_str("unit") {
+    Some(u) => duv_interpolate(u, st)
+    None => ""
+  }
+  let sign = duv_currency_sign(unit)
+  let value = match node.get("value") {
+    Some(json::Json::Str(s)) => duv_interpolate(s, st)
+    v => {
+      let d = duv_json_to_num(v)
+      let grouped = sign != "" || d.abs() >= 10000.0 || d.abs() >= 1000.0 && unit != "" && unit != "年"
+      if v is Some(_) && grouped { duv_format_figure(d) } else { duv_format_json_scalar(v) }
+    }
+  }
+  let mut i = 0
+  while i < value.length() && !(value.code_unit_at(i).to_int() >= 48 && value.code_unit_at(i).to_int() <= 57) {
+    i += 1
+  }
+  let figure = i < value.length()
+  if unit.trim() == "%" {
+    return (if figure && !value.trim().ends_with("%") { value + "%" } else { value }, "")
+  }
+  if sign == "" {
+    return (value, unit)
+  }
+  let mut signed = false
+  for mark in ["$", "€", "£", "¥", "₩", "₹"] { if value.contains(mark) { signed = true } }
+  if !figure || signed {
+    return (value, "")
+  }
+  (value.slice(0, i).to_string() + sign + value.slice(i, value.length()).to_string(), "")
+}
+
+// (a value an author writes as a number or an `{expr}` over the state)
+fn duv_live_num(v : Option[json::Json], st : Array[(String, DuvVal)]) -> Double {
+  match v {
+    Some(json::Json::Str(s)) => {
+      let t = s.trim()
+      let inner = if t.starts_with("{") && t.ends_with("}") { t.slice(1, t.length() - 1).to_string() } else { t }
+      duv_eval_num(inner, st).unwrap_or(0.0)
+    }
+    _ => duv_json_to_num(v)
+  }
+}
+
+// --- Hues ----------------------------------------------------------------------------------------------------------
+
+// (a tone where it is drawn: the accent is the region's own colour in a themed one, a Space's)
+fn duv_tone_in(tone : Option[String], cx : DuvCx) -> Option[String] {
+  if cx.themed && tone == Some("brand") { Some("themed") } else { tone }
+}
+
+// (the accent where it is drawn)
+fn duv_accent_in(cx : DuvCx) -> Int64 {
+  if cx.themed { duv_themed_accent() } else { duv_accent() }
+}
+
+// (the tone a drawing takes: its own, the region's around it, or none for the ink)
+fn duv_hue(tone : Option[String], cx : DuvCx) -> Option[String] {
+  match tone {
+    Some("neutral") => None
+    None => if cx.themed { Some("themed") } else { None }
+    _ => duv_tone_in(tone, cx)
+  }
+}
+
+// (`SVG_INK`: a drawing's full colour)
+fn duv_hue_ink(hue : Option[String]) -> Int64 {
+  match hue {
+    Some(_) => duv_tone_fill(hue)
+    None => duv_ink(0.86)
+  }
+}
+
+// (what a drawing fills stands in: its colour thinned, or faint ink)
+fn duv_hue_track(hue : Option[String]) -> Int64 {
+  match hue {
+    Some(_) => comma_ui::alpha(duv_hue_ink(hue), 0.18)
+    None => duv_ink(0.08)
+  }
+}
+
+// (`hueInks`: one hue from full to faint, for shares and series told apart by depth)
+fn duv_hue_depth(hue : Option[String], i : Int) -> Int64 {
+  comma_ui::alpha(duv_hue_ink(hue), [1.0, 0.55, 0.32, 0.18][i % 4])
+}
+
+// (the point that matters: the drawing's own colour, or the accent on an ink one)
+fn duv_hue_point(hue : Option[String], cx : DuvCx) -> Int64 {
+  match hue {
+    Some(_) => duv_hue_ink(hue)
+    None => duv_accent_in(cx)
+  }
+}
+
+// (one quiet line over a figure or a drawing, `text-micro font-medium tracking-wide uppercase text-tertiary`)
+fn duv_label_node(parent : view::View, words : () -> String, max_lines~ : Int = 1) -> view::View {
+  let role = comma_tokens::TypeRole::{ ..comma_tokens::type_micro, tracking: 0.025 }
+  words_node(parent, fn() { utf16::to_upper(words()) }, role, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, wrap=true, max_lines~)
+}
+
+// (a drawing `w` by `h` over the top left corner of `r`, with room round it for a halo or a ring past its edge)
+fn duv_sketch(r : view::View, w : Double, h : Double, shapes : () -> String) -> Unit {
+  let bleed = comma_tokens::space_xs
+  let (fw, fh) = (w + bleed * 2.0, h + bleed * 2.0)
+  r.box(fn(pv : view::View) -> Unit {
+    let _ = pv.over(view::Live::Is(true), edges=(Some(-bleed), Some(-bleed), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(fw))).height(view::Live::Is(Some(fh)))
+    let doc = fn() {
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"\{duv_format_double(-bleed)} \{duv_format_double(-bleed)} \{duv_format_double(fw)} \{duv_format_double(fh)}\" fill=\"none\">" + shapes() + "</svg>"
+    }
+    let _ = ui_svg::svg_node(pv, view::Live::By(doc), width=fw, height=fh, fit=ui_svg::SvgFit::Fill)
+  })
+}
+
+fn duv_f(d : Double) -> String {
+  duv_format_double((d * 100.0).round() / 100.0)
+}
+
+// --- Gauge ---------------------------------------------------------------------------------------------------------
+
+///|
+/// A gauge's curve in a square of `d` with a stroke of `w`: a ring open at its foot (270°) or, `arc`, a half round,
+/// from the start to `share` of the way, with its end point (viewTree.ts `gaugePath`).
+pub fn duv_gauge_path(arc : Bool, d : Double, w : Double, share : Double) -> (String, (Double, Double)) {
+  let (start, sweep) = if arc { (180.0, 180.0) } else { (135.0, 270.0) }
+  let r = (d - w) / 2.0
+  let point = fn(deg : Double) -> (Double, Double) {
+    let a = deg * 3.141592653589793 / 180.0
+    (d / 2.0 + r * dmath::cos(a), d / 2.0 + r * dmath::sin(a))
+  }
+  let to = start + sweep * duv_clamp(share, 0.0, 1.0)
+  let (a, b) = (point(start), point(to))
+  ("M\{duv_f(a.0)} \{duv_f(a.1)} A\{duv_f(r)} \{duv_f(r)} 0 " + (if to - start > 180.0 { "1" } else { "0" }) + " 1 \{duv_f(b.0)} \{duv_f(b.1)}", b)
+}
+
+///|
+/// How tall a gauge's drawing is: a ring's square less the room under its tips, or with the scale's ends in a line of
+/// their own clear of those tips (viewDraw.ts `gaugeTall`).
+fn duv_gauge_tall(arc : Bool, d : Double, w : Double, ends : Bool) -> Double {
+  if arc { return d / 2.0 + w / 2.0 }
+  let (_, tip) = duv_gauge_path(false, d, w, 1.0)
+  let tips = (tip.1 + w / 2.0).ceil()
+  if ends { duv_max(d, tips + comma_tokens::type_micro.line) } else { tips }
+}
+
+///|
+/// A value on a curved scale in `parent` (DeclarativeUiView.tsx DeclarativeGauge): a ring open at its foot, or a half
+/// round, filled from its start with a light point at the value; the figure in it, a quiet line under that and the
+/// scale's ends at its tips.
+fn duv_gauge_node(parent : view::View, node : json::Json, state : signals::Signal[Array[(String, DuvVal)]], cx : DuvCx) -> Unit {
+  let tile = cx.size.is_tile()
+  let arc = node.get_str("style") == Some("arc")
+  // (in a sub-card or a grid of three it is a small one)
+  let dense = cx.cap is Some(_) && cx.room < comma_ui::tw(30.0)
+  let ends : Array[String] = []
+  match node.get("ends") {
+    Some(json::Json::Array(xs)) => { for x in xs { match x { json::Json::Str(t) => ends.push(t); _ => () } } }
+    _ => ()
+  }
+  let has_ends = ends.length() == 2
+  // (a tile's ring with its ends is as tall as one without: 92 and their line)
+  let ring = if tile { if has_ends { 23.0 } else { 24.0 } } else { 32.0 }
+  let d = comma_ui::tw(if dense { if arc { 20.0 } else { 16.0 } } else if arc { if tile { 30.0 } else { 40.0 } } else { ring })
+  let w = if d >= comma_ui::tw(32.0) { comma_ui::tw(3.0) } else if d > comma_ui::tw(20.0) { comma_ui::tw(2.5) } else { comma_ui::tw(1.75) }
+  let hue = duv_hue(node.get_str("tone"), cx)
+  let lo = duv_num_field(node, "min", 0.0)
+  let hi = duv_num_field(node, "max", 100.0)
+  let share = fn() -> Double {
+    if hi > lo { duv_clamp((duv_live_num(node.get("value"), state.get()) - lo) / (hi - lo), 0.0, 1.0) } else { 0.0 }
+  }
+  let value = fn() -> String {
+    match node.get_str("valueText") {
+      Some(v) => duv_interpolate(v, state.get())
+      None => (share() * 100.0).round().to_int().to_string() + "%"
+    }
+  }
+  let label = node.get_str("label")
+  let (track, _) = duv_gauge_path(arc, d, w, 1.0)
+  let tall = duv_gauge_tall(arc, d, w, has_ends)
+  let quiet = fn() { comma_ui::colors().text_tertiary }
+  let end_words = fn(v : view::View, i : Int) { let _ = duv_figure_node(v, fn() { duv_interpolate(ends[i], state.get()) }, comma_tokens::type_micro, quiet) }
+  parent.box(fn(g : view::View) -> Unit {
+    let _ = g.min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+    g.box(fn(r : view::View) -> Unit {
+      let _ = r.shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(d))).height(view::Live::Is(Some(tall)))
+      duv_sketch(r, d, tall, fn() {
+        let at = share()
+        let (filled, end) = duv_gauge_path(arc, d, w, at)
+        let round = " stroke-width=\"" + duv_f(w) + "\" stroke-linecap=\"round\"/>"
+        "<path d=\"" + track + "\"" + duv_svg_paint("stroke", duv_hue_track(hue)) + round +
+        (if at > 0.0 { "<path d=\"" + filled + "\"" + duv_svg_paint("stroke", duv_hue_ink(hue)) + round } else { "" }) +
+        "<circle cx=\"" + duv_f(end.0) + "\" cy=\"" + duv_f(end.1) + "\" r=\"" + duv_f(w * 0.28) + "\"" + duv_svg_paint("fill", if at > 0.0 { duv_card_ground() } else { duv_hue_ink(hue) }) + "/>"
+      })
+      r.box(fn(mid : view::View) -> Unit {
+        let _ = mid.over(view::Live::Is(true), edges=(Some(0.0), if arc { None } else { Some(0.0) }, Some(0.0), if arc { Some(0.0) } else { None })).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        if !arc {
+          let _ = mid.height(view::Live::Is(Some(d))).lies_along(view::Live::Is(view::Lies::Middle))
+        }
+        // (its figure smaller the longer it is)
+        let step = fn() -> Double {
+          let long = duv_display_width(value())
+          if d <= comma_ui::tw(20.0) { comma_tokens::type_small.size } else if long > 7 { comma_tokens::type_regular.size } else if long > 4 { comma_tokens::type_title3.size } else { comma_tokens::type_title2.size }
+        }
+        mid.switch_by(step, fn(slot : view::View, size : Double) -> Unit {
+          let role = if size < comma_tokens::type_regular.size { comma_tokens::type_small } else { duv_figure_role(size) }
+          let _ = slot.lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = duv_figure_node(slot, value, role, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+        })
+        match label {
+          Some(l) if !arc && !dense =>
+            mid.box(fn(under : view::View) -> Unit {
+              let _ = under.max_width(view::Live::Is(Some(d - w * 3.5)))
+              let _ = words_node(under, fn() { duv_interpolate(l, state.get()) }, comma_tokens::type_micro, quiet, wrap=true, max_lines=1)
+            })
+          _ => ()
+        }
+      })
+      if has_ends && !arc {
+        r.box(fn(foot : view::View) -> Unit {
+          // (`px-[8%]`)
+          let _ = foot.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).padding(view::Live::Is((d * 0.08, 0.0, d * 0.08, 0.0)))
+          end_words(foot, 0)
+          end_words(foot, 1)
+        })
+      }
+    })
+    if arc && (has_ends || label is Some(_)) || dense && label is Some(_) {
+      g.box(fn(foot : view::View) -> Unit {
+        let _ = foot.row(view::Live::Is(true)).lines_up_baseline(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_xs)).width(view::Live::Is(Some(d)))
+        if has_ends && arc { end_words(foot, 0) }
+        foot.box(fn(mid : view::View) -> Unit {
+          let _ = mid.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = words_node(mid, fn() { match label { Some(l) => duv_interpolate(l, state.get()); None => "" } }, comma_tokens::type_micro, quiet, wrap=true, max_lines=1)
+        })
+        if has_ends && arc { end_words(foot, 1) }
+      })
+    }
+  })
+}
+
+// --- Progress ------------------------------------------------------------------------------------------------------
+
+///|
+/// The shares of a bar in segments, and what is left of `most`, from 0 to 1 (viewTree.ts `segmentShares`).
+pub fn duv_segment_shares(values : Array[Double], most : Double) -> (Array[Double], Double) {
+  let held : Array[Double] = []
+  for v in values { held.push(duv_max(v, 0.0)) }
+  let sum = duv_sum(held)
+  let whole = duv_max(sum, most)
+  if whole <= 0.0 {
+    return (held, 1.0)
+  }
+  let out : Array[Double] = []
+  for v in held { out.push(v / whole) }
+  (out, (whole - sum) / whole)
+}
+
+///|
+/// How far along something is, in one bar (DeclarativeUiView.tsx DeclarativeProgress): filled, in equal pieces
+/// (`steps`), or shared out with a key (`segments`).
+fn duv_progress_node(parent : view::View, node : json::Json, state : signals::Signal[Array[(String, DuvVal)]], cx : DuvCx) -> Unit {
+  let tile = cx.size.is_tile()
+  let label = node.get_str("label")
+  let value_text = node.get_str("valueText")
+  // (under way is no warning, which the accent along a bar would read as)
+  let hue = duv_hue(match node.get_str("tone") { Some("brand") if !cx.themed => Some("neutral"); t => t }, cx)
+  let segments = match node.get("segments") {
+    Some(json::Json::Array(xs)) => xs
+    _ => []
+  }
+  let steps = match node.get_i64("steps") {
+    Some(n) if n >= 2L && n <= 12L => n.to_int()
+    _ => 0
+  }
+  let given = duv_num_field(node, "max", 0.0)
+  let most = if given > 0.0 { given } else { 100.0 }
+  let share = fn() -> Double { duv_clamp(duv_live_num(node.get("value"), state.get()), 0.0, most) / most }
+  let plain = segments.length() == 0 && steps == 0
+  let bar = fn(at : view::View, high : Double, ink : () -> Int64, corner : Double) {
+    at.box(fn(b : view::View) -> Unit {
+      let _ = b.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(high))).radius(view::Live::Is(corner)).ground(view::Live::By(ink))
+    })
+  }
+  // (a share of `at`'s width filled, the rest of it empty)
+  let filled = fn(at : view::View, high : Double, part : () -> Double) {
+    at.switch_by(part, fn(inner : view::View, p : Double) -> Unit {
+      let _ = inner.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).height(view::Live::Is(Some(high)))
+      if p > 0.0 {
+        inner.box(fn(b : view::View) -> Unit {
+          let _ = b.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(p)).height(view::Live::Is(Some(high))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { duv_hue_ink(hue) }))
+        })
+      }
+      if p < 1.0 {
+        inner.box(fn(b : view::View) -> Unit { let _ = b.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0 - p)) })
+      }
+    })
+  }
+  parent.box(fn(p : view::View) -> Unit {
+    let _ = p.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_sm))
+    if label is Some(_) || value_text is Some(_) || plain && !tile {
+      p.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = words_node(head, fn() { match label { Some(l) => duv_interpolate(l, state.get()); None => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=1)
+        if value_text is Some(_) || segments.length() == 0 {
+          let _ = duv_figure_node(
+            head,
+            fn() {
+              match value_text {
+                Some(vt) => duv_interpolate(vt, state.get())
+                None => (share() * 100.0).round().to_int().to_string() + "%"
+              }
+            },
+            comma_tokens::type_small,
+            fn() { comma_ui::colors().text_primary },
+            weight=comma_tokens::weight_medium,
+          )
+        }
+      })
+    }
+    if segments.length() > 0 {
+      let values : Array[Double] = []
+      for s in segments { values.push(duv_num_field(s, "value", 0.0)) }
+      let (shares, rest) = duv_segment_shares(values, given)
+      let ink_of = fn(i : Int) -> Int64 {
+        match segments[i].get_str("tone") {
+          Some("neutral") => duv_hue_ink(None)
+          Some(t) => duv_hue_ink(duv_tone_in(Some(t), cx))
+          None => duv_hue_depth(hue, i)
+        }
+      }
+      // (`h-2.5 gap-xxs overflow-hidden rounded-full`, each `rounded-xxs`)
+      let high = comma_ui::tw(2.5)
+      p.box(fn(track : view::View) -> Unit {
+        let _ = track.row(view::Live::Is(true)).height(view::Live::Is(Some(high))).gap(view::Live::Is(comma_tokens::space_xxs)).radius(view::Live::Is(comma_tokens::radius_full)).clips(view::Live::Is(true))
+        for i, s in shares {
+          if s > 0.0 {
+            track.box(fn(b : view::View) -> Unit {
+              let _ = b.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(s)).min_width(view::Live::Is(Some(comma_tokens::space_xs))).height(view::Live::Is(Some(high))).radius(view::Live::Is(comma_tokens::radius_xxs)).ground(view::Live::By(fn() { ink_of(i) }))
+            })
+          }
+        }
+        if rest > 0.0 {
+          track.box(fn(b : view::View) -> Unit {
+            let _ = b.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(rest)).height(view::Live::Is(Some(high))).radius(view::Live::Is(comma_tokens::radius_xxs)).ground(view::Live::By(fn() { duv_hue_track(hue) }))
+          })
+        }
+      })
+      p.box(fn(key : view::View) -> Unit {
+        let _ = key.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
+        for i, s in segments {
+          key.box(fn(item : view::View) -> Unit {
+            let _ = item.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            duv_key_dot(item, fn() { ink_of(i) })
+            let name = s.get_str("label").unwrap_or("")
+            let _ = words_node(item, fn() { duv_interpolate(name, state.get()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+            let _ = duv_figure_node(
+              item,
+              fn() {
+                match s.get_str("valueText") {
+                  Some(t) => duv_interpolate(t, state.get())
+                  None => duv_format_figure(values[i])
+                }
+              },
+              comma_tokens::type_mini,
+              fn() { comma_ui::colors().text_primary },
+              weight=comma_tokens::weight_medium,
+            )
+          })
+        }
+      })
+    } else if steps > 0 {
+      let high = comma_ui::tw(2.0)
+      p.box(fn(line : view::View) -> Unit {
+        let _ = line.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+        for i in 0..<steps {
+          line.box(fn(track : view::View) -> Unit {
+            let _ = track.row(view::Live::Is(true)).basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).height(view::Live::Is(Some(high))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { duv_hue_track(hue) }))
+            filled(track, high, fn() { duv_clamp(share() * steps.to_double() - i.to_double(), 0.0, 1.0) })
+          })
+        }
+      })
+    } else {
+      let high = comma_ui::tw(if tile { 2.0 } else { 1.0 })
+      p.box(fn(track : view::View) -> Unit {
+        let _ = track.row(view::Live::Is(true)).height(view::Live::Is(Some(high))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if tile { duv_hue_track(hue) } else { comma_ui::colors().bg_quaternary } }))
+        filled(track, high, share)
+      })
+    }
+  })
+}
+
+// (a key's dot, `size-1.5 rounded-full`)
+fn duv_key_dot(parent : view::View, ink : () -> Int64) -> Unit {
+  parent.box(fn(dot : view::View) -> Unit {
+    let _ = dot.shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(comma_ui::tw(1.5)))).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(ink))
+  })
+}
+
+// --- Charts as small drawings --------------------------------------------------------------------------------------
+
+///|
+/// A chart's labels and its series, each with its name; a chart of one row of `values` is one unnamed series.
+fn duv_chart_data(node : json::Json) -> (Array[String], Array[(String, Array[Double])]) {
+  let labels : Array[String] = []
+  match node.get("labels") {
+    Some(json::Json::Array(xs)) => { for x in xs { labels.push(match x { json::Json::Str(t) => t; _ => duv_format_json_scalar(Some(x)) }) } }
+    _ => ()
+  }
+  let nums = fn(from : Option[json::Json]) -> Array[Double] {
+    let out : Array[Double] = []
+    match from {
+      Some(json::Json::Array(vs)) => { for i, v in vs { if i < labels.length() { out.push(duv_json_to_num(Some(v))) } } }
+      _ => ()
+    }
+    out
+  }
+  let series : Array[(String, Array[Double])] = []
+  match node.get("series") {
+    Some(json::Json::Array(ss)) => { for s in ss { series.push((s.get_str("name").unwrap_or(""), nums(s.get("values")))) } }
+    _ => if node.get("values") is Some(json::Json::Array(_)) { series.push(("", nums(node.get("values")))) }
+  }
+  (labels, series)
+}
+
+///|
+/// Whether a chart is a small drawing, its shape alone: in a tile, and wherever it asks for what only one draws
+/// (viewTree.ts `isMicroChart`).
+pub fn duv_is_micro_chart(node : json::Json, size : ViewSize) -> Bool {
+  size.is_tile() || node.get_str("chart") == Some("dots") || node.get("from") is Some(_) || node.get("max") is Some(_) || node.get("highlight") is Some(_)
+}
+
+///|
+/// What a small chart draws (viewTree.ts `microChart`): every series' values from 0 to 1 up the plot, where each bar
+/// starts, the marked point (-1 for none), and whether all of its labels fit the room under it.
+pub struct DuvMicro {
+  pub series : Array[Array[Double]]
+  pub starts : Option[Array[Double]]
+  pub mark : Int
+  pub every : Bool
+}
+
+///|
+/// The drawing of `node`'s chart at `size` in `within` points across: see `DuvMicro`.
+pub fn duv_micro_chart(node : json::Json, size : ViewSize, within : Double) -> DuvMicro {
+  let (labels, data) = duv_chart_data(node)
+  let n = labels.length()
+  let from : Option[Array[Double]] = match node.get("from") {
+    Some(json::Json::Array(xs)) => {
+      let out : Array[Double] = []
+      for i, x in xs { if i < n { out.push(duv_json_to_num(Some(x))) } }
+      Some(out)
+    }
+    _ => None
+  }
+  let line = node.get_str("chart") == Some("line")
+  let bars = node.get_str("chart") == Some("bar")
+  let flat : Array[Double] = []
+  for s in data { for v in s.1 { flat.push(v) } }
+  let any = flat.length() > 0
+  let mut least = if any { flat[0] } else { 0.0 }
+  let mut most = least
+  for v in flat {
+    if v < least { least = v }
+    if v > most { most = v }
+  }
+  match from {
+    Some(xs) => { for v in xs { if v < least { least = v } } }
+    None => ()
+  }
+  let top = match node.get("max") {
+    Some(_) => duv_max(most, duv_num_field(node, "max", most))
+    None => most
+  }
+  // (a line shows its shape; bars and dots stand on nought unless they say where they start)
+  let lo = if line || from is Some(_) { least } else if least < 0.0 { least } else { 0.0 }
+  let span = if !any || top == lo { 0.0 } else { top - lo }
+  let at = fn(v : Double) -> Double { if span == 0.0 { if line { 0.5 } else { 0.0 } } else { duv_clamp((v - lo) / span, 0.0, 1.0) } }
+  let each = fn(xs : Array[Double]) -> Array[Double] {
+    let out : Array[Double] = []
+    for v in xs { out.push(at(v)) }
+    out
+  }
+  let first = if data.length() > 0 { data[0].1 } else { [] }
+  let mut mark = -1
+  match node.get_str("highlight") {
+    Some(name) => { for i, l in labels { if l == name { mark = i } } }
+    None => ()
+  }
+  if mark < 0 {
+    if line {
+      mark = first.length() - 1
+    } else if bars && data.length() == 1 && from is None && node.get("max") is None {
+      for i, v in first { if mark < 0 || v > first[mark] { mark = i } }
+    }
+  }
+  if mark >= first.length() { mark = -1 }
+  // (the room its labels have at each size, in points: viewTree.ts `MICRO_ROOM`)
+  let most_room = match size {
+    ViewSize::Regular => comma_ui::tw(29.0)
+    ViewSize::Large => comma_ui::tw(60.0)
+    _ => comma_ui::tw(80.0)
+  }
+  let room = if within < most_room { within } else { most_room }
+  let mut wide = 0.0
+  for l in labels {
+    wide += comma_tokens::space_xs
+    let mut i = 0
+    while i < l.length() {
+      let (cp, step) = duv_utf8_at(l, i)
+      wide += if cp >= 0x1100 { comma_tokens::type_micro.size } else { comma_ui::tw(1.625) }
+      i += step
+    }
+  }
+  let series : Array[Array[Double]] = []
+  for s in data { series.push(each(s.1)) }
+  let starts = match from {
+    Some(xs) => Some(each(xs))
+    // (a bar under nought hangs from it)
+    None =>
+      if !line && lo < 0.0 {
+        let out : Array[Double] = []
+        for _ in 0..<n { out.push(at(0.0)) }
+        Some(out)
+      } else {
+        None
+      }
+  }
+  DuvMicro::{ series, starts, mark, every: wide <= room && !line }
+}
+
+///|
+/// How many rows a chart of `n` dots stands in (viewTree.ts `dotRows`).
+pub fn duv_dot_rows(n : Int) -> Int {
+  if n <= 10 { 1 } else if n <= 20 { 2 } else if n <= 42 { 3 } else { 4 }
+}
+
+///|
+/// A chart as a small drawing, its shape alone (DeclarativeUiView.tsx DeclarativeMicroChart): a smooth line that
+/// gathers toward its marked point, slim pill bars with one in full colour, or a dot per value.
+fn duv_micro_chart_node(parent : view::View, node : json::Json, state : signals::Signal[Array[(String, DuvVal)]], cx : DuvCx) -> Unit {
+  let (labels, data) = duv_chart_data(node)
+  let n = labels.length()
+  if n == 0 || data.length() == 0 || data[0].1.length() == 0 {
+    return
+  }
+  let kind = node.get_str("chart").unwrap_or("bar")
+  let micro = duv_micro_chart(node, cx.size, cx.room)
+  let mark = micro.mark
+  let hue = duv_hue(node.get_str("tone"), cx)
+  let regular = cx.size is ViewSize::Regular
+  let ink_of = fn(i : Int) -> Int64 {
+    if hue is Some(_) { duv_hue_depth(hue, i) } else if i == 0 { duv_hue_ink(None) } else { duv_series_ink(i, cx) }
+  }
+  let rows = duv_dot_rows(n)
+  let cols = (n + rows - 1) / rows
+  let gap = comma_tokens::space_xs
+  let fills = regular && kind != "dots"
+  // (a dot's column, and the dot in it, `max-w-3`, `max-w-5` for one row, `max-w-3.5` else)
+  let across = fn(w : Double) -> Double { (w - gap * (cols - 1).to_double()) / cols.to_double() }
+  let dot = fn(w : Double) -> Double {
+    let most = comma_ui::tw(if regular { 3.0 } else if rows == 1 { 5.0 } else { 3.5 })
+    if across(w) < most { across(w) } else { most }
+  }
+  let draw = fn(r : view::View, w : Double, h : Double) {
+    let nd = n.to_double()
+    if kind == "dots" {
+      let (cell, d) = (across(w), dot(w))
+      duv_sketch(r, w, h, fn() {
+        let b = StringBuilder::new()
+        for i, v in micro.series[0] {
+          let x = (i % cols).to_double() * (cell + gap) + cell / 2.0
+          let y = (i / cols).to_double() * (d + gap) + d / 2.0
+          let full = duv_hue_ink(hue)
+          let ink = if v > 0.0 { comma_ui::alpha(full, 0.35 + 0.65 * v) } else if hue is Some(_) { comma_ui::alpha(full, 0.16) } else { duv_ink(0.08) }
+          let at = "<circle cx=\"" + duv_f(x) + "\" cy=\"" + duv_f(y) + "\" r=\""
+          b.write_string(at + duv_f(d / 2.0) + "\"" + duv_svg_paint("fill", ink) + "/>")
+          if i == mark {
+            // (`outline-[1.5px] outline-offset-2`)
+            b.write_string(at + duv_f(d / 2.0 + 2.75) + "\"" + duv_svg_paint("stroke", duv_hue_point(hue, cx)) + " stroke-width=\"1.5\"/>")
+          }
+        }
+        b.to_string()
+      })
+    } else if kind == "line" {
+      // (`inset-x-1.5 inset-y-2.25`)
+      let (px, py) = (comma_ui::tw(1.5), comma_ui::tw(2.25))
+      let at_x = fn(i : Int) -> Double { if n == 1 { w / 2.0 } else { px + i.to_double() / (nd - 1.0) * (w - px * 2.0) } }
+      let at_y = fn(v : Double) -> Double { py + (1.0 - v) * (h - py * 2.0) }
+      duv_sketch(r, w, h, fn() {
+        let b = StringBuilder::new()
+        let ink = duv_hue_ink(hue)
+        let hex = duv_svg_hex(ink)
+        let solid = (ink & 0xFFL).to_double() / 255.0
+        let stop = fn(at : Double, share : Double) { "<stop offset=\"" + duv_f(at) + "\" stop-color=\"" + hex + "\" stop-opacity=\"" + duv_f(share * solid) + "\"/>" }
+        let here = if n == 1 { 1.0 } else { mark.to_double() / (nd - 1.0) }
+        b.write_string("<defs><linearGradient id=\"line\" gradientUnits=\"userSpaceOnUse\" x1=\"" + duv_f(px) + "\" y1=\"0\" x2=\"" + duv_f(w - px) + "\" y2=\"0\">" + stop(0.0, 0.3) + stop(here, 1.0) + (if mark < n - 1 { stop(here, 0.3) } else { "" }) + "</linearGradient>")
+        b.write_string("<linearGradient id=\"wash\" gradientUnits=\"userSpaceOnUse\" x1=\"0\" y1=\"" + duv_f(py) + "\" x2=\"0\" y2=\"" + duv_f(h) + "\">" + stop(0.0, 0.16) + stop(1.0, 0.0) + "</linearGradient></defs>")
+        for k in 0..<micro.series.length() {
+          let si = micro.series.length() - 1 - k
+          let pts : Array[(Double, Double)] = []
+          for i, v in micro.series[si] { pts.push((at_x(i), at_y(v))) }
+          let path = duv_monotone_path(pts)
+          if si == 0 && pts.length() > 1 {
+            b.write_string("<path d=\"" + path + " L" + duv_f(pts[pts.length() - 1].0) + " " + duv_f(h) + " L" + duv_f(pts[0].0) + " " + duv_f(h) + " Z\" fill=\"url(#wash)\"/>")
+          }
+          b.write_string("<path d=\"" + path + "\"" + (if si == 0 { " stroke=\"url(#line)\" stroke-width=\"2.25\"" } else { duv_svg_paint("stroke", ink_of(si)) + " stroke-width=\"1.5\"" }) + " stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+        }
+        if mark >= 0 {
+          let (x, y) = (at_x(mark), at_y(micro.series[0][mark]))
+          if mark < n - 1 {
+            b.write_string("<line x1=\"" + duv_f(x) + "\" y1=\"" + duv_f(y) + "\" x2=\"" + duv_f(x) + "\" y2=\"" + duv_f(h) + "\"" + duv_svg_paint("stroke", duv_ink(0.2)) + " stroke-width=\"1\" stroke-dasharray=\"2 2\"/>")
+          }
+          let point = duv_hue_point(hue, cx)
+          let at = "<circle cx=\"" + duv_f(x) + "\" cy=\"" + duv_f(y) + "\" r=\""
+          b.write_string(at + duv_f(duv_halo_r) + "\"" + duv_svg_paint("fill", comma_ui::alpha(point, 0.18)) + "/>")
+          // (`inset-[0.25rem] ring-2`)
+          b.write_string(at + "7\"" + duv_svg_paint("fill", duv_card_ground()) + "/>" + at + "5\"" + duv_svg_paint("fill", point) + "/>")
+        }
+        b.to_string()
+      })
+    } else {
+      let slot = w / nd
+      let count = micro.series.length().to_double()
+      let most = comma_ui::tw(if n <= 4 { 6.0 } else { 2.5 })
+      let bw = duv_clamp(slot * 0.64 / count, 0.0, most)
+      let whole = bw * count + comma_tokens::space_xxs * (count - 1.0)
+      let track = node.get("max") is Some(_)
+      duv_sketch(r, w, h, fn() {
+        let b = StringBuilder::new()
+        let pill = fn(x : Double, y : Double, high : Double, ink : Int64) {
+          let rx = (if bw < high { bw } else { high }) / 2.0
+          b.write_string("<rect x=\"" + duv_f(x) + "\" y=\"" + duv_f(y) + "\" width=\"" + duv_f(bw) + "\" height=\"" + duv_f(high) + "\" rx=\"" + duv_f(rx) + "\"" + duv_svg_paint("fill", ink) + "/>")
+        }
+        for i in 0..<n {
+          for si, values in micro.series {
+            let x = slot * (i.to_double() + 0.5) - whole / 2.0 + si.to_double() * (bw + comma_tokens::space_xxs)
+            let a = match micro.starts { Some(s) if i < s.length() => s[i]; _ => 0.0 }
+            let v = if i < values.length() { values[i] } else { 0.0 }
+            if track { pill(x, 0.0, h, if hue is Some(_) { comma_ui::alpha(duv_hue_ink(hue), 0.14) } else { duv_ink(0.06) }) }
+            let high = duv_max((v - a).abs() * h, comma_tokens::space_xs)
+            let foot = (if a < v { a } else { v }) * h
+            pill(x, h - foot - high, high, if mark >= 0 && i != mark { if hue is Some(_) { comma_ui::alpha(duv_hue_ink(hue), 0.3) } else { duv_ink(0.16) } } else { ink_of(si) })
+          }
+        }
+        b.to_string()
+      })
+    }
+  }
+  // (drawn again at each size its room comes to; over the room, so it never sets it)
+  let placed = fn(r : view::View, size : () -> (Double, Double)) {
+    r.box(fn(held : view::View) -> Unit {
+      let _ = held.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+      held.switch_by(size, fn(slot : view::View, at : (Double, Double)) -> Unit { draw(slot, at.0, at.1) })
+    })
+  }
+  let title = node.get_str("title")
+  let unit = node.get_str("unit")
+  parent.box(fn(fig : view::View) -> Unit {
+    let _ = fig.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(gap))
+    if fills {
+      // (`min-h-9 flex-1`)
+      let _ = fig.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(comma_ui::tw(9.0))))
+    }
+    // (no value is written here, so a unit alone would say nothing)
+    if title is Some(_) {
+      fig.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+        let quiet = fn() { comma_ui::colors().text_tertiary }
+        let _ = words_node(head, fn() { match title { Some(t) => duv_interpolate(t, state.get()); None => "" } }, comma_tokens::type_mini, quiet, wrap=true, max_lines=1)
+        match unit {
+          Some(u) => { let _ = words_node(head, fn() { u }, comma_tokens::type_mini, quiet) }
+          None => ()
+        }
+      })
+    }
+    fig.box(fn(holder : view::View) -> Unit {
+      let _ = holder.min_width(view::Live::Is(Some(0.0)))
+      if fills {
+        let _ = holder.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(comma_ui::tw(4.0))))
+        let _ = holder.by_room(fn(r : view::View, room : view::Room) {
+          let least = comma_ui::tw(4.0)
+          placed(r, fn() { (room.width(), duv_max(room.height().unwrap_or(least), least)) })
+        }).grow(view::Live::Is(1.0))
+      } else {
+        let _ = holder.by_room(fn(r : view::View, room : view::Room) {
+          let high = fn() -> Double {
+            if kind == "dots" {
+              dot(room.width()) * rows.to_double() + gap * (rows - 1).to_double()
+            } else {
+              comma_ui::tw(if cx.size.is_tile() { 14.0 } else { 20.0 })
+            }
+          }
+          let _ = r.height(view::Live::By(fn() { Some(high()) }))
+          placed(r, fn() { (room.width(), high()) })
+        })
+      }
+    })
+    let named = fn(at : view::View, i : Int) {
+      let hot = i == mark
+      let _ = duv_figure_node(at, fn() { labels[i] }, comma_tokens::type_micro, fn() { if hot { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, weight=if hot { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1)
+    }
+    fig.box(fn(foot : view::View) -> Unit {
+      let _ = foot.row(view::Live::Is(true))
+      if kind == "dots" {
+        // (`pt-xxs`: the marked dot's ring reaches past its row)
+        let _ = foot.padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+      }
+      if micro.every && (kind != "dots" || rows == 1) {
+        if kind == "dots" {
+          let _ = foot.gap(view::Live::Is(gap))
+        }
+        for i in 0..<n {
+          foot.box(fn(cell : view::View) -> Unit {
+            let _ = cell.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            named(cell, i)
+          })
+        }
+      } else {
+        let _ = foot.lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_md))
+        named(foot, 0)
+        if n > 1 { named(foot, n - 1) }
+      }
+    })
+    if data.length() > 1 {
+      duv_series_key(fig, data, ink_of)
+    }
+  })
+}
+
+// (the names of a chart's series, each after a dot in its ink)
+fn duv_series_key(parent : view::View, data : Array[(String, Array[Double])], ink_of : (Int) -> Int64) -> Unit {
+  parent.box(fn(key : view::View) -> Unit {
+    let _ = key.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).wraps(view::Live::Is(Some(comma_tokens::space_xs)))
+    for i, s in data {
+      key.box(fn(item : view::View) -> Unit {
+        let _ = item.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+        duv_key_dot(item, fn() { ink_of(i) })
+        let _ = words_node(item, fn() { s.0 }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+      })
+    }
+  })
+}

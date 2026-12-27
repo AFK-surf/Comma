@@ -5998,7 +5998,7 @@ defmodule SalixIM.Provider.Internal do
            |> put_delivery_filter(delivery_filter)
            |> put_mentions(mentions)
            |> put_task_request(conversation, reply_to_message_id)
-           |> put_home_source_message_ids(scope, conversation)
+           |> put_home_source_message_ids(scope, conversation, {reply_field, reply_to_message_id})
            |> put_voice_call_id(scope, conversation)
            |> put_egress_archive_broker(),
          {:ok, append_result} <-
@@ -6221,7 +6221,12 @@ defmodule SalixIM.Provider.Internal do
 
   defp put_task_request(attrs, _conversation, _reply_to_message_id), do: attrs
 
-  defp put_home_source_message_ids(attrs, scope, %{"kind" => kind, "conversation_id" => cid})
+  defp put_home_source_message_ids(
+         attrs,
+         scope,
+         %{"kind" => kind, "conversation_id" => cid},
+         reply_target
+       )
        when kind in ["", "user_chat"] do
     with {:ok, group} <- GroupDirectory.get_group(scope.group_id),
          {:ok, ^cid} <- SalixIM.ConversationIds.group_router(group),
@@ -6241,24 +6246,40 @@ defmodule SalixIM.Provider.Internal do
            |> Enum.filter(&(is_binary(&1) and &1 != "" and not MapSet.member?(passive, &1)))
            |> Enum.uniq(),
          [_ | _] = ids <- resolve_all_conversation_source_ids(sources, cid) do
-      explicit_sources =
-        ctx
-        |> tool_context_source_message_ids()
-        |> Enum.filter(&(is_binary(&1) and &1 != ""))
-        |> Enum.uniq()
+      explicit_reply_id =
+        case reply_target do
+          {"reply_to_message_id", target} when is_binary(target) and target != "" ->
+            if target in ids, do: target, else: nil
 
-      causal_sources =
-        if explicit_sources != [] do
-          explicit_sources
-        else
-          act
-          |> Enum.filter(&(is_binary(&1) and &1 != "" and not MapSet.member?(passive, &1)))
-          |> Enum.uniq()
+          _ ->
+            nil
         end
 
-      causal_ids = resolve_all_conversation_source_ids(causal_sources, cid)
+      final_ids = if explicit_reply_id, do: [explicit_reply_id], else: ids
 
-      attrs = put_message_metadata(attrs, "source_message_ids", ids)
+      {causal_sources, causal_ids} =
+        if explicit_reply_id do
+          {[explicit_reply_id], [explicit_reply_id]}
+        else
+          explicit_sources =
+            ctx
+            |> tool_context_source_message_ids()
+            |> Enum.filter(&(is_binary(&1) and &1 != ""))
+            |> Enum.uniq()
+
+          cs =
+            if explicit_sources != [] do
+              explicit_sources
+            else
+              act
+              |> Enum.filter(&(is_binary(&1) and &1 != "" and not MapSet.member?(passive, &1)))
+              |> Enum.uniq()
+            end
+
+          {cs, resolve_all_conversation_source_ids(cs, cid)}
+        end
+
+      attrs = put_message_metadata(attrs, "source_message_ids", final_ids)
 
       if causal_sources != [] and length(causal_ids) == length(causal_sources) do
         inherit_proactive_source_metadata(attrs, scope.group_id, cid, causal_ids)
@@ -6270,7 +6291,7 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
-  defp put_home_source_message_ids(attrs, _scope, _conversation), do: attrs
+  defp put_home_source_message_ids(attrs, _scope, _conversation, _reply_target), do: attrs
 
   defp inherit_proactive_source_metadata(attrs, group_id, conversation_id, ids) do
     pg_scope = SalixIM.ConversationPGStore.new(group_id, conversation_id)

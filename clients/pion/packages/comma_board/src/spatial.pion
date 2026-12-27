@@ -184,3 +184,49 @@ pub fn hit_corner_handle(rect : WorldRect, wx : Double, wy : Double, zoom : Doub
   }
   None
 }
+
+///|
+/// Whether a failed card's screen bounding box `(sw, sh)` is large enough to show
+/// its centered muted status label cleanly without crowding or clipping.
+pub fn failed_card_label_visible(sw : Double, sh : Double) -> Bool {
+  sw >= 56.0 && sh >= 28.0
+}
+
+///|
+/// Resolves which failed card IDs (if any) the whiteboard-local failed-generation toast
+/// should target (1:1 with Electron/Web):
+/// 1. `read_only || crop_active` -> `[]`
+/// 2. `selected_failed_ids` non-empty -> `[]` if comma-joined key equals `dismissed_selection_key`,
+///    otherwise a copy of `selected_failed_ids`.
+/// 3. Else if `live_failed_ids` non-empty -> a copy of `live_failed_ids`.
+/// 4. Else `[]`.
+pub fn failed_toast_targets(
+  read_only : Bool,
+  crop_active : Bool,
+  selected_failed_ids : Array[String],
+  live_failed_ids : Array[String],
+  dismissed_selection_key : String,
+) -> Array[String] {
+  if read_only || crop_active {
+    return []
+  }
+  if selected_failed_ids.length() > 0 {
+    let sel_key = selected_failed_ids.join(",")
+    if sel_key == dismissed_selection_key {
+      return []
+    }
+    let out : Array[String] = []
+    for id in selected_failed_ids {
+      out.push(id)
+    }
+    return out
+  }
+  if live_failed_ids.length() > 0 {
+    let out : Array[String] = []
+    for id in live_failed_ids {
+      out.push(id)
+    }
+    return out
+  }
+  []
+}

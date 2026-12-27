@@ -269,6 +269,7 @@ defmodule SalixAgent.Tools do
       SalixAgent.Tools.Media.defs() ++
       SalixAgent.Tools.Preview.defs() ++
       SalixAgent.Tools.DynamicUI.defs() ++
+      SalixAgent.Tools.HomeWidgets.defs() ++
       SalixAgent.Tools.Compute.defs() ++
       SalixAgent.Tools.Composio.defs() ++
       SalixAgent.Tools.ComposioTriggers.defs() ++

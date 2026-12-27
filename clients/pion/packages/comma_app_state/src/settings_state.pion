@@ -796,6 +796,7 @@ pub struct SettingsFeed {
   desktop_flags_ready : Bool
   proactivity_enabled : Bool
   point_to_ask_enabled : Bool
+  home_spaces_enabled : Bool
   desktop_failures : Array[String]
   sessions : Option[Array[DeviceSession]]
   sessions_failed : Bool
@@ -942,6 +943,7 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   desktop_flags_ready: false,
   proactivity_enabled: false,
   point_to_ask_enabled: false,
+  home_spaces_enabled: false,
   desktop_failures: [],
   sessions: None,
   sessions_failed: false,
@@ -2538,7 +2540,7 @@ pub fn image_kind(b : Bytes) -> String {
     "image/png"
   } else if at(0) == 0x52 && at(1) == 0x49 && at(2) == 0x46 && at(3) == 0x46 && at(8) == 0x57 && at(9) == 0x45 && at(10) == 0x42 && at(11) == 0x50 {
     "image/webp"
-  } else if at(0) == 0x47 && at(1) == 0x49 && at(2) == 0x46 {
+  } else if at(0) == 0x47 && at(1) == 0x49 && at(2) == 0x46 && at(3) == 0x38 {
     "image/gif"
   } else {
     ""

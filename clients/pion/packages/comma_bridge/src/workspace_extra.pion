@@ -925,6 +925,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
     desktop_flags_ready: v.desktop_flags_ready,
     proactivity_enabled: v.proactivity_enabled,
     point_to_ask_enabled: v.point_to_ask_enabled,
+    home_spaces_enabled: v.home_spaces_enabled,
     desktop_failures: v.desktop_failures,
     sessions: match v.sessions {
       Some(rows) => {

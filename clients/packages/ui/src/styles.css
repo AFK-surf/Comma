@@ -36,13 +36,18 @@
 @import "./components/settings/CreatedSecretPanel.css";
 @import "./components/task-board/task-board.css";
 @import "./components/task-feed/task-feed.css";
+@import "./components/mini-apps/mini-app-building.css";
 @import "./components/right-sidebar/right-sidebar-browser-toolbar.css";
 @import "./components/right-sidebar/right-sidebar-tabs.css";
 /* Composed onto elements the sheets above already style — keep these last. */
 @import "./components/native-surface/native-surface-suppression.css";
 @import "./styles/chat-notice.css";
 
-@custom-variant dark (&:where(.dark, .dark *, [data-theme="Dark mode"], [data-theme="Dark mode"] *));
+/* A region may be light on its own in a dark document (the window's chrome,
+   ThemeScope), and hold a dark one again. A rule for dark is written with this
+   variant (`@variant dark` in a stylesheet), never with a selector on the
+   document's scheme. It adds no specificity. */
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="Dark mode"], [data-theme="Dark mode"] *):where(:not([data-theme-scope="Light mode"], [data-theme-scope="Light mode"] *), [data-theme-scope="Light mode"] [data-theme="Dark mode"], [data-theme-scope="Light mode"] [data-theme="Dark mode"] *));
 
 @source "./";
 /* "container" occurs in code and Markdown node names, but Comma does not use
@@ -906,10 +911,12 @@
       var(--shadow-xs);
   }
 
-  :where(.dark, [data-theme="Dark mode"]) .comma-btn-surface-secondary {
-    box-shadow:
-      inset 0 0.5px 0 0 rgb(255 255 255 / 0.08),
-      var(--shadow-xs);
+  .comma-btn-surface-secondary {
+    @variant dark {
+      box-shadow:
+        inset 0 0.5px 0 0 rgb(255 255 255 / 0.08),
+        var(--shadow-xs);
+    }
   }
 
   .comma-btn-surface-secondary:not(:disabled):not([aria-disabled="true"]):is(

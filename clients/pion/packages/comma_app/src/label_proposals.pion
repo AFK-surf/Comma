@@ -134,7 +134,7 @@ fn proposal_more(parent : view::View, rest : Array[(String, String)]) -> Unit {
     let _ = mb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).radius(view::Live::Is(comma_tokens::radius_xs)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, lit.shown(mb)) }))
     let _ = comma_ui::icon_node(mb, ic("MoreHorizontalIcon"), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); comma_ui::mix(c.sidebar_icon_primary, lit.shown(mb), c.text_tertiary) })
   }, hover_ground=false, cursor=fn() { None })
-  match chat_layer() {
+  match tray_layer(b, chat_layer(), TrayLayerUse::Hover) {
     Some(layer) =>
       comma_ui::hover_card_node(layer, b, fn(card : view::View) {
         let _ = card.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))

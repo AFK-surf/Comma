@@ -742,4 +742,51 @@ class LiveTimelineTest {
             otherRows.map { it.cardKind },
         )
     }
+
+    @Test fun `mini app build task shows building placeholder and upgrades in place to launch card`() {
+        val base = (canonical(41, "agent", text("**hi** there")) as TimelineEntry.Message).message
+        val msg = base.copy(
+            messageId = "msg_ma",
+            refs = listOf(surf.comma.android.conversation.ConversationRef("t_app", "agent_task", "Build Sketchpad", "active", null)),
+        )
+        val building = TaskSummary(
+            id = "t_app",
+            title = "Build Sketchpad",
+            bucket = TaskStatusBucket.IN_PROGRESS,
+            progress = "Packaging bundle",
+            miniApp = surf.comma.android.tasks.TaskMiniApp("app_1", "Sketchpad", 0),
+        )
+        val buildingRows = mapConversation(
+            state(TimelineEntry.Message("m:msg_ma", msg)),
+            tasks = KnownTasks(summaries = mapOf("t_app" to building)),
+        ).rows
+        assertEquals(listOf(null, LiveRowKinds.TASK_REF, LiveRowKinds.MINI_APP_BUILDING), buildingRows.map { it.cardKind })
+        val buildingJson = JSONObject(buildingRows.last().cardPayload.orEmpty())
+        assertEquals("Sketchpad", buildingJson.optString("name"))
+        assertEquals("Packaging bundle", buildingJson.optString("status"))
+
+        val deployed = building.copy(
+            bucket = TaskStatusBucket.NEEDS_REVIEW,
+            miniApp = surf.comma.android.tasks.TaskMiniApp("app_1", "Sketchpad", 1),
+        )
+        val deployedRows = mapConversation(
+            state(TimelineEntry.Message("m:msg_ma", msg)),
+            tasks = KnownTasks(summaries = mapOf("t_app" to deployed)),
+        ).rows
+        assertEquals(listOf(null, LiveRowKinds.TASK_REF, LiveRowKinds.MINI_APP), deployedRows.map { it.cardKind })
+        val deployedJson = JSONObject(deployedRows.last().cardPayload.orEmpty())
+        assertEquals("app_1", deployedJson.optString("appId"))
+        assertEquals(1, deployedJson.optInt("appVersion"))
+
+        val withExplicitCard = msg.copy(
+            parts = msg.parts + MessagePart.MiniApp(
+                surf.comma.android.miniapps.MiniAppCardValue("app_1", 1, "Sketchpad", "Draw freely", "t_app"),
+            ),
+        )
+        val dedupedRows = mapConversation(
+            state(TimelineEntry.Message("m:msg_ma", withExplicitCard)),
+            tasks = KnownTasks(summaries = mapOf("t_app" to deployed)),
+        ).rows
+        assertEquals(listOf(null, LiveRowKinds.TASK_REF, LiveRowKinds.MINI_APP), dedupedRows.map { it.cardKind })
+    }
 }

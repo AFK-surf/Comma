@@ -112,6 +112,7 @@ pub fn computer_use_inline(host : view::View, m : comma_app_state::AppModel, thr
 /// The inline computer-use preview card in `parent` (the chat's `thread_tail_key` column, right after `activity_slot`):
 /// reuses `inline` when supplied by `thread_scroller`, or creates one on `parent` for standalone callers/tests.
 pub fn computer_use_inline_card(parent : view::View, m : comma_app_state::AppModel, thread : String, inline? : ComputerUseInline) -> Unit {
+  if in_tray_chat(parent) { return }
   let cu = match inline {
     Some(c) => c
     None => computer_use_inline(parent, m, thread)

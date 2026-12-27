@@ -1280,7 +1280,7 @@ defmodule Comma.Conversations do
            not (Keyword.get(opts, :exclude_quick_cua, false) and
                   quick_cua_task?(salix_conversation)),
          binding <- canonical_binding(workspace, salix_conversation, user) do
-      preview = public_task_preview(workspace, binding, salix_conversation)
+      preview = public_task_preview(workspace, binding, salix_conversation, user)
 
       if Keyword.get(opts, :include_worker, false) do
         # The chat-hosted panel reads only this: a Loop Task's Loop comes with it.
@@ -1642,7 +1642,7 @@ defmodule Comma.Conversations do
         }
       )
 
-      read_task_conversation(workspace, binding, opts)
+      read_task_conversation(workspace, binding, Keyword.put(opts, :user, user))
     else
       {:ok, %{"kind" => kind}} -> {:error, {:unsupported_for_kind, kind, "accept"}}
       {:error, _} = error -> error
@@ -1685,7 +1685,7 @@ defmodule Comma.Conversations do
         )
       end
 
-      read_task_conversation(workspace, binding, opts)
+      read_task_conversation(workspace, binding, Keyword.put(opts, :user, user))
     else
       {:ok, %{"kind" => kind}} -> {:error, {:unsupported_for_kind, kind, "status"}}
       {:error, _} = error -> error
@@ -1713,7 +1713,7 @@ defmodule Comma.Conversations do
          true <- callback_exported?(client, :switch_task_run, 4) || {:error, :not_found},
          {:ok, _record} <-
            client.switch_task_run(workspace, salix_conversation_id(binding), run, user["id"]) do
-      read_task_conversation(workspace, binding, opts)
+      read_task_conversation(workspace, binding, Keyword.put(opts, :user, user))
     else
       {:ok, %{"kind" => kind}} -> {:error, {:unsupported_for_kind, kind, "run"}}
       {:error, _} = error -> error
@@ -1799,7 +1799,8 @@ defmodule Comma.Conversations do
   @doc "The Task a member of it reads: as `get/5`, for the Task alone."
   def member_get(user, session, group_id, conversation_id, opts \\ []) do
     with {:ok, workspace, binding} <- authorize_member(user, session, group_id, conversation_id),
-         {:ok, conversation} <- read_conversation(workspace, binding, opts) do
+         {:ok, conversation} <-
+           read_conversation(workspace, binding, Keyword.put(opts, :user, user)) do
       {:ok, messages_after(conversation, Keyword.get(opts, :after_seq))}
     end
   end
@@ -2415,8 +2416,11 @@ defmodule Comma.Conversations do
   """
   def present_canonical(workspace, salix_conversation, user \\ nil)
       when is_map(workspace) and is_map(salix_conversation) do
-    workspace
-    |> canonical_binding(salix_conversation, user)
+    binding = canonical_binding(workspace, salix_conversation, user)
+    mini_apps = task_mini_apps(workspace, user, [binding])
+
+    binding
+    |> put_task_mini_app(mini_apps)
     |> present_binding(salix_conversation)
   end
 
@@ -2508,6 +2512,7 @@ defmodule Comma.Conversations do
     |> put_task_origin_fields(salix_conversation)
     |> put_meeting_fields(salix_conversation)
     |> put_run_started_at(salix_conversation)
+    |> put_optional("review_version", task_review_version(salix_conversation))
   end
 
   # When the Task's latest run started (Unix milliseconds): clients show a Task
@@ -3351,7 +3356,11 @@ defmodule Comma.Conversations do
            message_id when is_binary(message_id) <- result["message_id"],
            true <- SalixStore.Ids.valid_message_id?(message_id) do
         Comma.Analytics.message_committed(user, workspace, binding, result)
-        accepted_message(read_conversation(workspace, binding, opts), message_id)
+
+        accepted_message(
+          read_conversation(workspace, binding, Keyword.put(opts, :user, user)),
+          message_id
+        )
       else
         {:error, _} = error -> error
         _invalid -> {:error, :invalid_salix_message_identity}
@@ -3438,7 +3447,11 @@ defmodule Comma.Conversations do
          message_id when is_binary(message_id) <- result["message_id"],
          true <- SalixStore.Ids.valid_message_id?(message_id) do
       Comma.Analytics.message_committed(user, workspace, binding, result)
-      accepted_message(read_conversation(workspace, binding, opts), message_id)
+
+      accepted_message(
+        read_conversation(workspace, binding, Keyword.put(opts, :user, user)),
+        message_id
+      )
     else
       false -> {:error, :invalid_salix_message_identity}
       {:error, _} = error -> error
@@ -3772,6 +3785,7 @@ defmodule Comma.Conversations do
        |> put_archive_fields(salix_conversation)
        |> put_task_origin_fields(salix_conversation)
        |> put_meeting_fields(salix_conversation)
+       |> put_optional("review_version", task_review_version(salix_conversation))
        |> put_in(["internal", "binding_version"], 1)
        |> Map.put("freshness", %{"state" => "fresh", "refreshed_at" => refreshed_at})
        |> Map.put("updated_at", salix_conversation["updated_at"] || refreshed_at)}
@@ -3931,6 +3945,7 @@ defmodule Comma.Conversations do
     binding
     |> put_optional("origin", provider)
     |> put_optional("runs_on", public_runs_on(salix_conversation))
+    |> put_optional("mini_app", public_mini_app(salix_conversation))
     |> put_optional("client_platform", nonempty_string(origin["client_platform"]))
     # Who sent the Task Request this Task was accepted from
     # (`Comma.TaskRequests`). A display fact; it grants nothing.
@@ -3994,6 +4009,13 @@ defmodule Comma.Conversations do
 
   defp public_runs_on(_salix_conversation), do: nil
 
+  defp public_mini_app(%{"mini_app" => %{"app_id" => app_id}})
+       when is_binary(app_id) and app_id != "" do
+    %{"app_id" => app_id}
+  end
+
+  defp public_mini_app(_salix_conversation), do: nil
+
   defp projected_summary(summary) do
     state =
       case get_in(summary, ["freshness", "state"]) do
@@ -4025,6 +4047,8 @@ defmodule Comma.Conversations do
       "labels",
       "origin",
       "runs_on",
+      "mini_app",
+      "review_version",
       "meeting",
       "client_platform",
       "requested_by",
@@ -4500,6 +4524,7 @@ defmodule Comma.Conversations do
     with {:ok, loops} <- task_loops(workspace, ids) do
       pull_requests = task_pull_requests(workspace, ids)
       models = task_models(workspace, bindings)
+      mini_apps = task_mini_apps(workspace, Keyword.get(opts, :user), bindings)
       people = together_people(bindings)
       origin_previews = task_origin_thread_previews(workspace, bindings, opts)
       router_conv_id = workspace["router_conversation_id"]
@@ -4513,6 +4538,7 @@ defmodule Comma.Conversations do
           |> put_public_task_loop(loops[binding["id"]])
           |> put_optional("pull_request", pull_requests[binding["id"]])
           |> put_optional("model", models[{group_id, binding["id"]}])
+          |> put_task_mini_app(mini_apps)
           |> put_together(people)
           |> put_origin_thread_preview(origin_previews, router_conv_id, default_group_id)
         end)
@@ -4687,6 +4713,90 @@ defmodule Comma.Conversations do
     end)
   end
 
+  defp task_mini_apps(workspace, user, bindings) do
+    import Ecto.Query
+    workspace_id = workspace["id"]
+    user_id = if is_map(user), do: user["id"], else: nil
+
+    app_ids =
+      for %{"mini_app" => %{"app_id" => app_id}} <- bindings,
+          is_binary(app_id) and match?({:ok, _}, Ecto.UUID.cast(app_id)),
+          uniq: true,
+          do: app_id
+
+    if app_ids == [] or not is_binary(workspace_id) or workspace_id == "" do
+      %{}
+    else
+      rows =
+        from(a in Comma.MiniApps.App,
+          where: a.id in ^app_ids and a.workspace_id == ^workspace_id and a.status == "active",
+          select: {a.id, a.name, a.visibility, a.created_by, a.collaboration_conversation_id}
+        )
+        |> Comma.Repo.all()
+
+      active_ids = Enum.map(rows, &elem(&1, 0))
+
+      versions =
+        if active_ids == [] do
+          %{}
+        else
+          from(v in Comma.MiniApps.Version,
+            where: v.app_id in ^active_ids and v.state == "ready",
+            group_by: v.app_id,
+            select: {v.app_id, max(v.number)}
+          )
+          |> Comma.Repo.all()
+          |> Map.new()
+        end
+
+      Map.new(rows, fn {id, name, visibility, created_by, collab_conv_id} ->
+        meta =
+          %{"app_id" => id}
+          |> put_optional("name", nonempty_string(name))
+          |> put_optional("latest_version", versions[id])
+
+        {id,
+         %{
+           meta: meta,
+           visibility: visibility,
+           created_by: created_by,
+           collab_conv_id: collab_conv_id,
+           user_id: user_id
+         }}
+      end)
+    end
+  end
+
+  defp put_task_mini_app(%{"mini_app" => %{"app_id" => app_id}} = binding, mini_apps) do
+    case Map.get(mini_apps, app_id) do
+      %{
+        meta: meta,
+        visibility: visibility,
+        created_by: created_by,
+        collab_conv_id: collab_conv_id,
+        user_id: user_id
+      } ->
+        visible? =
+          cond do
+            is_binary(collab_conv_id) or visibility == "collaboration" ->
+              is_binary(collab_conv_id) and collab_conv_id == binding["id"]
+
+            visibility == "private" ->
+              is_binary(user_id) and created_by == user_id
+
+            true ->
+              true
+          end
+
+        if visible?, do: Map.put(binding, "mini_app", meta), else: Map.delete(binding, "mini_app")
+
+      nil ->
+        Map.delete(binding, "mini_app")
+    end
+  end
+
+  defp put_task_mini_app(binding, _mini_apps), do: binding
+
   defp task_models(workspace, bindings) do
     home_group = workspace["default_group_id"]
 
@@ -4762,7 +4872,7 @@ defmodule Comma.Conversations do
   defp task_loop_state(%{"status" => "paused"} = loop),
     do: {"paused", @task_loop_pause_reasons[loop["paused_by"]]}
 
-  defp public_task_preview(workspace, binding, salix_conversation) do
+  defp public_task_preview(workspace, binding, salix_conversation, user) do
     refreshed_at = now()
 
     %{
@@ -4775,7 +4885,8 @@ defmodule Comma.Conversations do
       "freshness" => %{"state" => "fresh", "refreshed_at" => refreshed_at},
       "updated_at" => salix_conversation["updated_at"] || 0
     }
-    |> Map.merge(Map.take(binding, ["labels", "origin", "runs_on"]))
+    |> Map.merge(Map.take(binding, ["labels", "origin", "runs_on", "mini_app"]))
+    |> put_task_mini_app(task_mini_apps(workspace, user, [binding]))
   end
 
   # Opt-in for one open panel. The existing role lookup reads at most the

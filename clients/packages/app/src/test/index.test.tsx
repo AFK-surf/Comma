@@ -846,6 +846,48 @@ describe("CommaApp", () => {
     expect(screen.queryByRole("dialog", { name: "Search Comma" })).toBeNull();
   });
 
+  it("shows Home Spaces only to a person who has it on, live as the flag changes", async () => {
+    seedCommaSession();
+    const list = { activeWorkspaceId: "wsp_personal", status: "ready", workspaces: [] };
+    let homeSpacesEnabled: true | undefined;
+    app.topic("workspaces", () => ({ ...list, homeSpacesEnabled }));
+    renderCommaApp();
+    await settle();
+
+    const show = async (enabled: true | undefined) => {
+      homeSpacesEnabled = enabled;
+      act(() => app.changed("workspaces"));
+      await settle();
+    };
+    expectClassicHome();
+
+    await show(true);
+    const homeSidebar = screen.getByRole("complementary", { name: "Greet" });
+    expect(homeSidebar).toContainElement(screen.getByTestId("fp-greeting-column"));
+    expect(screen.getByTestId("home-desk-layout")).not.toContainElement(homeSidebar);
+    expect(screen.getByTestId("fp-router-hemisphere")).toBeVisible();
+    expect(screen.queryByTestId("home-greet-rail")).toBeNull();
+
+    // ⌘B folds the page's sidebar, but not while text is edited: there it is the editor's bold.
+    const toggle = screen.getByTestId("comma-page-sidebar-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    dispatchPrimaryChord("KeyB");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    dispatchPrimaryChord("KeyB");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const field = document.createElement("textarea");
+    document.body.append(field);
+    try {
+      dispatchPrimaryChord("KeyB", { target: field });
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+    } finally {
+      field.remove();
+    }
+
+    await show(undefined);
+    expectClassicHome();
+  });
+
   it("ignores the Chat Sidebar shortcut in a guest Session", async () => {
     seedCommaSession(guestUser);
     renderCommaApp();
@@ -2214,6 +2256,15 @@ const guestUser: TestUser = {
   email: "g-1@guest.comma.invalid",
   kind: "guest",
 };
+
+/** The Home and window from before Home Spaces. */
+function expectClassicHome() {
+  expect(screen.getByTestId("home-desk-layout")).toContainElement(
+    screen.getByTestId("home-greet-rail")
+  );
+  expect(screen.queryByTestId("home-sidebar")).toBeNull();
+  expect(screen.queryByTestId("comma-page-sidebar-toggle")).toBeNull();
+}
 
 function seedCommaSession(who: TestUser = person) {
   app.signIn(who);

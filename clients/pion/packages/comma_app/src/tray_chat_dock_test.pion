@@ -1,0 +1,766 @@
+// Tests for macOS menu bar chat panel dock folding: running tasks' bar, credit notice, and status row hide and reserve
+// zero layout height while the panel is compact (idle or hover peek), scale continuously with unfold, and stay hidden
+// during active voice calls.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn tray_dock_review_tasks() -> Array[comma_app_state::TaskItem] {
+  [
+    comma_app_state::TaskItem::{
+      id: "t-dock-1",
+      title: "Review Q4 launch checklist",
+      state: comma_app_state::TaskState::NeedsReview,
+      assignee: "p-lin",
+      priority: 3,
+      updated_ms: comma_app_state::fixture_now_ms - 45000L,
+      report: "",
+    },
+    comma_app_state::TaskItem::{
+      id: "t-dock-2",
+      title: "Verify staging localization bundle",
+      state: comma_app_state::TaskState::NeedsReview,
+      assignee: "p-lin",
+      priority: 2,
+      updated_ms: comma_app_state::fixture_now_ms - 90000L,
+      report: "",
+    },
+    comma_app_state::TaskItem::{
+      id: "t-dock-3",
+      title: "Approve release notes draft",
+      state: comma_app_state::TaskState::NeedsReview,
+      assignee: "p-lin",
+      priority: 1,
+      updated_ms: comma_app_state::fixture_now_ms - 120000L,
+      report: "",
+    },
+  ]
+}
+
+fn tray_dock_setup(
+  m : comma_app_state::AppModel,
+) -> (ui::Tester, TrayChatBackdropHost, Int, signals::Signal[Bool], signals::Signal[Int]) {
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let t = ui::Tester::tree(
+    fn(r : view::View) { r.words("main", look=view::words_plain) },
+    w=400.0,
+    h=300.0,
+    theme=comma_ui::ui_theme,
+    windows_beside=true,
+    platform=0,
+    fanout_limit=0,
+  )
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(
+        root,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { focus_sig.get() },
+        tray_chat_callbacks_noop,
+      )
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(500.0)
+  (t, host, wid, open_sig, rev_sig)
+}
+
+fn tray_dock_measure_words(wid : Int, target : String) -> (Bool, Double, Double, (Double, Double, Double, Double)) {
+  let mut found = false
+  let mut bottom = -1.0
+  let mut max_a = -1.0
+  let mut rect = (0.0, 0.0, 0.0, 0.0)
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, a) {
+        if c.words == target {
+          found = true
+          if a > max_a {
+            max_a = a
+            bottom = y + c.h + user_bubble_pad_y
+            rect = (x, y, c.w, c.h)
+          }
+        }
+      })
+      None => ()
+    }
+  })
+  (found, bottom, max_a, rect)
+}
+
+test "tray chat dock D-a: compact idle and hover peek hide running bar and reserve zero height" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let last_text = "D-a last reply"
+  let dismiss_words = msg("chat_task_dismiss_all")
+  let p = tray_chat_placement_default
+  let compact_comp_top = p.panel_y + TRAY_CHAT_HEADER_HEIGHT
+
+  // Control: empty tasks
+  let m_empty = tray_chat_mac_model()
+  m_empty.act(comma_app_state::AppAction::TasksLoaded([]))
+  m_empty.act(comma_app_state::AppAction::ChatLoaded("home", r5_long_idle_messages(last_text)))
+  let (t0, h0, w0, _, _) = tray_dock_setup(m_empty)
+  let (e_idle_ok, e_idle_bottom, _, _) = tray_dock_measure_words(w0, last_text)
+  debug_assert(e_idle_ok, "D-a control: last message drawn in idle compact")
+  ui::as_window(w0, fn() { t0.move_to(p.panel_x + 40.0, p.panel_y + 40.0) })
+  t0.run_for(300.0)
+  let (e_peek_ok, e_peek_bottom, e_peek_a, _) = tray_dock_measure_words(w0, last_text)
+  debug_assert(e_peek_ok && e_peek_a > 0.5, "D-a control: last message visible in peek, a=\{e_peek_a}")
+  ui::window_close_here(w0)
+  hostapi::set_host(h0.before)
+  t0.dispose()
+
+  // Subject: 3 NeedsReview tasks
+  let m_tasks = tray_chat_mac_model()
+  m_tasks.act(comma_app_state::AppAction::TasksLoaded(tray_dock_review_tasks()))
+  m_tasks.act(comma_app_state::AppAction::ChatLoaded("home", r5_long_idle_messages(last_text)))
+  let (t1, h1, w1, _, _) = tray_dock_setup(m_tasks)
+
+  // Compact idle (no hover)
+  let (t_idle_ok, t_idle_bottom, _, _) = tray_dock_measure_words(w1, last_text)
+  let (_, _, bar_idle_a, _) = tray_dock_measure_words(w1, dismiss_words)
+  debug_assert(t_idle_ok, "D-a idle: last message drawn")
+  debug_assert(
+    tray_chat_approx(t_idle_bottom, e_idle_bottom, 0.01),
+    "D-a idle: last message bottom with tasks (\{t_idle_bottom}) != empty (\{e_idle_bottom})",
+  )
+  let idle_gap = compact_comp_top - t_idle_bottom
+  debug_assert(
+    tray_chat_approx(idle_gap, TRAY_CHAT_COMPOSER_PAD, 1.0),
+    "D-a idle: gap to composer = \{TRAY_CHAT_COMPOSER_PAD} (±1), got \{idle_gap}",
+  )
+  debug_assert(bar_idle_a <= 0.001, "D-a idle: running bar alpha <= 0.001, got \{bar_idle_a}")
+
+  // Compact hover peek
+  ui::as_window(w1, fn() { t1.move_to(p.panel_x + 40.0, p.panel_y + 40.0) })
+  t1.run_for(300.0)
+  let (t_peek_ok, t_peek_bottom, t_peek_a, _) = tray_dock_measure_words(w1, last_text)
+  let (_, _, bar_peek_a, _) = tray_dock_measure_words(w1, dismiss_words)
+  debug_assert(t_peek_ok && t_peek_a > 0.5, "D-a peek: last message visible on hover, a=\{t_peek_a}")
+  debug_assert(
+    tray_chat_approx(t_peek_bottom, e_peek_bottom, 0.01),
+    "D-a peek: last message bottom with tasks (\{t_peek_bottom}) != empty (\{e_peek_bottom})",
+  )
+  let peek_gap = compact_comp_top - t_peek_bottom
+  debug_assert(
+    tray_chat_approx(peek_gap, TRAY_CHAT_COMPOSER_PAD, 1.0),
+    "D-a peek: gap to composer = \{TRAY_CHAT_COMPOSER_PAD} (±1), got \{peek_gap}",
+  )
+  debug_assert(bar_peek_a <= 0.001, "D-a peek: running bar alpha <= 0.001, got \{bar_peek_a}")
+
+  ui::window_close_here(w1)
+  hostapi::set_host(h1.before)
+  t1.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat dock D-b: expanded settled shows running bar, reserves its layout height, and Dismiss all works" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let last_text = "D-b last reply"
+  let dismiss_words = msg("chat_task_dismiss_all")
+  let p = tray_chat_placement_default
+
+  let m = tray_chat_mac_model()
+  m.act(comma_app_state::AppAction::TasksLoaded(tray_dock_review_tasks()))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", r5_long_idle_messages(last_text)))
+  let fx = effects_of(m)
+  let (t, host, wid, _, _) = tray_dock_setup(m)
+
+  let pill_text = signals::untracked(fn() { m.assistant_name.get() })
+  let (pill_ok, _, _, pr) = tray_dock_measure_words(wid, pill_text)
+  debug_assert(pill_ok, "D-b: name pill found")
+  ui::as_window(wid, fn() {
+    t.press_at(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+    t.release(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+  })
+  t.run_for(600.0)
+
+  let (msg_ok, exp_msg_bottom, msg_a, _) = tray_dock_measure_words(wid, last_text)
+  let (bar_ok, _, bar_a, bar_rect) = tray_dock_measure_words(wid, dismiss_words)
+  let over_h = tray_over_laid_h.v
+  debug_assert(msg_ok && msg_a >= 0.999, "D-b: last message visible when expanded, a=\{msg_a}")
+  debug_assert(bar_ok && bar_a >= 0.999, "D-b: running bar Dismiss all alpha >= 0.999, got \{bar_a}")
+  debug_assert(over_h > 0.0, "D-b: over laid height > 0, got \{over_h}")
+
+  let exp_comp_top = p.panel_y + p.expanded_h - TRAY_CHAT_COMPOSER_DEFAULT_H - TRAY_CHAT_COMPOSER_PAD
+  let exp_gap = exp_comp_top - exp_msg_bottom
+  debug_assert(
+    tray_chat_approx(exp_gap, TRAY_CHAT_COMPOSER_PAD + over_h, 1.0),
+    "D-b: expanded gap (\{exp_gap}) != TRAY_CHAT_COMPOSER_PAD + over_h (\{TRAY_CHAT_COMPOSER_PAD + over_h})",
+  )
+
+  // Press Dismiss all and verify the model records the dismissal.
+  fx.clear()
+  ui::as_window(wid, fn() {
+    t.press_at(bar_rect.0 + bar_rect.2 * 0.5, bar_rect.1 + bar_rect.3 * 0.5)
+    t.release(bar_rect.0 + bar_rect.2 * 0.5, bar_rect.1 + bar_rect.3 * 0.5)
+  })
+  t.run_for(100.0)
+  let mut saw_dismiss = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::DismissPanelTasks(entries)) if entries.length() == 3 => saw_dismiss = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_dismiss, "D-b: pressing Dismiss all emits DismissPanelTasks for all 3 tasks")
+  debug_assert(m.panel_task_dismissed("t-dock-1") && m.panel_task_dismissed("t-dock-2") && m.panel_task_dismissed("t-dock-3"), "D-b: all 3 tasks marked dismissed in model")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat dock D-c: expand and fold mid-flight scale over room and alpha continuously and monotonically" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let last_text = "D-c last reply"
+  let dismiss_words = msg("chat_task_dismiss_all")
+  let p = tray_chat_placement_default
+
+  let m = tray_chat_mac_model()
+  m.act(comma_app_state::AppAction::TasksLoaded(tray_dock_review_tasks()))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", r5_long_idle_messages(last_text)))
+  let (t, host, wid, _, _) = tray_dock_setup(m)
+
+  // Compact panel height from settled compact frame
+  debug_assert(host.rect_calls.length() > 0, "D-c: backdrop rect_calls non-empty")
+  let compact_h = host.rect_calls[host.rect_calls.length() - 1].2.3
+  let expanded_h = p.expanded_h
+  let comp_from_bottom = compact_h - TRAY_CHAT_HEADER_HEIGHT
+  let comp_top_of = fn(panel_h : Double) -> Double {
+    p.panel_y + panel_h - comp_from_bottom
+  }
+  let (base_ok, base_msg_bottom, _, _) = tray_dock_measure_words(wid, last_text)
+  debug_assert(base_ok, "D-c: baseline last message drawn")
+  let base_gap = comp_top_of(compact_h) - base_msg_bottom
+  debug_assert(
+    tray_chat_approx(base_gap, TRAY_CHAT_COMPOSER_PAD, 1.0),
+    "D-c: baseline compact gap = \{TRAY_CHAT_COMPOSER_PAD} (±1), got \{base_gap}",
+  )
+  let pill_text = signals::untracked(fn() { m.assistant_name.get() })
+  let (pill_ok, _, _, pr) = tray_dock_measure_words(wid, pill_text)
+  debug_assert(pill_ok, "D-c: name pill found")
+
+  // First expand and settle to measure natural over height
+  ui::as_window(wid, fn() {
+    t.press_at(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+    t.release(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+  })
+  t.run_for(600.0)
+  let natural_h = tray_over_laid_h.v
+  debug_assert(natural_h > 0.0, "D-c: natural over height > 0, got \{natural_h}")
+
+  // Fold back and settle so we start expand from clean compact with known natural_h
+  let (pill_ok2, _, _, pr2) = tray_dock_measure_words(wid, pill_text)
+  debug_assert(pill_ok2, "D-c: name pill found when expanded")
+  ui::as_window(wid, fn() {
+    t.press_at(pr2.0 + pr2.2 * 0.5, pr2.1 + pr2.3 * 0.5)
+    t.release(pr2.0 + pr2.2 * 0.5, pr2.1 + pr2.3 * 0.5)
+  })
+  t.run_for(600.0)
+
+  // Measure expand mid-flight frame by frame (8ms steps)
+  let (pill_ok3, _, _, pr3) = tray_dock_measure_words(wid, pill_text)
+  debug_assert(pill_ok3, "D-c: name pill found before expand")
+  ui::as_window(wid, fn() {
+    t.press_at(pr3.0 + pr3.2 * 0.5, pr3.1 + pr3.3 * 0.5)
+    t.release(pr3.0 + pr3.2 * 0.5, pr3.1 + pr3.3 * 0.5)
+  })
+  let mut prev_dist = -1.0
+  let mut mid_expand_frames = 0
+  for step in 0..<75 {
+    t.frame(ms=8.0)
+    let panel_h = host.rect_calls[host.rect_calls.length() - 1].2.3
+    let raw_e = (panel_h - compact_h) / (expanded_h - compact_h)
+    let u = tray_clamp01(raw_e)
+    let (msg_ok, msg_bottom, _, _) = tray_dock_measure_words(wid, last_text)
+    let (_, _, bar_a, _) = tray_dock_measure_words(wid, dismiss_words)
+    debug_assert(msg_ok, "D-c expand step \{step}: last message missing")
+    let dist = comp_top_of(panel_h) - msg_bottom
+    let expected_dist = base_gap + natural_h * u
+    if u > 0.02 && u < 0.98 {
+      mid_expand_frames += 1
+      debug_assert(
+        tray_chat_approx(dist, expected_dist, 0.5),
+        "D-c expand step \{step} (u=\{u}): dist=\{dist} != expected=\{expected_dist} (natural=\{natural_h}, over_h=\{tray_over_laid_h.v})",
+      )
+      debug_assert(
+        tray_chat_approx(bar_a, u, 0.02),
+        "D-c expand step \{step} (u=\{u}): bar_a=\{bar_a} != u",
+      )
+    }
+    if prev_dist >= 0.0 {
+      debug_assert(
+        dist >= prev_dist - 0.05,
+        "D-c expand step \{step}: dist decreased \{prev_dist} -> \{dist}",
+      )
+    }
+    prev_dist = dist
+  }
+  debug_assert(mid_expand_frames >= 5, "D-c expand: expected >=5 mid-flight frames, got \{mid_expand_frames}")
+
+  // Measure fold mid-flight frame by frame (8ms steps)
+  let (pill_ok4, _, _, pr4) = tray_dock_measure_words(wid, pill_text)
+  debug_assert(pill_ok4, "D-c: name pill found before fold")
+  ui::as_window(wid, fn() {
+    t.press_at(pr4.0 + pr4.2 * 0.5, pr4.1 + pr4.3 * 0.5)
+    t.release(pr4.0 + pr4.2 * 0.5, pr4.1 + pr4.3 * 0.5)
+  })
+  let mut prev_fold_dist = 1.0e9
+  let mut mid_fold_frames = 0
+  for step in 0..<75 {
+    t.frame(ms=8.0)
+    let panel_h = host.rect_calls[host.rect_calls.length() - 1].2.3
+    let raw_e = (panel_h - compact_h) / (expanded_h - compact_h)
+    let u = tray_clamp01(raw_e)
+    let (msg_ok, msg_bottom, _, _) = tray_dock_measure_words(wid, last_text)
+    let (_, _, bar_a, _) = tray_dock_measure_words(wid, dismiss_words)
+    debug_assert(msg_ok, "D-c fold step \{step}: last message missing")
+    let dist = comp_top_of(panel_h) - msg_bottom
+    let expected_dist = base_gap + natural_h * u
+    if u > 0.02 && u < 0.98 {
+      mid_fold_frames += 1
+      debug_assert(
+        tray_chat_approx(dist, expected_dist, 0.5),
+        "D-c fold step \{step} (u=\{u}): dist=\{dist} != expected=\{expected_dist} (natural=\{natural_h})",
+      )
+      debug_assert(
+        tray_chat_approx(bar_a, u, 0.02),
+        "D-c fold step \{step} (u=\{u}): bar_a=\{bar_a} != u",
+      )
+    }
+    if step > 0 {
+      debug_assert(
+        dist <= prev_fold_dist + 0.05,
+        "D-c fold step \{step}: dist increased \{prev_fold_dist} -> \{dist}",
+      )
+    }
+    prev_fold_dist = dist
+  }
+  debug_assert(mid_fold_frames >= 5, "D-c fold: expected >=5 mid-flight frames, got \{mid_fold_frames}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat dock D-d: tasks arriving and clearing while compact peeking do not move last message" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let last_text = "D-d last reply"
+  let dismiss_words = msg("chat_task_dismiss_all")
+  let p = tray_chat_placement_default
+
+  let m = tray_chat_mac_model()
+  m.act(comma_app_state::AppAction::TasksLoaded([]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", r5_long_idle_messages(last_text)))
+  let (t, host, wid, _, _) = tray_dock_setup(m)
+
+  // Hover to enter compact peek
+  ui::as_window(wid, fn() { t.move_to(p.panel_x + 40.0, p.panel_y + 40.0) })
+  t.run_for(300.0)
+  let (ok0, base_bottom, a0, _) = tray_dock_measure_words(wid, last_text)
+  debug_assert(ok0 && a0 > 0.5, "D-d: baseline peek visible, a=\{a0}")
+
+  // Tasks arrive (0 -> 3)
+  m.act(comma_app_state::AppAction::TasksLoaded(tray_dock_review_tasks()))
+  for step in 0..<10 {
+    t.frame(ms=16.0)
+    let (ok, bottom, _, _) = tray_dock_measure_words(wid, last_text)
+    let (_, _, bar_a, _) = tray_dock_measure_words(wid, dismiss_words)
+    debug_assert(ok, "D-d arrive step \{step}: last message drawn")
+    debug_assert(
+      tray_chat_approx(bottom, base_bottom, 0.01),
+      "D-d arrive step \{step}: bottom moved \{base_bottom} -> \{bottom}",
+    )
+    debug_assert(bar_a <= 0.001, "D-d arrive step \{step}: bar_a=\{bar_a}")
+  }
+
+  // Tasks clear (3 -> 0)
+  m.act(comma_app_state::AppAction::TasksLoaded([]))
+  for step in 0..<10 {
+    t.frame(ms=16.0)
+    let (ok, bottom, _, _) = tray_dock_measure_words(wid, last_text)
+    let (_, _, bar_a, _) = tray_dock_measure_words(wid, dismiss_words)
+    debug_assert(ok, "D-d clear step \{step}: last message drawn")
+    debug_assert(
+      tray_chat_approx(bottom, base_bottom, 0.01),
+      "D-d clear step \{step}: bottom moved \{base_bottom} -> \{bottom}",
+    )
+    debug_assert(bar_a <= 0.001, "D-d clear step \{step}: bar_a=\{bar_a}")
+  }
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat dock D-e: status row is hidden and takes zero height when compact peeking, shown with tw(11.0) when expanded" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let last_text = "D-e last reply"
+  let stale_words = msg("chat_stale")
+  let p = tray_chat_placement_default
+  let compact_comp_top = p.panel_y + TRAY_CHAT_HEADER_HEIGHT
+
+  let m = tray_chat_mac_model()
+  m.act(comma_app_state::AppAction::TasksLoaded([]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", r5_long_idle_messages(last_text)))
+  m.chat_sync_paused_set(["home"])
+  let (t, host, wid, _, _) = tray_dock_setup(m)
+
+  // Compact hover peek: status row hidden and zero height
+  ui::as_window(wid, fn() { t.move_to(p.panel_x + 40.0, p.panel_y + 40.0) })
+  t.run_for(300.0)
+  let (msg_ok, peek_bottom, msg_a, _) = tray_dock_measure_words(wid, last_text)
+  let (_, _, stale_peek_a, _) = tray_dock_measure_words(wid, stale_words)
+  debug_assert(msg_ok && msg_a > 0.5, "D-e peek: last message visible, a=\{msg_a}")
+  let peek_gap = compact_comp_top - peek_bottom
+  debug_assert(
+    tray_chat_approx(peek_gap, TRAY_CHAT_COMPOSER_PAD, 1.0),
+    "D-e peek: gap to composer = \{TRAY_CHAT_COMPOSER_PAD} (±1), got \{peek_gap}",
+  )
+  debug_assert(stale_peek_a <= 0.001, "D-e peek: status row alpha <= 0.001, got \{stale_peek_a}")
+
+  // Expanded settled: status row visible and occupies tw(11.0)
+  let pill_text = signals::untracked(fn() { m.assistant_name.get() })
+  let (pill_ok, _, _, pr) = tray_dock_measure_words(wid, pill_text)
+  debug_assert(pill_ok, "D-e: name pill found")
+  ui::as_window(wid, fn() {
+    t.press_at(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+    t.release(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+  })
+  t.run_for(600.0)
+  let (exp_msg_ok, exp_bottom, _, _) = tray_dock_measure_words(wid, last_text)
+  let (stale_exp_ok, _, stale_exp_a, _) = tray_dock_measure_words(wid, stale_words)
+  debug_assert(exp_msg_ok, "D-e expanded: last message drawn")
+  debug_assert(stale_exp_ok && stale_exp_a >= 0.999, "D-e expanded: status row visible, a=\{stale_exp_a}")
+  let exp_comp_top = p.panel_y + p.expanded_h - TRAY_CHAT_COMPOSER_DEFAULT_H - TRAY_CHAT_COMPOSER_PAD
+  let exp_gap = exp_comp_top - exp_bottom
+  let expected_exp_gap = TRAY_CHAT_COMPOSER_PAD + comma_ui::tw(11.0)
+  debug_assert(
+    tray_chat_approx(exp_gap, expected_exp_gap, 1.0),
+    "D-e expanded: gap (\{exp_gap}) != TRAY_CHAT_COMPOSER_PAD + tw(11.0) (\{expected_exp_gap})",
+  )
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat dock D-f: active voice call keeps running bar alpha at zero" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let dismiss_words = msg("chat_task_dismiss_all")
+
+  let m = tray_call_model(msgs=r5_long_idle_messages("D-f last reply"))
+  m.act(comma_app_state::AppAction::TasksLoaded(tray_dock_review_tasks()))
+  let (t, host, wid, _, _) = tray_dock_setup(m)
+
+  // Expand first so unfolded == 1.0, then enter active call
+  let pill_text = signals::untracked(fn() { m.assistant_name.get() })
+  let (pill_ok, _, _, pr) = tray_dock_measure_words(wid, pill_text)
+  debug_assert(pill_ok, "D-f: name pill found")
+  ui::as_window(wid, fn() {
+    t.press_at(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+    t.release(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+  })
+  t.run_for(600.0)
+
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(
+      true,
+      comma_app_state::DesktopCallPhase::CallConnected,
+      "ws-personal",
+      "sess-dock-call",
+      "",
+      "",
+      false,
+      1000L,
+      [],
+      [],
+    ),
+  )))
+  t.run_for(500.0)
+  let (_, _, bar_call_a, _) = tray_dock_measure_words(wid, dismiss_words)
+  debug_assert(bar_call_a <= 0.0001, "D-f: running bar alpha == 0 during call, got \{bar_call_a}")
+
+  // Also expand the call glass (composer visible, content_wrap alpha == 1.0) and verify running bar stays at alpha == 0.
+  let mut expand_call_rect : Option[(Double, Double, Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match t.query(view::Role::Button, label=msg("voice_call_expand")) {
+      Some(b) => expand_call_rect = Some(b.rect)
+      None => ()
+    }
+  })
+  match expand_call_rect {
+    Some(r) => {
+      ui::as_window(wid, fn() {
+        t.press_at(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+        t.release(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+      })
+      t.run_for(500.0)
+      let (_, _, bar_call_glass_a, _) = tray_dock_measure_words(wid, dismiss_words)
+      debug_assert(bar_call_glass_a <= 0.0001, "D-f: running bar alpha == 0 during call with glass expanded, got \{bar_call_glass_a}")
+    }
+    None => panic("D-f: voice_call_expand button not found")
+  }
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat dock B-answer-vs-main: panel dock Answer reveals in-place once without handoff or reply thread, while main Home sets reply_thread_root to card root" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  // Sample: RT off, replyable message in list, non-browser Question card (chat_task_dock.pion:422-434).
+  let q_card = comma_app_state::Card::Question(
+    "q-ans-1",
+    "Approve rollout?",
+    [comma_app_state::Choice::{ id: "c1", label: "Yes", detail: "", recommended: true }],
+    comma_app_state::question_plain,
+  )
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{ id: "m-root-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 120000L, parts: [comma_app_state::Part::Card(q_card)] },
+  ]
+  let make_model = fn() -> comma_app_state::AppModel {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, chat=msgs, tasks=[], w=900.0, h=600.0, platform=comma_app_state::Platform::MacOS, version="1.0.24")
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+      comma_app_state::ReplyLink::{ message: "m-root-1", reply_to: "", thread_root: "m-root-1" },
+    ]))))
+    m
+  }
+
+  // (1) Panel: message is loaded in panel list -> Answer reveals in-place once (ctx.reveal seq +1 for "m-root-1",
+  // reveal_done +1), does NOT hand off (to_main == 0), and keeps reply_thread_root("home") == None.
+  let m_panel = make_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let to_main = signals::ref_new(0)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_to_main: fn() {
+      to_main.v += 1
+      open_sig.set(false)
+    },
+  }
+  let t_panel = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(false)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m_panel, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid = ui::window_open_here("tray-dock-ans")
+  t_panel.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t_panel.run_for(500.0)
+  ui::as_window(wid, fn() { t_panel.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t_panel.run_for(500.0)
+  let mut ctx_opt : Option[ChatTrayContext] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) {
+        if ctx_opt is None {
+          ctx_opt = chat_tray.untracked(view::View::{ tree: tr, at: c.id.at, gen: c.id.gen })
+        }
+      })
+      None => ()
+    }
+  })
+  let ctx = match ctx_opt { Some(c) => c; None => panic("B-answer-vs-main(panel): chat_tray ctx not found") }
+  let rev0 = signals::untracked(fn() { ctx.reveal.get() }).1
+  let done0 = ctx.reveal_done.v
+  let tm0 = to_main.v
+  ui::as_window(wid, fn() {
+    let dock = t_panel.get(view::Role::Group, label=msg("chat_task_panel_label"))
+    t_panel.click(view::Role::Button, label="Approve rollout?", within=dock)
+  })
+  t_panel.run_for(200.0)
+  let rev1 = signals::untracked(fn() { ctx.reveal.get() })
+  debug_assert(m_panel.reply_thread_root("home") is None, "B-answer-vs-main(panel): reply_thread_root must stay None, got \{m_panel.reply_thread_root("home").unwrap_or("none")}")
+  debug_assert(to_main.v - tm0 == 0, "B-answer-vs-main(panel): loaded card Answer must not hand off to main, got delta=\{to_main.v - tm0}")
+  debug_assert(rev1.0 == "m-root-1" && rev1.1 == rev0 + 1, "B-answer-vs-main(panel): ctx.reveal must bump once to m-root-1, got (\{rev1.0}, \{rev1.1}) vs rev0=\{rev0}")
+  debug_assert(ctx.reveal_done.v - done0 == 1, "B-answer-vs-main(panel): reveal_done must bump by 1, got \{ctx.reveal_done.v - done0}")
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t_panel.dispose()
+
+  // (2) Main window control: same sample in real home_page sets reply_thread_root("home") to Some("m-root-1").
+  let m_main = make_model()
+  let t_main = ui::Tester::tree(fn(r : view::View) {
+    let layer = own_layer(r, None)
+    let f = Frame::{ layer, model: m_main }
+    home_page(r, f, [], deck_viewport=900.0, live=true)
+  }, w=900.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t_main.run_for(200.0)
+  let main_dock = t_main.get(view::Role::Group, label=msg("chat_task_panel_label"))
+  t_main.click(view::Role::Button, label="Approve rollout?", within=main_dock)
+  t_main.run_for(200.0)
+  debug_assert(m_main.reply_thread_root("home") == Some("m-root-1"), "B-answer-vs-main(main): main Home dock Answer must set reply_thread_root to Some(m-root-1), got \{m_main.reply_thread_root("home").unwrap_or("none")}")
+  t_main.dispose()
+
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray chat dock B-empty-vs-unloaded: empty list open-task mounts no reveal button, separately from unloaded-message handoff with reveal_takers == 0" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_tray_on = tray_chat_on.v
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_tray_chat_on(true)
+
+  // (1) Empty message list: dock shows review task (open-task) with no attention reveal button mounted (chat_task_dock.pion:90,129-130).
+  let m_empty = tray_chat_mac_model()
+  m_empty.chat.set([])
+  m_empty.act(comma_app_state::AppAction::TasksLoaded([
+    comma_app_state::TaskItem::{ id: "t-emp-1", title: "Review empty list task", state: comma_app_state::TaskState::NeedsReview, assignee: "p-lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+  ]))
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let to_main = signals::ref_new(0)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_to_main: fn() {
+      to_main.v += 1
+      open_sig.set(false)
+    },
+  }
+  let t1 = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host1 = TrayChatBackdropHost::install(false)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m_empty, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid1 = ui::window_open_here("tray-dock-emp")
+  t1.frame(ms=16.0)
+  ui::as_window(wid1, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t1.run_for(500.0)
+  ui::as_window(wid1, fn() { t1.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t1.run_for(500.0)
+  let sr0 = m_empty.more.step_reveal.get()
+  to_main.v = 0
+  ui::as_window(wid1, fn() {
+    let dock = t1.get(view::Role::Group, label=msg("chat_task_panel_label"))
+    debug_assert(t1.query(view::Role::Button, label=msg("chat_task_reveal_aria", args=[("title", "Review empty list task")]), within=dock) is None, "B-empty-vs-unloaded(1): empty list must mount no reveal button")
+    t1.click(view::Role::Button, label="Open task: Review empty list task", within=dock)
+  })
+  t1.run_for(200.0)
+  debug_assert(m_empty.more.step_reveal.get() == sr0, "B-empty-vs-unloaded(1): opening task from empty list must not touch step_reveal")
+  debug_assert(to_main.v == 1, "B-empty-vs-unloaded(1): opening task hands off to main window once, got \{to_main.v}")
+  ui::window_close_here(wid1)
+  hostapi::set_host(host1.before)
+  t1.dispose()
+
+  // (2) Unloaded message handed to main window with reveal_takers == 0: message id is non-empty, reveal_takers == 0,
+  // and tray_hand_to_home still delivers it to main Home (Home has >=1 message so tray_home_claims runs).
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), chat=[said_msg("m-other-1", "hi")], tasks=[], w=900.0, h=600.0, platform=comma_app_state::Platform::MacOS, version="1.0.24")
+  let reveal_takers = signals::ref_new(0)
+  let reveal_done = signals::ref_new(0)
+  let reveal_sig : signals::Signal[(String, Int)] = signals::signal(("", 0))
+  let to_main2 = signals::ref_new(0)
+  let ctx2 = ChatTrayContext::{
+    model: m2,
+    above_alpha: fn() { 1.0 },
+    above_blur: fn() { 0.0 },
+    above_points: fn() { true },
+    unfolded: fn() { 1.0 },
+    on_composer_height: fn(_h : Double) { () },
+    on_send: fn() { () },
+    open: fn() { true },
+    end_rev: fn() { 0 },
+    to_main: fn() { to_main2.v += 1 },
+    reveal: reveal_sig,
+    voice_on: fn() { true },
+    cancel_dictation: fn() { 0 },
+    chip: fn(_th : String, _s : comma_app_state::ChatSuggestion) { () },
+    reveal_takers: reveal_takers,
+    reveal_done: reveal_done,
+    key_down: fn() { () },
+    layer: fn(_u : TrayLayerUse) { None },
+  }
+  let target_msg_id = "m-unloaded-99"
+  debug_assert(target_msg_id != "" && reveal_takers.v == 0, "B-empty-vs-unloaded(2): precondition non-empty id and 0 takers")
+  let t2 = ui::Tester::tree(fn(r : view::View) {
+    let layer = own_layer(r, None)
+    let f = Frame::{ layer, model: m2 }
+    r.show(fn() { m2.route.get() == comma_app_state::Route::Home }, fn(v : view::View) -> Unit {
+      let _ = v.fill()
+      home_page(v, f, [], deck_viewport=900.0, live=true)
+    })
+  }, w=900.0, h=600.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(r : view::View) {
+      chat_tray.provide_is(r, Some(ctx2))
+      // Panel list is empty (no thread_scroller mounted -> reveal_takers == 0), doorway hands non-empty id to Home.
+      let _ = tray_doorway(r, "Unloaded card", "FileTextIcon", Some(m2), target_msg_id)
+    }
+  })
+  let wid2 = ui::window_open_here("tray-dock-unloaded")
+  t2.run_for(100.0)
+  let sr2_0 = m2.more.step_reveal.get()
+  debug_assert(reveal_takers.v == 0, "B-empty-vs-unloaded(2): reveal_takers must be 0 when no thread_scroller is mounted")
+  ui::as_window(wid2, fn() { t2.click(view::Role::Button, label="Unloaded card") })
+  t2.run_for(300.0)
+  let sr2_1 = m2.more.step_reveal.get()
+  debug_assert(sr2_1.2 == sr2_0.2 + 1 && sr2_1.1 == target_msg_id, "B-empty-vs-unloaded(2): Home claimed non-empty target_msg_id with 0 takers: got (\{sr2_1.0},\{sr2_1.1},\{sr2_1.2})")
+  debug_assert(to_main2.v == 1, "B-empty-vs-unloaded(2): to_main fired once, got \{to_main2.v}")
+  ui::window_close_here(wid2)
+  t2.dispose()
+
+  set_tray_chat_on(prev_tray_on)
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}

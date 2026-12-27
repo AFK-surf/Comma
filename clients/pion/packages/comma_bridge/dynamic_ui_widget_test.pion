@@ -4,6 +4,7 @@
 // to the model; its proposal goes to the thread's composer; only a safe `https:` link opens.
 
 import "comma_app_state"
+import "comma_protocol"
 
 let DW_PATH : String = "/v1/comma/groups/g_demo/conversations/r-demo/messages/m-ui/attachments/0"
 let DW_CHART : String = "{\"kind\":\"chart\",\"data\":{\"title\":\"Sales\",\"series\":[1,2,3]}}"
@@ -44,7 +45,9 @@ test "Generated UI: a chart of a version this client shows is its web view's car
 }
 
 test "Generated UI: a version above this client's level, or none, shows its summary; options stay the native card" {
-  for v in ["5", "0"] {
+  let level = comma_protocol::DYNAMIC_UI_LEVEL
+  debug_assert(dw_widget(dw_home(level.to_string(), DW_CHART)) is Some(_), "its web view at this client's own level")
+  for v in [(level + 1L).to_string(), "0"] {
     let r = dw_home(v, DW_CHART)
     debug_assert(dw_widget(r) is None, "no web view at version \{v}")
     debug_assert(said(r.b.model.chat.get(), "**Sales**\n\nSales by month"), "its summary at version \{v}")

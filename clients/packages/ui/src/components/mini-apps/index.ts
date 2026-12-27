@@ -1,4 +1,9 @@
-export { MiniAppCard, type MiniAppCardProps } from "./MiniAppCard";
+export {
+  MiniAppBuildingCard,
+  MiniAppCard,
+  type MiniAppBuildingCardProps,
+  type MiniAppCardProps,
+} from "./MiniAppCard";
 export {
   MiniAppChrome,
   type MiniAppChromeAction,

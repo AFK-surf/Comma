@@ -63,6 +63,7 @@ export interface WhiteboardAsset {
   source_conversation_id?: string | null;
   source_message_id?: string | null;
   source_attachment_index?: number | null;
+  source_blob_uuid?: string | null;
 }
 
 export interface WhiteboardLineage {
@@ -799,6 +800,10 @@ export function validateBoard(raw: unknown): ValidateBoardResult {
         source_attachment_index: isFiniteNumber(asset.source_attachment_index)
           ? asset.source_attachment_index
           : null,
+        ...(typeof asset.source_blob_uuid === "string" &&
+        asset.source_blob_uuid.length > 0
+          ? { source_blob_uuid: asset.source_blob_uuid }
+          : {}),
       },
       crop,
       ...(video ? { video } : {}),
@@ -962,7 +967,8 @@ export function nodeFieldEqual(
         (b.asset.source_conversation_id ?? null) &&
       (a.asset.source_message_id ?? null) === (b.asset.source_message_id ?? null) &&
       (a.asset.source_attachment_index ?? null) ===
-        (b.asset.source_attachment_index ?? null)
+        (b.asset.source_attachment_index ?? null) &&
+      (a.asset.source_blob_uuid ?? null) === (b.asset.source_blob_uuid ?? null)
     );
   }
   if (field === "lineage") {
@@ -1200,7 +1206,7 @@ export function mergeBoards(
       (n) => !concurrentNewIds.has(n.id)
     );
     for (const node of concurrentNew) {
-      if (placed.some((other) => rectsOverlap(node, other, 0))) {
+      if (placed.some((other) => rectsOverlap(node, other, 8))) {
         const parentId = node.lineage.parent_node_id;
         const parent = parentId ? placed.find((p) => p.id === parentId) : undefined;
         const pos = parent
@@ -1515,6 +1521,108 @@ export function placeStandaloneNode(
 }
 
 /**
+ * Returns true when `node` is completely visible inside the current screen viewport.
+ */
+export function isNodeVisibleInViewport(
+  node: WorldRect,
+  camera: WhiteboardCamera,
+  viewport: { w: number; h: number }
+): boolean {
+  if (viewport.w <= 0 || viewport.h <= 0 || camera.zoom <= 0) return false;
+  const sx0 = node.x * camera.zoom + camera.x;
+  const sy0 = node.y * camera.zoom + camera.y;
+  const sx1 = (node.x + node.w) * camera.zoom + camera.x;
+  const sy1 = (node.y + node.h) * camera.zoom + camera.y;
+  return sx0 >= 0 && sy0 >= 0 && sx1 <= viewport.w && sy1 <= viewport.h;
+}
+
+/**
+ * Places a newly added node at the center of the user's current viewport.
+ * If that spot overlaps an existing card, nudges by the minimum distance needed
+ * to clear collisions (preferring positions that stay inside the current viewport).
+ */
+export function placeNodeInViewportCenter(
+  width: number,
+  height: number,
+  camera: WhiteboardCamera,
+  viewport: { w: number; h: number },
+  nodes: readonly WhiteboardNode[]
+): { x: number; y: number } {
+  if (viewport.w <= 0 || viewport.h <= 0 || camera.zoom <= 0) {
+    return placeStandaloneNode(width, height, nodes);
+  }
+
+  const cx = (viewport.w * 0.5 - camera.x) / camera.zoom;
+  const cy = (viewport.h * 0.5 - camera.y) / camera.zoom;
+  const idealX = cx - width * 0.5;
+  const idealY = cy - height * 0.5;
+
+  const isFree = (x: number, y: number) =>
+    !nodes.some((n) =>
+      rectsOverlap({ x, y, w: width, h: height }, n, COLLISION_MARGIN)
+    );
+
+  if (isFree(idealX, idealY)) {
+    return { x: idealX, y: idealY };
+  }
+
+  const vpLeft = -camera.x / camera.zoom;
+  const vpTop = -camera.y / camera.zoom;
+  const vpRight = (viewport.w - camera.x) / camera.zoom;
+  const vpBottom = (viewport.h - camera.y) / camera.zoom;
+  const inViewport = (x: number, y: number) =>
+    x >= vpLeft && x + width <= vpRight && y >= vpTop && y + height <= vpBottom;
+
+  type Candidate = { x: number; y: number; distSq: number };
+  const best: { inside: Candidate | null; any: Candidate | null } = {
+    inside: null,
+    any: null,
+  };
+
+  const consider = (x: number, y: number) => {
+    if (!isFree(x, y)) return;
+    const dx = x - idealX;
+    const dy = y - idealY;
+    const distSq = dx * dx + dy * dy;
+    if (best.any === null || distSq < best.any.distSq) {
+      best.any = { x, y, distSq };
+    }
+    if (inViewport(x, y) && (best.inside === null || distSq < best.inside.distSq)) {
+      best.inside = { x, y, distSq };
+    }
+  };
+
+  // Edge-adjacent candidates around any node blocking the viewport center.
+  for (const n of nodes) {
+    if (
+      !rectsOverlap({ x: idealX, y: idealY, w: width, h: height }, n, COLLISION_MARGIN)
+    ) {
+      continue;
+    }
+    consider(n.x + n.w + NODE_GAP, idealY);
+    consider(n.x - width - NODE_GAP, idealY);
+    consider(idealX, n.y + n.h + NODE_GAP);
+    consider(idealX, n.y - height - NODE_GAP);
+  }
+
+  // Expanding grid rings around the viewport center for minimal-distance clearance.
+  const step = Math.max(24, Math.min(width, height) * 0.25);
+  for (let ring = 1; ring <= 14; ring += 1) {
+    for (let gx = -ring; gx <= ring; gx += 1) {
+      for (let gy = -ring; gy <= ring; gy += 1) {
+        if (Math.abs(gx) !== ring && Math.abs(gy) !== ring) continue;
+        consider(idealX + gx * step, idealY + gy * step);
+      }
+    }
+    if (best.inside !== null) break;
+  }
+
+  if (best.inside !== null) return { x: best.inside.x, y: best.inside.y };
+  if (best.any !== null) return { x: best.any.x, y: best.any.y };
+  return placeStandaloneNode(width, height, nodes);
+}
+
+/**
  * Finds a clean non-overlapping world position for a new node of size `(w, h)`.
  * If `anchor` is provided, places to the right of `anchor` first, stepping right
  * or down until clear of existing nodes.
@@ -1561,4 +1669,217 @@ export function nextZIndex(nodes: readonly WhiteboardNode[]): number {
     if (n.z_index > max) max = n.z_index;
   }
   return max + 1;
+}
+
+export type WhiteboardReorderMode = "front" | "forward" | "backward" | "back";
+
+function sortNodesByZOrder(nodes: readonly WhiteboardNode[]): WhiteboardNode[] {
+  return nodes.toSorted(
+    (a, b) => a.z_index - b.z_index || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  );
+}
+
+/**
+ * Pure Figma-style layer reorder computation.
+ * Returns the next ordered node list when the z-order actually changes, or
+ * `null` when the requested move is a no-op (e.g. already at the boundary).
+ */
+export function computeReorderedNodeOrder(
+  nodes: readonly WhiteboardNode[],
+  ids: readonly string[],
+  mode: WhiteboardReorderMode
+): WhiteboardNode[] | null {
+  if (nodes.length <= 1 || ids.length === 0) return null;
+  const sorted = sortNodesByZOrder(nodes);
+  const selected = new Set(ids);
+  let selectedCount = 0;
+  for (const n of sorted) {
+    if (selected.has(n.id)) selectedCount += 1;
+  }
+  if (selectedCount === 0 || selectedCount === sorted.length) return null;
+
+  let next: WhiteboardNode[];
+  if (mode === "front") {
+    const unselected = sorted.filter((n) => !selected.has(n.id));
+    const chosen = sorted.filter((n) => selected.has(n.id));
+    next = [...unselected, ...chosen];
+  } else if (mode === "back") {
+    const chosen = sorted.filter((n) => selected.has(n.id));
+    const unselected = sorted.filter((n) => !selected.has(n.id));
+    next = [...chosen, ...unselected];
+  } else if (mode === "forward") {
+    next = [...sorted];
+    for (let i = next.length - 2; i >= 0; i -= 1) {
+      if (selected.has(next[i]!.id) && !selected.has(next[i + 1]!.id)) {
+        const tmp = next[i]!;
+        next[i] = next[i + 1]!;
+        next[i + 1] = tmp;
+      }
+    }
+  } else {
+    next = [...sorted];
+    for (let i = 1; i < next.length; i += 1) {
+      if (selected.has(next[i]!.id) && !selected.has(next[i - 1]!.id)) {
+        const tmp = next[i]!;
+        next[i] = next[i - 1]!;
+        next[i - 1] = tmp;
+      }
+    }
+  }
+
+  let changed = false;
+  for (let i = 0; i < sorted.length; i += 1) {
+    if (sorted[i]!.id !== next[i]!.id) {
+      changed = true;
+      break;
+    }
+  }
+  return changed ? next : null;
+}
+
+/** Pure predicate controlling whether a layer reorder action is enabled. */
+export function canReorderNodes(
+  nodes: readonly WhiteboardNode[],
+  ids: readonly string[],
+  mode: WhiteboardReorderMode
+): boolean {
+  return computeReorderedNodeOrder(nodes, ids, mode) !== null;
+}
+
+const BATCH_GRID_GAP = 28;
+const BATCH_GRID_EXISTING_OFFSET_X = 64;
+const BATCH_GRID_TARGET_LONG_EDGE = 420;
+const BATCH_GRID_MIN_SIDE = 160;
+const BATCH_GRID_MAX_SIDE = 560;
+
+export interface BatchGridItemSize {
+  naturalWidth: number;
+  naturalHeight: number;
+}
+
+export interface BatchGridPlacement {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * Normalizes a media item's natural dimensions to a balanced Figma-style grid
+ * card size (~420px long edge, each side clamped to [160, 560]).
+ */
+export function normalizeBatchGridCardSize(
+  naturalWidth: number,
+  naturalHeight: number
+): { w: number; h: number } {
+  const nw = isFiniteNumber(naturalWidth) && naturalWidth > 0 ? naturalWidth : 1024;
+  const nh = isFiniteNumber(naturalHeight) && naturalHeight > 0 ? naturalHeight : 1024;
+  const scale = BATCH_GRID_TARGET_LONG_EDGE / Math.max(nw, nh);
+  const w = Math.min(
+    BATCH_GRID_MAX_SIDE,
+    Math.max(BATCH_GRID_MIN_SIDE, Math.round(nw * scale))
+  );
+  const h = Math.min(
+    BATCH_GRID_MAX_SIDE,
+    Math.max(BATCH_GRID_MIN_SIDE, Math.round(nh * scale))
+  );
+  return { w, h };
+}
+
+/**
+ * Deterministic Figma Tidy-Up / Grid Auto-Layout placement for a batch of media
+ * items (ordered chronologically).
+ *
+ * - Columns: `min(4, max(1, ceil(sqrt(items.length))))`
+ * - Top-aligned rows, left-aligned column tracks, `GAP = 28px`
+ * - Empty board: grid centered around `(0, 0)`
+ * - Non-empty board: never moves existing nodes; places the new grid at
+ *   `(maxX + 64, minY)` to the right of existing nodes' bounding box.
+ */
+export function placeBatchInGrid(
+  items: readonly BatchGridItemSize[],
+  existingNodes: readonly Pick<WhiteboardNode, "x" | "y" | "w" | "h">[]
+): BatchGridPlacement[] {
+  if (items.length === 0) return [];
+
+  const sizes = items.map((item) =>
+    normalizeBatchGridCardSize(item.naturalWidth, item.naturalHeight)
+  );
+  const cols = Math.min(4, Math.max(1, Math.ceil(Math.sqrt(items.length))));
+  const rows = Math.ceil(items.length / cols);
+
+  const colWidths = Array.from({ length: cols }, () => 0);
+  const rowHeights = Array.from({ length: rows }, () => 0);
+  for (let i = 0; i < sizes.length; i += 1) {
+    const r = Math.floor(i / cols);
+    const c = i % cols;
+    const sz = sizes[i]!;
+    if (sz.w > colWidths[c]!) colWidths[c] = sz.w;
+    if (sz.h > rowHeights[r]!) rowHeights[r] = sz.h;
+  }
+
+  const colOffsets = Array.from({ length: cols }, () => 0);
+  for (let c = 1; c < cols; c += 1) {
+    colOffsets[c] = colOffsets[c - 1]! + colWidths[c - 1]! + BATCH_GRID_GAP;
+  }
+  const rowOffsets = Array.from({ length: rows }, () => 0);
+  for (let r = 1; r < rows; r += 1) {
+    rowOffsets[r] = rowOffsets[r - 1]! + rowHeights[r - 1]! + BATCH_GRID_GAP;
+  }
+
+  const totalW =
+    colWidths.reduce((sum, w) => sum + w, 0) + Math.max(0, cols - 1) * BATCH_GRID_GAP;
+  const totalH =
+    rowHeights.reduce((sum, h) => sum + h, 0) + Math.max(0, rows - 1) * BATCH_GRID_GAP;
+
+  let originX: number;
+  let originY: number;
+  if (existingNodes.length === 0) {
+    originX = Math.round(-totalW / 2);
+    originY = Math.round(-totalH / 2);
+  } else {
+    let maxX = -Infinity;
+    let minY = Infinity;
+    for (const node of existingNodes) {
+      if (node.x + node.w > maxX) maxX = node.x + node.w;
+      if (node.y < minY) minY = node.y;
+    }
+    originX = Math.round(maxX + BATCH_GRID_EXISTING_OFFSET_X);
+    originY = Math.round(minY);
+  }
+
+  return sizes.map((sz, i) => {
+    const r = Math.floor(i / cols);
+    const c = i % cols;
+    return {
+      x: originX + colOffsets[c]!,
+      y: originY + rowOffsets[r]!,
+      w: sz.w,
+      h: sz.h,
+    };
+  });
+}
+
+/**
+ * Local upload placeholders (`wb-drop-*` with empty `file_path`) are purely
+ * client-transient UI state: they render a standard upload spinner (never the
+ * AI image-generation skeleton) and are never persisted into `.cboard.json`.
+ */
+export function isLocalUploadPlaceholder(
+  node: Pick<WhiteboardNode, "pending_task" | "asset">
+): boolean {
+  return Boolean(
+    node.pending_task?.task_id.startsWith("wb-drop-") && !node.asset.file_path
+  );
+}
+
+/** Returns a document snapshot with all local upload placeholders stripped. */
+export function stripLocalUploadPlaceholders(
+  doc: WhiteboardDocument
+): WhiteboardDocument {
+  if (!doc.nodes.some(isLocalUploadPlaceholder)) return doc;
+  return {
+    ...doc,
+    nodes: doc.nodes.filter((n) => !isLocalUploadPlaceholder(n)),
+  };
 }

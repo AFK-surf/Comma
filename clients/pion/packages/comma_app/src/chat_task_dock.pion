@@ -375,8 +375,9 @@ fn chat_dock_node(a : view::View, m : comma_app_state::AppModel, thread : String
   }, at_start=false)
   let docked = signals::computed(fn(_was : Option[Array[comma_app_state::DockTask]]) { if home { m.home_dock(messages()) } else { m.chat_dock(messages()) } })
   let show_message = fn(message : String) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep(thread, message))) }
+  let show_message = tray_dock_show(a, show_message)
   let acts = DockActs::{
-    open: Some(fn(t : comma_app_state::DockTask) { open_task_in(Some(m), t.item.id) }),
+    open: Some(tray_then_main1(a, fn(t : comma_app_state::DockTask) { open_task_in(Some(m), t.item.id) })),
     dismiss: Some(fn(ts : Array[comma_app_state::DockTask]) {
       // (each at the run it shows: one that runs again docks again)
       let runs : Array[(String, Int64)] = []
@@ -499,6 +500,7 @@ fn chat_dock_node(a : view::View, m : comma_app_state::AppModel, thread : String
     }
   }, reveal_card=fn(c : AttentionCard) {
     run.set(None)
+    if tray_dock_card(a, m, c) { return }
     if threaded() {
       // (only a card inside a folded thread opens that thread beside the chat; one the chat shows itself is shown where
       // it is, brought `3xl` under the thread's top and lit in place (`revealMessageHandle`), even on a root whose

@@ -1,0 +1,137 @@
+// What a generated UI marks things with, and what it does as its state shows and hides parts of it.
+
+import "comma_app_state"
+import "comma_icons"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+fn dm_view(state : String, children : String, more~ : String = "") -> String {
+  "{\"version\":5,\"state\":{" + state + "},\"summary\":\"s\",\"view\":{\"type\":\"surface\"," + more + "\"children\":[" + children + "]}}"
+}
+
+fn dm_tile(payload : String, size : ViewSize, h : Double, opened~ : signals::Ref[Int] = signals::ref_new(0)) -> ui::Tester {
+  du_tile(comma_app_state::AppModel::new(), payload, size, if size is ViewSize::Expanded { 520.0 } else { 320.0 }, h, opened~)
+}
+
+fn dm_y(t : ui::Tester, words : String) -> Double {
+  match ux_word_rect(t, words) {
+    Some(r) => r.1
+    None => -1.0
+  }
+}
+
+test "declarative UI sets a figure's sign once, before digits, and none on words" {
+  let words = fn(value : String, unit : String) -> (String, String) {
+    match json::parse("{\"value\":" + value + ",\"unit\":\"" + unit + "\"}") {
+      Ok(j) => duv_figure_words(j, [])
+      Err(_) => ("unread", "")
+    }
+  }
+  for c in [
+    ("1200", "$", "$1,200", ""), ("\"1,200\"", "$", "$1,200", ""), ("\"$1,200\"", "$", "$1,200", ""), ("\"~12k\"", "US$", "~US$12k", ""),
+    ("\"N/A\"", "$", "N/A", ""), ("\"—\"", "¥", "—", ""), ("\"—\"", "%", "—", ""), ("82", "%", "82%", ""), ("\"82%\"", "%", "82%", ""),
+    ("7500", "步", "7,500", "步"), ("2026", "年", "2026", "年"),
+  ] {
+    let said = words(c.0, c.1)
+    debug_assert(said == (c.2, c.3), "\{c.0} \{c.1}: \{said.0} \{said.1}")
+  }
+}
+
+test "declarative UI draws where a thing stands, its people and its service" {
+  for name in ["github", "linear", "slack", "notion", "figma", "stripe", "google", "gmail", "google-calendar", "google-drive", "google-meet", "zoom", "microsoft-teams", "outlook", "telegram", "wechat", "feishu", "dropbox", "hubspot"] {
+    match duv_brand(Some(name)) {
+      Some(logo) => debug_assert(comma_icons::brand_logo(logo) is Some(_), "the logo of \{name}")
+      None => debug_assert(false, "\{name} is a service")
+    }
+  }
+  debug_assert(duv_face_pile(3) == (3, 0) && duv_face_pile(4) == (2, 2), "three places in all")
+  let rows = "{\"type\":\"list\",\"items\":[{\"title\":\"Signed\",\"status\":\"done\"},{\"title\":\"Icons\",\"icon\":\"figma\",\"status\":\"failed\",\"people\":[\"Lin\",\"Mei\",\"Sam\",\"Ana\"]},{\"title\":\"Notes\",\"people\":[\"Lin\"]}]}"
+  let t = dm_tile(dm_view("", rows, more="\"title\":\"Release\",\"status\":\"active\",\"people\":[\"Mei\",\"Sam\"],"), ViewSize::Expanded, 400.0)
+  for said in [msg("tasks_done"), msg("tasks_activity_failed"), msg("tasks_in_progress"), "Lin, Mei, Sam, Ana", "Lin", "Mei, Sam"] {
+    debug_assert(t.query(view::Role::Image, label=said) is Some(_), "read out: \{said}")
+  }
+  debug_assert(ux_word_rect(t, "+2") is Some(_), "the rest counted")
+  // (one face leads its row; faces and a status that do not lead stand at its end)
+  let title = match ux_word_rect(t, "Notes") { Some(r) => r.0; None => 0.0 }
+  debug_assert(t.get(view::Role::Image, label="Lin").rect.0 < title, "one face leads")
+  debug_assert(t.get(view::Role::Image, label="Lin, Mei, Sam, Ana").rect.0 > title + 100.0, "several end the row")
+  t.dispose()
+}
+
+test "declarative UI leaves no control to press, focus or read where a tile had no room for it" {
+  let part = "{\"type\":\"metric\",\"label\":\"Part\",\"value\":7}"
+  let payload = dm_view("", part + "," + part + "," + part + ",{\"type\":\"button\",\"label\":\"Below\",\"action\":{\"expand\":true}}")
+  let opened : signals::Ref[Int] = signals::ref_new(0)
+  let roomy = dm_tile(payload, ViewSize::Large, 400.0, opened~)
+  let at = roomy.get(view::Role::Button, label="Below").rect
+  debug_assert(du_tab_to(roomy, "Below"), "by Tab where it shows")
+  debug_assert(du_press(roomy, "Below") && opened.v == 1, "and by a press")
+  roomy.dispose()
+  let t = dm_tile(payload, ViewSize::Large, 154.0, opened~)
+  debug_assert(t.query(view::Role::Button, label="Below") is None, "not read out")
+  debug_assert(!du_tab_to(t, "Below"), "no focus")
+  for y in [120.0, 130.0, 140.0, 150.0, 160.0, 180.0, 200.0] { t.tap(at.0 + at.2 * 0.5, y) }
+  t.run_for(100.0)
+  debug_assert(opened.v == 1, "no press")
+  t.dispose()
+}
+
+test "declarative UI lays a grid out by the parts its state shows" {
+  let grid = fn(hidden : String) -> String {
+    dm_view("\"on\":false", "{\"type\":\"grid\",\"cols\":2,\"children\":[{\"type\":\"metric\",\"label\":\"First\",\"value\":\"41\"}," + hidden + "{\"type\":\"metric\",\"label\":\"Third\",\"value\":\"43\"}]},{\"type\":\"button\",\"label\":\"Show\",\"action\":{\"toggle\":\"on\"}}")
+  }
+  let high = fn(t : ui::Tester) -> Double { match ux_word_rect(t, "41") { Some(r) => r.3; None => 0.0 } }
+  let alone = dm_tile(grid(""), ViewSize::Expanded, 500.0)
+  let plain = high(alone)
+  alone.dispose()
+  let t = dm_tile(grid("{\"type\":\"metric\",\"label\":\"Second\",\"value\":\"1,234,567,890,123,456\",\"when\":\"on\"},"), ViewSize::Expanded, 500.0)
+  debug_assert((dm_y(t, "Third") - dm_y(t, "First")).abs() <= 0.5, "no hole for the hidden one")
+  debug_assert((high(t) - plain).abs() <= 0.5, "nor its size: \{high(t)}, \{plain}")
+  debug_assert(du_press(t, "Show"), "shown")
+  debug_assert((dm_y(t, "Second") - dm_y(t, "First")).abs() <= 0.5 && dm_y(t, "Third") > dm_y(t, "First") + 20.0, "in its place, the next on another line")
+  debug_assert(high(t) < plain - 2.0, "one size for all, the longest's: \{high(t)}, \{plain}")
+  t.dispose()
+}
+
+test "declarative UI drops a tile's rows as its state brings more than it has room for" {
+  for wrap in [("", ""), ("{\"type\":\"inset\",\"children\":[", "]}")] {
+    let items : Array[String] = ["{\"title\":\"Add\",\"action\":{\"toggle\":\"on\"}}"]
+    for i in 1..<9 { items.push("{\"title\":\"Row \{i}\",\"when\":\"on\"}") }
+    let t = dm_tile(dm_view("\"on\":false", wrap.0 + "{\"type\":\"list\",\"items\":[" + items.join(",") + "]}" + wrap.1), ViewSize::Large, 180.0)
+    let count = fn() -> Int {
+      let mut n = 0
+      for i in 1..<9 {
+        match ux_word_rect(t, "Row " + i.to_string()) {
+          Some(r) => {
+            n += 1
+            debug_assert(r.1 + r.3 <= 180.0, "row \{i} whole in the tile: \{r.1 + r.3}")
+          }
+          None => ()
+        }
+      }
+      n
+    }
+    debug_assert(ux_word_rect(t, "Add") is Some(_) && count() == 0, "one row alone")
+    debug_assert(du_press(t, "Add"), "more rows")
+    debug_assert(count() >= 2 && count() < 8, "as many as fit: \{count()}")
+    debug_assert(du_press(t, "Add") && count() == 0 && ux_word_rect(t, "Add") is Some(_), "and one again")
+    t.dispose()
+  }
+}
+
+test "declarative UI keeps the tab turned to as a new version puts other tabs before it" {
+  let tabs = fn(id : String) -> String {
+    "{\"type\":\"tabs\",\"id\":\"" + id + "\",\"items\":[{\"id\":\"a\",\"label\":\"" + id + " A\",\"body\":[{\"type\":\"text\",\"text\":\"" + id + " panel A\"}]},{\"id\":\"b\",\"label\":\"" + id + " B\",\"body\":[{\"type\":\"text\",\"text\":\"" + id + " panel B\"}]}]}"
+  }
+  let now = signals::signal(du_live_view(tabs("Main")))
+  let t = du_live(comma_app_state::AppModel::new(), now)
+  let tab = t.get(view::Role::Radio, label="Main B").rect
+  t.tap(tab.0 + tab.2 / 2.0, tab.1 + tab.3 / 2.0)
+  t.run_for(400.0)
+  now.set(du_live_view(tabs("New") + "," + tabs("Main")))
+  t.draw()
+  debug_assert(ux_word_rect(t, "Main panel B") is Some(_) && ux_word_rect(t, "New panel A") is Some(_), "each its own")
+  t.dispose()
+}

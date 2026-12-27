@@ -24,7 +24,9 @@ import type { CommaConversation, CommaSkill } from "@comma/core/api-schemas";
 import { useCall, useTopic, type Collaboration } from "@comma/core-client";
 import { useNavigate } from "@tanstack/react-router";
 import { openTaskTarget } from "./tasks/openTaskTarget";
+import { HomeDesk } from "./home/HomeDesk";
 import { HomeFirstPrinciples } from "./home/HomeFirstPrinciples";
+import { useHomeSpacesEnabled } from "./homeSpacesFlag";
 import { HomeRouterThreadProvider } from "./router-threads/routerThreadHost";
 import { HomeThreadDeepLink } from "./router-threads/HomeThreadDeepLink";
 import { useUpcomingMeetings } from "./meetings/useUpcomingMeetings";
@@ -892,6 +894,7 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   // them once, with every app it connected (useOnboardingRoutines). Read
   // before or under it, they would start before any app is connected and
   // restart with each connection.
+  const Home = useHomeSpacesEnabled() ? HomeDesk : HomeFirstPrinciples;
   const onboardingAhead = useOnboardingAhead();
   const timezone = useMemo(() => Intl.DateTimeFormat().resolvedOptions().timeZone, []);
   const shown = useTopic(
@@ -1283,7 +1286,7 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   );
 
   return (
-    <HomeFirstPrinciples
+    <Home
       collaborations={collaborationsValue?.items ?? undefined}
       currentUserId={auth?.userId ?? undefined}
       greetingName={greetingName}

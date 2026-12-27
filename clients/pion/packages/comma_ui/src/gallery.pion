@@ -183,7 +183,7 @@ pub fn shell_page(root : view::View) -> Unit {
   layer_node(root, layer)
   let _ = root.box(fn(win : view::View) -> Unit {
     let _ = win.fill().ground(view::Live::By(fn() { colors().bg_window }))
-    let _ = window_bar_node(win, fn() { "Search  ⌘K" }, fn() { () }, fn() { () }, trailing=fn(t : view::View) {
+    let _ = window_bar_node(win, fn() { "Use ⌘K for search" }, fn() { () }, fn() { () }, trailing=fn(t : view::View) {
       let _ = shell_icon_button_node(t, comma_icons::outlined_settings_gear_2, fn() { "Settings" }, fn() { () })
     })
     let _ = win.box(fn(body : view::View) -> Unit {

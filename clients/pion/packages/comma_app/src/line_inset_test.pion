@@ -259,12 +259,12 @@ test "Chat: a composer's words have the room its border leaves them, at 1x and a
 test "Drive: the selection's bar is measured with its pills' borders as the screen lays them out" {
   for scale in [1.0, 2.0] {
     set_drive_writer(Some(DriveWriter::{ delete: fn(_d : DriveDeletion, _done : (String) -> Unit) { () } }))
-    let (m, _fx, t) = dg_drive([dg_file("f-1", "one.txt")], w=960.0, h=800.0, scale~)
+    let (m, _fx, t) = dg_drive([dg_file("f-1", "one.txt")], w=950.0, h=800.0, scale~)
     // (the rail so wide that the bar has no room beside it with borders of 1px, and has with borders of half a point)
     let rail = (m.route_width() - drive_selection_bar_width(1, true, comma_tokens::border_width_default)).floor() + 1.0
-    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(drive_rail_pref, rail.to_int().to_string()))))
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::sidebar_width_pref, rail.to_int().to_string()))))
     t.run_for(400.0)
-    debug_assert((t.get(view::Role::Group, label=msg("drive_spaces")).rect.2 - rail).abs() <= 1.0, "the rail \{rail.to_string()} wide: \{t.get(view::Role::Group, label=msg("drive_spaces")).rect.2.to_string()}")
+    debug_assert((t.get(view::Role::Group, label=msg("drive_region")).rect.2 - rail).abs() <= 1.0, "the rail \{rail.to_string()} wide: \{t.get(view::Role::Group, label=msg("drive_region")).rect.2.to_string()}")
     let r = t.get(view::Role::Button, label="one.txt").rect
     t.move_to(r.0 + 40.0, r.1 + r.3 / 2.0)
     t.run_for(100.0)

@@ -1,0 +1,38 @@
+test "chat: Mini App build Task shows building placeholder before deploy and upgrades to live card after deploy" {
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "u-1", from: "", at_ms: now - 120000L, parts: [comma_app_state::Part::Said("Build a sketchpad app")] },
+    comma_app_state::Message::{ id: "a-1", from: "Comma", at_ms: now - 60000L, parts: [comma_app_state::Part::Markdown("Building your Comma app."), comma_app_state::Part::TaskCard("t-q4")] },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMiniApps([("t-q4", comma_app_state::TaskMiniApp::{ app_id: "app-sketchpad", name: "Sketchpad", latest_version: 0L, group_id: "g-smoke", is_collab: false, review_version: 0L })]))))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("mini_app_building_status")), "shows Comma App building placeholder: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "Sketchpad"), "shows app name on placeholder")
+
+  // Skeleton shimmer animation must be paint-only (zero tree relayouts across the sweep cycle).
+  for i = 0; i < 12; i = i + 1 {
+    t.run_for(120.0)
+    let laid = t.frame_perf().tree_laid
+    debug_assert(laid == 0, "skeleton shimmer frame \{i} must not relayout: tree_laid=\{laid}")
+  }
+
+  // Under reduced motion, both sheen and spinner stop without relayout.
+  ui::set_reduced_motion(Some(true))
+  t.run_for(200.0)
+  debug_assert(t.frame_perf().tree_laid == 0, "reduced motion must not relayout")
+  ui::set_reduced_motion(None)
+
+  // Once version 1 deploys, the card upgrades in place to the live Mini App launch card.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMiniApps([("t-q4", comma_app_state::TaskMiniApp::{ app_id: "app-sketchpad", name: "Sketchpad", latest_version: 1L, group_id: "g-smoke", is_collab: false, review_version: 1798384000000L })]))))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("mini_app_cover_version", args=[("version", "1")])), "upgrades to live Mini App launch card: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("mini_app_building_status")), "hides building placeholder once deployed")
+
+  // Non-Mini-App Task shows neither.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMiniApps([]))))
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("mini_app_building_status")), "hides placeholder for non-Mini-App Task")
+  t.dispose()
+}

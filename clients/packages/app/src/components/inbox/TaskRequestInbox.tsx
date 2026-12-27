@@ -737,7 +737,7 @@ export function InboxJoinedRowView({
           }
           avatarLabel={personName(row.person, messages)}
           badge={<PeopleCircleFilledIcon />}
-          badgeTone="success"
+          badgeTone="pink"
           className={inboxItemHover}
           selected={menu.isOpen}
           subtitle={messages.people_joined_detail()}

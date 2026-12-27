@@ -603,6 +603,7 @@ pub fn Shortcut::title_key(self : Shortcut) -> String {
     Shortcut::NewTask => "settings_new_task"
     Shortcut::HistoryBack => "settings_history_back"
     Shortcut::HistoryForward => "settings_history_forward"
+    Shortcut::TogglePageSidebar => "settings_toggle_page_sidebar"
     Shortcut::ToggleRightSidebar => "settings_toggle_right_sidebar"
     Shortcut::ToggleCommaChat => "settings_toggle_comma_chat"
     Shortcut::Escape => "common_close"

@@ -1,34 +1,13 @@
-// comma_app_state: the folds at their hard widths, the rail fold's spring, shortcuts (chords, sequences and their
+// comma_app_state: the rail fold's spring, shortcuts (chords, sequences and their
 // timeout, typing), history, Settings over a route, the resize settle, paused surfaces, sign-in, Theme Studio, and the
 // fixture's filters and dates.
 
 import "signals"
 
-test "Home's rails fold exactly at 681 and 997, both ways, with no hysteresis" {
-  debug_assert(home_greet_fold_width == 681.0 && home_tasks_fold_width == 997.0, "the thresholds")
-  let open = rail_folds_open
-  debug_assert(resolve_rail_folds(open, 997.0) == open, "both rails at 997")
-  let one = resolve_rail_folds(open, 996.0)
-  debug_assert(one == RailFolds::{ greet: false, tasks: true }, "Tasks yields first below 997 (Greeting kept)")
-  let none = resolve_rail_folds(one, 680.0)
-  debug_assert(none == RailFolds::{ greet: true, tasks: true }, "no rail below 681")
-  debug_assert(resolve_rail_folds(none, 681.0) == one, "back at 681 at once")
-  debug_assert(resolve_rail_folds(one, 997.0) == open, "and at 997")
-  // (the Chat Sidebar open: Tasks keeps its column and Greeting yields)
-  debug_assert(resolve_rail_folds(open, 996.0, tasks_first=true) == RailFolds::{ greet: true, tasks: false }, "tasks first")
-  // (an unchanged answer is the same value)
-  debug_assert(physical_equal(resolve_rail_folds(one, 900.0), one), "previous kept when nothing changes")
-}
-
-test "Home without threads keeps Greeting at 1440 and 1024, and folds both below 681" {
+test "a route takes the window less the icon rail and its gutter, and transitions stand down while the window moves" {
   let wide = AppModel::new(w=1440.0, h=900.0)
   debug_assert(wide.route_width() == 1440.0 - left_rail_width - 4.0, "route width \{wide.route_width()} (4px window gutter)")
-  debug_assert(!wide.folds.get().greet && wide.folds.get().tasks, "1440: Decision Deck is a popup")
-  let narrow = AppModel::new(w=1024.0, h=700.0)
-  debug_assert(narrow.route_width() < home_tasks_fold_width, "1024: \{narrow.route_width()}")
-  debug_assert(!narrow.folds.get().greet && narrow.folds.get().tasks, "1024: right deck folds first while left greeting stays")
   let _ = wide.dispatch(AppAction::Resized(700.0, 700.0, 10.0))
-  debug_assert(wide.folds.get().greet && wide.folds.get().tasks, "a resize under 681 of route folds both rails")
   debug_assert(!wide.resize.get().transitions_on(), "while the window moves, transitions stand down")
   let _ = wide.dispatch(AppAction::Tick(509.0))
   debug_assert(!wide.resize.get().transitions_on(), "still within the quiet period")
@@ -680,13 +659,6 @@ test "settings platform & canonical IDs: Permissions shown on macOS and Web only
   debug_assert(mt.thread_title("t-unpaged-2") == "Before Sign Out", "thread title stored again")
   let _ = mt.dispatch(AppAction::SignedOut)
   debug_assert(mt.thread_title("t-unpaged-2") == "", "thread title cleared on sign out")
-}
-
-test "Home with the sidebar open at 1440 keeps Greeting when threads are off" {
-  let m = AppModel::new(w=1440.0, h=900.0)
-  let _ = m.dispatch(AppAction::ToggleRightSidebar)
-  debug_assert(!m.rt_enabled() && m.right_sidebar_open.get(), "threads off, sidebar open")
-  debug_assert(!m.folds.get().greet && m.folds.get().tasks, "only Greeting occupies a rail")
 }
 
 test "Group keeps the last person and submits the remaining selection in order" {

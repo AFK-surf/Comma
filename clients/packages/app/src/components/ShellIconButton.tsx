@@ -65,6 +65,7 @@ export function ShellIconButton({
   controls,
   disabled = false,
   expanded,
+  expandedIcon,
   icon,
   iconClassName,
   label,
@@ -84,6 +85,8 @@ export function ShellIconButton({
   controls?: string;
   disabled?: boolean;
   expanded?: boolean;
+  /** What the icon turns into while `expanded`. */
+  expandedIcon?: AppIconName;
   icon: AppIconName;
   iconClassName?: string;
   label: string;
@@ -124,7 +127,19 @@ export function ShellIconButton({
           className
         )}
         disabled={disabled}
-        icon={<AppIcon name={icon} className={cx("comma-input-icon", iconClassName)} />}
+        icon={
+          expandedIcon ? (
+            <span className="comma-icon-swap" data-on={expanded === true}>
+              <AppIcon className={cx("comma-input-icon", iconClassName)} name={icon} />
+              <AppIcon
+                className={cx("comma-input-icon", iconClassName)}
+                name={expandedIcon}
+              />
+            </span>
+          ) : (
+            <AppIcon className={cx("comma-input-icon", iconClassName)} name={icon} />
+          )
+        }
         tone={tone}
         {...eventProps}
         {...expandedProps}

@@ -123,6 +123,7 @@ fn main() -> Int {
   }
   failed += passage_shots(dir, wanted)
   failed += point_ask_morph_shots(dir, wanted)
+  failed += tray_chat_shots(dir, wanted)
   failed += home_reel_step_shots(dir, wanted)
   failed += home_card_shots(dir, wanted)
   failed += chat_file_shots(dir, wanted)
@@ -142,6 +143,7 @@ fn main() -> Int {
   failed += tkl_shots(dir, wanted)
   failed += component_state_matrix_shots(dir, wanted)
   failed += whiteboard_shots(dir, wanted)
+  failed += shell_split_shots(dir, wanted)
   let pages = shot_pages()
   // (two pictures on one page number would render as one another: refused before any is drawn)
   let fault = match shot_pages_fault(pages) {

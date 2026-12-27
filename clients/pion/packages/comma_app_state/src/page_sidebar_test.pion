@@ -1,0 +1,56 @@
+// The pages' sidebars: one width kept on this device, each page's own fold, and what a route's width allows
+// (routeSplitLayout.test.ts, sidebarPreferences.test.ts).
+
+import "comma_tokens"
+
+fn keep(m : AppModel, pref : String, v : String) -> Unit {
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(pref, v))))
+}
+
+test "the pages with a sidebar, whatever is open in them" {
+  debug_assert(Route::Home.sidebar_page() == Some(SidebarPage::HomeSide) && Route::Chat("c-1").sidebar_page() == Some(SidebarPage::HomeSide), "Home")
+  debug_assert(Route::Place(Nav::Inbox).sidebar_page() == Some(SidebarPage::InboxSide) && Route::InboxOpen("t-1").sidebar_page() == Some(SidebarPage::InboxSide), "Inbox")
+  debug_assert(Route::Place(Nav::People).sidebar_page() == Some(SidebarPage::PeopleSide), "People")
+  debug_assert(Route::Place(Nav::Drive).sidebar_page() == Some(SidebarPage::DriveSide), "Drive")
+  debug_assert(Route::Tasks(TasksView::Board, None, None).sidebar_page() is None && Route::Place(Nav::Apps).sidebar_page() is None && Route::Place(Nav::Plugins).sidebar_page() is None, "Tasks, Apps and Plugins fill the route")
+  for i, p in sidebar_pages {
+    debug_assert(p.index() == i, "in its place")
+  }
+}
+
+test "one width for every page, within its bounds; anything unreadable the usual one" {
+  let m = AppModel::new(w=1440.0, h=900.0)
+  debug_assert(m.page_sidebar_width() == comma_tokens::shell_sidebar_width, "336 at first")
+  keep(m, sidebar_width_pref, "400.4")
+  debug_assert(m.page_sidebar_width() == 400.0, "whole")
+  keep(m, sidebar_width_pref, "10")
+  debug_assert(m.page_sidebar_width() == comma_tokens::shell_sidebar_min_width, "no narrower")
+  keep(m, sidebar_width_pref, "9999")
+  debug_assert(m.page_sidebar_width() == comma_tokens::shell_sidebar_max_width, "no wider")
+  keep(m, sidebar_width_pref, "wide")
+  debug_assert(m.page_sidebar_width() == comma_tokens::shell_sidebar_width, "unreadable: the usual one")
+}
+
+test "a page's fold is its own" {
+  let m = AppModel::new(w=1440.0, h=900.0)
+  keep(m, SidebarPage::InboxSide.folded_pref(), "true")
+  for p in sidebar_pages {
+    debug_assert(m.page_sidebar_folded(p) == (p == SidebarPage::InboxSide), "the Inbox alone")
+  }
+}
+
+test "a route too narrow for two shows one; a canvas that asks for more crowds the sidebar out" {
+  let one = comma_tokens::shell_single_page_width
+  debug_assert(split_room(one, 336.0) == SplitRoom::{ single: true, crowded: false }, "772: one at a time")
+  debug_assert(split_room(one + 1.0, 336.0) == SplitRoom::{ single: false, crowded: false }, "773: both")
+  debug_assert(split_room(1156.0, 336.0, wants=821.0).crowded && !split_room(1157.0, 336.0, wants=821.0).crowded, "a thread beside the chat: both from 336 + 821")
+  debug_assert(!split_room(one, 336.0, wants=821.0).crowded, "one at a time: nothing to crowd out")
+}
+
+test "the canvas keeps its least: a sidebar narrows to its own first, and is dragged no wider than the room" {
+  debug_assert(split_side_drawn(1392.0, 456.0) == 456.0, "room for it")
+  debug_assert(split_side_drawn(800.0, 456.0) == 375.0, "800 less the canvas's 425")
+  debug_assert(split_side_drawn(700.0, 456.0) == comma_tokens::shell_sidebar_min_width, "never under its own least")
+  debug_assert(split_side_most(1392.0) == comma_tokens::shell_sidebar_max_width && split_side_most(800.0) == 375.0, "a drag's most")
+  debug_assert(split_side_most(1200.0, wants=821.0) == 379.0, "beside a canvas that asks for more")
+}

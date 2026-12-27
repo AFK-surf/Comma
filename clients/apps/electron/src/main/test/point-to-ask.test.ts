@@ -385,6 +385,52 @@ it("uses the accepted question as the history boundary across pre-ACK updates, r
     submit.text,
   ]);
 });
+it("prefers an exact reply over an earlier mixed reply in the same snapshot and across incremental SSE / thread pushes", async () => {
+  const t = setup();
+  await t.start();
+  await t.act(select);
+  await t.act(submit);
+  t.push([
+    { role: "user", messageId: "user" },
+    message("mixed-first", ["user", "external"]),
+  ]);
+  expect(t.state.status).toBe("mixed_done");
+  expect(t.state.messages.map((m) => m.text)).toEqual([submit.text]);
+  t.push([
+    { role: "user", messageId: "user" },
+    message("mixed-first", ["user", "external"]),
+    message("exact-second", ["user"]),
+  ]);
+  expect(t.state.status).toBe("answered");
+  expect(t.state.messages.map((m) => m.text)).toEqual([submit.text, "exact-second"]);
+
+  let emitThread!: Parameters<NonNullable<PointToAskDeps["subscribeThread"]>>[2];
+  const stopThread = vi.fn();
+  const subscribeThread = vi.fn<NonNullable<PointToAskDeps["subscribeThread"]>>(
+    async (_workspace, _rootMessageId, update) => {
+      emitThread = update;
+      return stopThread;
+    }
+  );
+  const threaded = setup(true, { subscribeThread, routerThreadsEnabled: () => true });
+  await threaded.start();
+  await threaded.act(select);
+  await threaded.act(submit);
+  threaded.push([
+    { role: "user", messageId: "user" },
+    message("mixed-home", ["user", "external"]),
+  ]);
+  expect(threaded.state.status).toBe("mixed_done");
+  expect(threaded.state.messages.map((m) => m.text)).toEqual([submit.text]);
+  emitThread({
+    messages: [message("exact-thread", ["user"])],
+  } as Parameters<typeof emitThread>[0]);
+  expect(threaded.state.status).toBe("answered");
+  expect(threaded.state.messages.map((m) => m.text)).toEqual([
+    submit.text,
+    "exact-thread",
+  ]);
+});
 it("links to Home for a new unattributed reply only and never exposes its text", async () => {
   const t = setup();
   await t.start();

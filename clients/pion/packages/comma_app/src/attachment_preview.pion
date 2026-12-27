@@ -692,12 +692,12 @@ fn html_picture_end(s : String, i : Int) -> Int {
 /// The card of the file `name` (its media key `key`) an Agent sent, in `parent` (AttachmentPreviewCard): its type, name and
 /// Open, then its picture; pressed, previewed in the Chat Sidebar.
 pub fn attachment_preview_node(parent : view::View, m : comma_app_state::AppModel, key : String, name : String, mime : String, size : Int64, kind : comma_app_state::FileCard) -> Unit {
-  let open = fn() { preview_in_sidebar(m, key) }
+  let open = tray_then_main(parent, fn() { preview_in_sidebar(m, key) })
   let label = msg("common_open") + " " + name
   let type_ = file_type_label(name, mime)
   let facts = if size > 0L { type_ + " · " + comma_app_state::attachment_size_label(size) } else { type_ }
   let act = fn(head : view::View) -> () -> Bool {
-    match file_open_in(m, key, name, false) {
+    match tray_open_in(head, file_open_in(m, key, name, false)) {
       Some(o) => file_open_in_node(head, o, primary=(label, open))
       None => preview_card_action(head, fn() { label }, fn() { msg("common_open") }, open)
     }

@@ -83,7 +83,8 @@ defmodule Comma.Whiteboards do
 
   @doc """
   Returns true when `path` is a valid `/uploads/...` path referenced by at least
-  one node on `board` (`asset.file_path`, `asset.poster_path`, or `source_file_path`).
+  one node on `board` (`asset.file_path`, `asset.poster_path`, `video.poster_path`,
+  or `source_file_path`).
   """
   @spec board_references_upload_path?(term(), term()) :: boolean()
   def board_references_upload_path?(%{"nodes" => nodes}, path)
@@ -92,9 +93,11 @@ defmodule Comma.Whiteboards do
       Enum.any?(nodes, fn
         %{} = node ->
           asset = if is_map(node["asset"]), do: node["asset"], else: %{}
+          video = if is_map(node["video"]), do: node["video"], else: %{}
 
           asset["file_path"] == path or
             asset["poster_path"] == path or
+            video["poster_path"] == path or
             node["source_file_path"] == path
 
         _ ->
@@ -738,7 +741,8 @@ defmodule Comma.Whiteboards do
          :ok <- validate_field_hlcs(node["field_hlcs"]),
          :ok <- validate_crop(node["crop"]),
          :ok <- validate_pending_task(node["pending_task"]),
-         :ok <- validate_asset(node["asset"], node["pending_task"]) do
+         :ok <- validate_asset(node["asset"], node["pending_task"]),
+         :ok <- validate_video(node["video"]) do
       :ok
     end
   end
@@ -817,6 +821,31 @@ defmodule Comma.Whiteboards do
 
   defp validate_asset(_asset, _pending_task),
     do: {:error, {:bad_request, "asset must be an object"}}
+
+  defp validate_video(nil), do: :ok
+
+  defp validate_video(video) when is_map(video) do
+    case Map.get(video, "poster_path") do
+      nil ->
+        :ok
+
+      "" ->
+        :ok
+
+      path when is_binary(path) ->
+        if valid_upload_path?(path) do
+          :ok
+        else
+          {:error, {:bad_request, "video.poster_path must match /uploads/<token>-<name>"}}
+        end
+
+      _other ->
+        {:error, {:bad_request, "video.poster_path must be a string"}}
+    end
+  end
+
+  defp validate_video(_video),
+    do: {:error, {:bad_request, "video must be an object"}}
 
   defp validate_pending_task(nil), do: :ok
 

@@ -119,6 +119,10 @@ pub fn floating_router(f : Frame) -> Unit {
       }))
       let _ = holder.box(fn(area : view::View) -> Unit {
         let _ = area.fill().points(view::Live::Is(false))
+        // (with the card's edge as the Chat Sidebar comes and goes)
+        if signals::untracked(fn() { shell_split.get(area) }) is Some(split) {
+          let _ = area.drawn_off(view::Live::By(fn() { (split.behind(area), 0.0) }))
+        }
         router_launcher(area, f, r)
         router_window(area, f, r)
       })

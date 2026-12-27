@@ -14,6 +14,7 @@ to this file.
 - `comma_workspace`: a workspace's kind and grants (`workspace-capabilities.ts`), the only place a kind's string is
   read; the core, the bridge and the pages ask it (`scripts/check-i18n-usage.mjs` holds it so).
 - `comma_ui`: the component library: Comma's look over Invar's headless controls, view tree and motion.
+- `comma_liquid`: the Liquid Glass kit for surfaces standing on a system backdrop (`comma_ui::backdrop_liquid`), the only package outside `comma_mobile` that depends on `lg`.
 - `comma_app_state`: the app's state without IO. `AppModel` (signals) changes only through `AppModel::dispatch(AppAction)`, which returns the `Effect`s the host carries out; a capability the host lacks (`MoreFeed::Abilities`) is said, never waited on. Fixture data is made up (`lin@example.com`).
 - `comma_app`: the pages, command palette, Chat Sidebar and cards over `comma_ui` and `AppModel`; `app_root` is the whole app. Web views (PDF, Mini Apps, security check, the sidebar's browser) are the host's, mounted in their slots.
 - `comma_ui_shots`: offscreen pictures named as the React parity baselines are.
@@ -31,7 +32,7 @@ to this file.
 
 - No design number is typed by hand. A token comes from `comma_tokens`. A Tailwind step is `tw(n)` (`src/tw.pion`). A
   component's arbitrary value (`px-[14px]`, `rounded-[5px]`) is written where it is used, with the class it comes from
-  in a comment. If a value is missing from Comma's tokens, add it in `clients/shared/tokens` first, then regenerate.
+  in a comment. If a value is missing from Comma's tokens, add it in `clients/shared/tokens` first, then regenerate. The macOS menu bar chat panel (`tray_chat.pion`) keeps what was measured on its reference recording, each number with its source in a comment.
 - Never edit a `*_made.pion` file. Change the source and run the generator. CI runs every generator with `--check`.
 - A component takes its look from the React component of the same name in `clients/packages/ui` (its `styles.ts`, its
   classes, `styles.css`). Read the source; do not estimate from screenshots.
@@ -42,7 +43,11 @@ to this file.
   `SettingsCategoryDetail`), never a modal dialog stacked over Settings; reserve `dialog_node` for two-button
   confirmations, single-field renames, or surfaces that are `<Dialog>` in Electron. Any dialog whose close path clears
   backing state MUST latch its displayed snapshot so its 150 ms exit fade never flashes empty or reset UI.
-- Something that enters or leaves by its size keeps its opacity on its scale (`seen_at`, `clients/AGENTS.md`).
+- Something that enters or leaves by its size keeps its opacity on its scale (`seen_at`, `clients/AGENTS.md`), but for the macOS menu bar chat panel (`tray_chat.pion`), whose opacity is its scale.
+- In the macOS menu bar chat panel (`tray_chat.pion`) a message's card (`Part::Card`, but a Mac app's item) and its
+  task card (`Part::TaskCard`) are each one row that hands the message to the main window's Home. The panel's list
+  follows neither the main window's find nor `AppModel::more.step_reveal`: the task dock's Answer shows a message
+  the panel's list holds, there and once, and hands any other to the main window.
 - Invar's `ui::run` moves the window only for a cause: what a `show` makes or lets go outside `view::transition` is
   there or gone at once, its `leave` and its way down a column skipped. A person's act is that cause: through the
   model (`AppModel::act`, told as one once `comma_app::follow_device_prefs` sets `set_act_within`), or a view's own
@@ -51,8 +56,17 @@ to this file.
   and iOS sources' tokens and springs); a floating surface shows its ground before its words (`ground_share`,
   `words_share`) or fades as one group (`group_alpha`, as Settings' and New task's cards do), never words over words.
 - Comma's surfaces are solid on the desktop and in the browser (`comma_ui`, `comma_app`, as the React components):
-  never glass there, but for the Windows tray menu, which stands on the system's acrylic where the host gives it
-  (`tray_menu.pion`) and is solid where not.
+  never glass there, but for the Windows tray menu (`tray_menu.pion`) and macOS menu bar chat panel (`tray_chat.pion`),
+  which stand on the system's backdrop where the host gives it and are solid where not. On the menu bar chat
+  panel's backdrop the controls that float (its composer, name, and call button) go through
+  `comma_ui::backdrop_glass_capsule`: where the host supports system glass pieces (`ui::system_glass_here()`,
+  macOS 26+), each mounts a native `NSGlassEffectView` piece with no custom edge or shadow (the piece punches a
+  destination-out hole that erases canvas content painted before it, so content meant to remain visible cannot show
+  through from underneath); otherwise they use Invar's Liquid Glass (`lg`, never two overlapping). Its content
+  (the replies' bubbles, the rows that stand in cards' places) stays a film that lets the backdrop through
+  (`chat_on_glass`, `glass_film_tile`, `glass_film_ground`); the user's own bubble stays solid there, under its white
+  words. Unfolded, the chat that scrolls up under the logo, name and call button goes soft there through
+  `comma_ui::backdrop_scroll_edge` (Invar's scroll edge with no veil: a frost, the one glass that lies under those).
   The iOS app (`comma_mobile`) follows the native one: what floats over its content
   (the tab bar and the router's circle, Home's status switcher and task header's capsule, the composer, the bars'
   round buttons and capsules, the tab bar's menu and pull menus) is Liquid Glass, as `.commaGlass`
@@ -60,12 +74,16 @@ to this file.
   (`lg::liquid_bottom_tabs_node`, `lg::liquid_segmented_node`, `lg::liquid_icon_button_node`,
   `lg::liquid_bar_pill_group_node`, `lg::liquid_pill_group_node`, `lg::liquid_panel_shell_node`, and
   `lg::liquid_scroll_edge_node`); its content (pages, rows, cards, bubbles) stays solid. Never call
-  `paint::Glass::liquid` or `lg::liquid_capsule_decorate` directly, and never put glass in glass.
+  `paint::Glass::liquid`, `lg::liquid_capsule_decorate`, or `ui::NativeView::system_glass` directly
+  (`comma_ui/src/backdrop_glass.pion` alone calls `ui::NativeView::system_glass`; `comma_liquid` alone calls
+  `lg::liquid_capsule_decorate` outside `comma_mobile`, provided by apps standing on a system backdrop through
+  `comma_ui::backdrop_liquid`; `comma_ui` and every package `comma_android` depends on never take `lg`), and never
+  put `lg` glass in `lg` glass.
 - The Android app (`comma_android`) is solid: no `lg`, directly or through another package. Its pages lay out only
   public `mobile_ui` components (no padding, ground, radius or color of their own) and take every size from
   `mobile_tokens`; its icons are Invar's by name, and only a brand's mark is Comma's own (`brand.pion`).
   What `mobile_ui` lacks is added there first. Its `mobile_audit` tests hold every page.
-- Pure packages (`comma_tokens`, `comma_icons`, `comma_i18n`, `comma_workspace`, `comma_ui`, `comma_app_state`, `comma_app`) depend only
+- Pure packages (`comma_tokens`, `comma_icons`, `comma_i18n`, `comma_workspace`, `comma_ui`, `comma_liquid`, `comma_app_state`, `comma_app`) depend only
   on Invar's pure packages, each other and `comma_protocol`, so `pionc test packages/<p>` runs on Linux without a GPU. Only `comma_ui_shots` depends on `host` and `film`. `pionc test .`
   runs the workspace's `default-members` (the packages without native code or a GPU); never `pionc test --workspace`.
 

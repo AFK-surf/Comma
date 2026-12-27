@@ -3066,20 +3066,22 @@ describe("ChatSidebar", () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Hidden Board" })).not.toBeInTheDocument();
 
-    // Turning whiteboardEnabled on reveals the header button and whiteboard tab/panel.
+    // Turning whiteboardEnabled on reveals the whiteboard tab/panel (no redundant header button).
     act(() => toggleFlag(true));
-    expect(await screen.findByTestId("chat-sidebar-open-whiteboard")).toBeVisible();
     expect(await screen.findByTestId("mock-whiteboard-panel-wb_hidden")).toBeVisible();
     expect(screen.getByRole("tab", { name: "Hidden Board" })).toBeVisible();
+    expect(
+      screen.queryByTestId("chat-sidebar-open-whiteboard")
+    ).not.toBeInTheDocument();
 
     // Turning whiteboardEnabled off hides both again gracefully.
     act(() => toggleFlag(false));
     await waitFor(() => {
       expect(
-        screen.queryByTestId("chat-sidebar-open-whiteboard")
+        screen.queryByTestId("mock-whiteboard-panel-wb_hidden")
       ).not.toBeInTheDocument();
       expect(
-        screen.queryByTestId("mock-whiteboard-panel-wb_hidden")
+        screen.queryByRole("tab", { name: "Hidden Board" })
       ).not.toBeInTheDocument();
     });
   });

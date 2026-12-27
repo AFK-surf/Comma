@@ -10,12 +10,15 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import {
+  ArrowsRepeatIcon,
   ChevronLeftSmallIcon,
   ChevronRightSmallIcon,
   ChevronTopSmallIcon,
+  CircleXFilledIcon,
   FullScreenIcon,
   MinusSmallIcon,
   PlusSmallIcon,
+  XIcon,
 } from "@comma/ui/components/icons";
 import {
   Menu,
@@ -95,7 +98,7 @@ export function HudDivider() {
 }
 
 /**
- * A 32px round icon button of the dock. `active` shows a toggle's state: on is
+ * A 32px icon button of the dock. `active` shows a toggle's state: on is
  * a soft neutral fill with primary ink, off is tertiary ink.
  */
 export function HudIconButton({
@@ -127,7 +130,7 @@ export function HudIconButton({
         {...(active === undefined ? {} : { "aria-pressed": active })}
         data-testid={testId}
         className={cx(
-          "rounded-full text-secondary disabled:text-secondary disabled:opacity-40",
+          "rounded-lg text-secondary disabled:text-secondary disabled:opacity-40",
           active === true && "bg-quaternary text-primary hover:bg-quaternary",
           active === false && "text-tertiary"
         )}
@@ -196,6 +199,78 @@ export function BoardBreadcrumb({
         <span className="truncate">{statusBadge.label}</span>
       </div>
     </div>
+  );
+}
+
+/**
+ * Whiteboard-specific failed generation toast, centered directly above the
+ * bottom floating chrome (`CanvasDock` or `VideoEditorBar`) with an explicit
+ * labeled Retry button and dismiss action.
+ */
+export function WhiteboardFailedToast({
+  label,
+  canRetry,
+  bottomPx = 66,
+  onRetry,
+  onDismiss,
+}: {
+  label: string;
+  canRetry: boolean;
+  bottomPx?: number | undefined;
+  onRetry: () => void;
+  onDismiss: () => void;
+}) {
+  const messages = useCommaMessages();
+
+  return (
+    <output
+      aria-live="polite"
+      data-testid="whiteboard-failed-toast"
+      className={cx(
+        "pointer-events-auto absolute left-1/2 z-30 flex h-10 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-2 rounded-xl ps-3 pe-1.5",
+        whiteboardFloatingSurfaceClasses,
+        whiteboardRaisedShadowClasses
+      )}
+      style={{ bottom: `${bottomPx}px` }}
+      onPointerDown={stopCanvasPointer}
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <CircleXFilledIcon
+          className="size-4 shrink-0 text-fg-error-primary"
+          aria-hidden
+        />
+        <span
+          className="truncate text-sm font-medium text-primary"
+          data-testid="whiteboard-failed-toast-label"
+        >
+          {label}
+        </span>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        {canRetry ? (
+          <Button
+            hierarchy="secondary-gray"
+            size="medium"
+            className="rounded-lg"
+            iconLeading={<ArrowsRepeatIcon />}
+            data-testid="whiteboard-failed-toast-retry"
+            onPress={onRetry}
+          >
+            {messages.whiteboard_retry()}
+          </Button>
+        ) : null}
+        <Button
+          hierarchy="tertiary-gray"
+          size="medium"
+          iconOnly
+          className="rounded-lg text-tertiary hover:text-primary"
+          iconLeading={<XIcon />}
+          aria-label={messages.whiteboard_dismiss()}
+          data-testid="whiteboard-failed-toast-dismiss"
+          onPress={onDismiss}
+        />
+      </div>
+    </output>
   );
 }
 
@@ -470,7 +545,7 @@ export function ZoomMenuButton({
         size="normal"
         iconTrailing={<ChevronTopSmallIcon />}
         aria-label={messages.whiteboard_zoom_reset()}
-        className="min-w-16 justify-center gap-xxs rounded-full ps-md pe-sm text-xs font-medium text-secondary tabular-nums"
+        className="min-w-16 justify-center gap-xxs rounded-lg ps-md pe-sm text-xs font-medium text-secondary tabular-nums"
         data-testid="whiteboard-zoom-menu"
       >
         <span ref={labelRef}>{zoomPercent}%</span>
@@ -616,16 +691,19 @@ function ColorHandle({
   color,
   dragging,
   style,
+  testId,
 }: {
   color: string;
   dragging: boolean;
   style: CSSProperties;
+  testId?: string | undefined;
 }) {
   return (
     <span
       aria-hidden
+      data-testid={testId}
       className={cx(
-        "pointer-events-none absolute size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow-[0_0_0_0.5px_rgba(0,0,0,0.28),0_1px_3px_rgba(0,0,0,0.35)] transition-transform duration-[var(--motion-duration-feedback-out)]",
+        "absolute size-3.5 -translate-x-1/2 -translate-y-1/2 cursor-grab rounded-full border-2 border-white shadow-[0_0_0_0.5px_rgba(0,0,0,0.28),0_1px_3px_rgba(0,0,0,0.35)] transition-transform duration-[var(--motion-duration-feedback-out)] active:cursor-grabbing",
         dragging && "scale-125"
       )}
       style={{ ...style, backgroundColor: color }}
@@ -715,7 +793,7 @@ export function CanvasBackgroundPicker({
           iconOnly
           aria-label={messages.whiteboard_bg_title()}
           data-testid="whiteboard-bg-trigger"
-          className="rounded-full"
+          className="rounded-lg"
           iconLeading={
             <span
               aria-hidden
@@ -776,28 +854,38 @@ export function CanvasBackgroundPicker({
           </RadioGroup>
           <div className="flex flex-col gap-md px-xxs">
             <div
-              className="relative h-[116px] w-full cursor-crosshair touch-none rounded-lg shadow-[inset_0_0_0_0.5px_var(--color-alpha-white-20)]"
+              className="relative h-[116px] w-full cursor-crosshair touch-none"
               data-testid="whiteboard-bg-sv"
-              style={{
-                background: `linear-gradient(to top, #000000, rgba(0, 0, 0, 0)), linear-gradient(to right, #FFFFFF, ${pureHue})`,
-              }}
               {...svDrag.handlers}
             >
+              <div
+                aria-hidden
+                className="pointer-events-none absolute inset-0 overflow-hidden rounded-lg shadow-[inset_0_0_0_0.5px_var(--color-alpha-white-20)]"
+                style={{
+                  background: `linear-gradient(to top, #000000, rgba(0, 0, 0, 0)), linear-gradient(to right, #FFFFFF, ${pureHue})`,
+                }}
+              />
               <ColorHandle
                 color={liveHex}
                 dragging={svDrag.dragging}
+                testId="whiteboard-bg-sv-handle"
                 style={{ left: `${hsv.s * 100}%`, top: `${(1 - hsv.v) * 100}%` }}
               />
             </div>
             <div
-              className="relative h-3 w-full cursor-pointer touch-none rounded-full shadow-[inset_0_0_0_0.5px_var(--color-alpha-white-20)]"
+              className="relative h-3 w-full cursor-pointer touch-none"
               data-testid="whiteboard-bg-hue"
-              style={{ background: HUE_SPECTRUM }}
               {...hueDrag.handlers}
             >
+              <div
+                aria-hidden
+                className="pointer-events-none absolute inset-0 overflow-hidden rounded-full shadow-[inset_0_0_0_0.5px_var(--color-alpha-white-20)]"
+                style={{ background: HUE_SPECTRUM }}
+              />
               <ColorHandle
                 color={pureHue}
                 dragging={hueDrag.dragging}
+                testId="whiteboard-bg-hue-handle"
                 style={{ left: `${(hsv.h / 360) * 100}%`, top: "50%" }}
               />
             </div>

@@ -199,18 +199,27 @@ pub fn set_theme(t : Option[comma_tokens::Theme]) -> Unit {
 }
 
 ///|
-/// Whether what is drawn now is drawn dark: the app's say, else the window's.
+/// Whether what is drawn now is drawn dark: the theme scope's say it is made in (theme_scope.pion), else the app's,
+/// else the window's.
 pub fn is_dark() -> Bool {
-  match dark_said.get() {
-    Some(d) => d
-    None => ui::tree_theme().dark
+  match theme_scope_now() {
+    Some(s) => s.is_dark()
+    None =>
+    match dark_said.get() {
+      Some(d) => d
+      None => ui::tree_theme().dark
+    }
   }
 }
 
 ///|
-/// Comma's colours as a node is drawn now (light or dark, the theme sample), read where they are drawn so they follow.
+/// Comma's colours as a node is drawn now (light or dark, the theme sample, the chrome's ink in the shell's chrome),
+/// read where they are drawn so they follow.
 pub fn colors() -> comma_tokens::Colors {
-  colors_at(is_dark())
+  match theme_scope_now() {
+    Some(s) if s.is_chrome() => chrome_colors(s.is_dark())
+    _ => colors_at(is_dark())
+  }
 }
 
 ///|
@@ -230,7 +239,7 @@ pub fn dark_colors() -> comma_tokens::Colors {
 // (Comma's colours light or dark (`d`): the theme sample picked, else the browser's seeds; the components and the
 // framework's own theme (`ui_theme`) both read them)
 fn colors_at(d : Bool) -> comma_tokens::Colors {
-  match theme_said.get() {
+  match theme_sample() {
     None => if d { seeded_dark } else { seeded_light }
     Some(t) => comma_tokens::colors_for(d, t)
   }
@@ -262,16 +271,20 @@ let seeded_dark : comma_tokens::Colors = comma_tokens::colors_for(true, seed_dar
 /// The hue every neutral is drawn with now (`--comma-theme-h`), the default seeds' too: a neutral with no chroma does
 /// not show it, but keeps it where a colour is mixed with it in OKLCH.
 pub fn theme_hue() -> Double {
-  match theme_said.get() {
+  match theme_sample() {
     Some(t) => t.h
     None => if is_dark() { seed_dark.h } else { seed_light.h }
   }
 }
 
 ///|
-/// The theme sample drawn now (`set_theme`'s): None while Comma's default seeds draw it.
+/// The theme sample drawn now: in a theme scope the scope's own, else `set_theme`'s. None while Comma's default seeds
+/// draw it, so a scope with no sample of its own never shows the one the app was given.
 pub fn theme_sample() -> Option[comma_tokens::Theme] {
-  theme_said.get()
+  match theme_scope_now() {
+    Some(s) => s.sample()
+    None => theme_said.get()
+  }
 }
 
 // (the theme picker's presets, commaAppearance.tsx: `commaSignalHex` #0C55FF seeds the Signal pair; a grey whose
@@ -719,7 +732,8 @@ pub fn ui_theme() -> ui::Theme {
     Some(dk) => dk
     None => ui::system_dark_now()
   }
-  let c = colors_at(d)
+  // (the window's own, whichever scope's part asks for it)
+  let c = in_app_theme(fn() { colors_at(d) })
   let base = if d { ui::Theme::dark() } else { ui::Theme::light() }
   ui::Theme::{
     dark: d,
@@ -910,4 +924,107 @@ pub fn clipped_outer_shadows(t : ui::Tester) -> Array[String] {
     i += 1
   }
   out
+}
+
+// ---- The shell's chrome (shell.css `.comma-chrome`)
+
+// (the chrome's ink at `percent` of it: black over a light ground, white over a dark one)
+fn chrome_ink(dark : Bool, percent : Double) -> Int64 {
+  alpha(if dark { 0xFFFFFFFFL } else { 0x000000FFL }, percent / 100.0)
+}
+
+// (`base` as the chrome draws it: all that stands on its ground is ink over it, so any ground shows through)
+fn chrome_inks(base : comma_tokens::Colors, dark : Bool) -> comma_tokens::Colors {
+  let first = chrome_ink(dark, if dark { comma_tokens::shell_ink_primary_dark } else { comma_tokens::shell_ink_primary })
+  let second = chrome_ink(dark, if dark { comma_tokens::shell_ink_secondary_dark } else { comma_tokens::shell_ink_secondary })
+  let third = chrome_ink(dark, if dark { comma_tokens::shell_ink_tertiary_dark } else { comma_tokens::shell_ink_tertiary })
+  let hover = chrome_ink(dark, comma_tokens::shell_ink_hover)
+  let line = chrome_ink(dark, comma_tokens::shell_ink_line)
+  {
+    ..base,
+    text_primary: first,
+    text_secondary: second,
+    text_tertiary: third,
+    text_quaternary: third,
+    fg_secondary: second,
+    fg_tertiary: third,
+    fg_quaternary: third,
+    sidebar_text_primary: first,
+    sidebar_text_highlight: first,
+    sidebar_text_secondary: second,
+    sidebar_text_tertiary: third,
+    sidebar_icon_primary: third,
+    sidebar_icon_secondary: third,
+    sidebar_icon_disabled: chrome_ink(dark, comma_tokens::shell_ink_disabled),
+    sidebar_bg_item: hover,
+    sidebar_bg_selection: hover,
+    bg_secondary_hover: hover,
+    bg_tertiary: hover,
+    bg_quaternary: hover,
+    bg_quaternary_hover: chrome_ink(dark, comma_tokens::shell_ink_selected),
+    border_primary: line,
+    border_secondary: line,
+    avatar_bg: chrome_ink(dark, comma_tokens::shell_ink_selected),
+    avatar_profile_photo_border: 0L,
+    // (what cuts itself out of the ground, a face's ring, cuts out this one)
+    main_panel_bg: base.bg_window,
+  }
+}
+
+struct ChromeMade {
+  sample : Option[comma_tokens::Theme]
+  colors : comma_tokens::Colors
+}
+
+let chrome_light : signals::Ref[Option[ChromeMade]] = signals::ref_new(None)
+
+let chrome_dark : signals::Ref[Option[ChromeMade]] = signals::ref_new(None)
+
+fn same_sample(a : Option[comma_tokens::Theme], b : Option[comma_tokens::Theme]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => x.h == y.h && x.c == y.c && x.l == y.l
+    _ => false
+  }
+}
+
+// (made once for each theme sample, not for each colour read)
+fn chrome_colors(dark : Bool) -> comma_tokens::Colors {
+  let sample = theme_sample()
+  let kept = if dark { chrome_dark } else { chrome_light }
+  match kept.v {
+    Some(m) if same_sample(m.sample, sample) => m.colors
+    _ => {
+      let made = chrome_inks(colors_at(dark), dark)
+      kept.v = Some(ChromeMade::{ sample, colors: made })
+      made
+    }
+  }
+}
+
+///|
+/// The ground of a row or a button that is selected, pressed or filtered (shell.css: `--comma-chrome-selected` on the
+/// chrome, twice its hover); off the chrome `sidebar-bg-item`, as its hover.
+pub fn chrome_selected() -> Int64 {
+  match theme_scope_now() {
+    Some(s) if s.is_chrome() => chrome_ink(s.is_dark(), comma_tokens::shell_ink_selected)
+    _ => colors().sidebar_bg_item
+  }
+}
+
+///|
+/// A row's ground: `chrome_selected` while `on`, else `sidebar-bg-item` as far as the pointer has lit it (`lit`, 0 to 1).
+pub fn row_ground(on : Bool, lit : Double) -> Int64 {
+  if on { chrome_selected() } else { alpha(colors().sidebar_bg_item, lit) }
+}
+
+///|
+/// A card's ground on the chrome (shell.css `--comma-chrome-surface`): `bg-primary` in light, 7% of the ink over the
+/// ground in dark; off the chrome `bg-primary`.
+pub fn chrome_surface() -> Int64 {
+  let c = colors()
+  match theme_scope_now() {
+    Some(s) if s.is_chrome() && s.is_dark() => mix(chrome_ink(true, 100.0), 0.07, c.bg_window)
+    _ => c.bg_primary
+  }
 }

@@ -2,6 +2,7 @@ import { useWindowHistory } from "../WindowBar";
 import { requestHomeDeckOpen } from "../home/homeDeskCollapse";
 import { useApplicationMenu } from "../application-menu/useApplicationMenu";
 import { useIsGuestSession } from "../auth-context";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
 import { formatAppKeybinding } from "@comma/ui/components/settings-shortcut";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import {
@@ -20,6 +21,7 @@ import {
 } from "../search/CommandPaletteContext";
 import { isOnboardingOpen } from "../onboarding/onboardingPresence";
 import { useCommaSettingsOverlay } from "../settingsOverlay";
+import { toggleShownSidebar, useShownSidebar } from "../shell/shownSidebar";
 import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import { useNewTaskDialog } from "../tasks/station/NewTaskDialogContext";
 import type { AppShortcutId } from "./appShortcutRegistry";
@@ -47,7 +49,11 @@ type NavigationShortcutId =
   | "history-back"
   | "history-forward";
 
-type ShellShortcutId = "new-task" | "toggle-right-sidebar" | "toggle-comma-chat";
+type ShellShortcutId =
+  | "new-task"
+  | "toggle-page-sidebar"
+  | "toggle-right-sidebar"
+  | "toggle-comma-chat";
 
 const navigationShortcutIds = [
   "go-settings",
@@ -63,6 +69,7 @@ const navigationShortcutIds = [
 
 const shellShortcutIds = [
   "new-task",
+  "toggle-page-sidebar",
   "toggle-right-sidebar",
   "toggle-comma-chat",
 ] as const satisfies readonly ShellShortcutId[];
@@ -84,12 +91,11 @@ const guestUnavailableShortcutIds: ReadonlySet<AppShortcutId> = new Set([
 // Chords on the primary modifier (⌘ on macOS, Ctrl elsewhere) edit no text,
 // so these also run from a composer or another text field.
 const primaryChordInTextShortcutIds = ["new-task", "toggle-comma-chat"] as const;
-const guestProductShortcutIds = productShortcutIds.filter(
-  (id) => !guestUnavailableShortcutIds.has(id)
-);
-function availableProductShortcutIds(guest: boolean): readonly AppShortcutId[] {
-  return guest ? guestProductShortcutIds : productShortcutIds;
-}
+/** The product's commands in this shell: only Home Spaces has page sidebars to fold. */
+const shellProductShortcutIds = (homeSpaces: boolean): readonly AppShortcutId[] =>
+  homeSpaces
+    ? productShortcutIds
+    : productShortcutIds.filter((id) => id !== "toggle-page-sidebar");
 
 const navigationShortcutIdSet: ReadonlySet<AppShortcutId> = new Set(
   navigationShortcutIds
@@ -313,6 +319,10 @@ function useAppShellShortcutRunner() {
         else void navigate({ to: "/" });
         return;
       }
+      if (id === "toggle-page-sidebar") {
+        toggleShownSidebar();
+        return;
+      }
       if (id === "toggle-right-sidebar") {
         toggleActive();
       }
@@ -340,10 +350,16 @@ export function useAppProductShortcutListener() {
   const guest = useIsGuestSession();
   const navigate = useNavigate();
   const rightSidebar = useChatSidebar();
+  const homeSpaces = useHomeSpacesEnabled();
+  const shellShortcuts = useMemo(
+    () => shellProductShortcutIds(homeSpaces),
+    [homeSpaces]
+  );
+  const pageSidebar = useShownSidebar();
   const history = useWindowHistory();
   const newTask = useNewTaskDialog();
   useApplicationMenu([
-    ...productShortcutIds.map((id) => {
+    ...shellShortcuts.map((id) => {
       const binding = bindings[id];
       const key = binding?.kind === "chord" ? binding.stroke : undefined;
       const keyNames: Record<string, string> = {
@@ -367,6 +383,8 @@ export function useAppProductShortcutListener() {
         enabled:
           !(guest && guestUnavailableShortcutIds.has(id)) &&
           (id !== "new-task" || newTask.available) &&
+          (id !== "toggle-page-sidebar" ||
+            (pageSidebar !== null && !pageSidebar.crowded)) &&
           (id !== "history-back" || history.canGoBack) &&
           (id !== "history-forward" || history.canGoForward),
         run: () => runShortcut(id),
@@ -375,6 +393,9 @@ export function useAppProductShortcutListener() {
           ? { shortcutLabel: formatAppKeybinding(binding).replaceAll(" ", " → ") }
           : {}),
         ...(id === "toggle-right-sidebar" ? { checked: rightSidebar.isOpen } : {}),
+        ...(id === "toggle-page-sidebar"
+          ? { checked: pageSidebar?.shown ?? false }
+          : {}),
       };
     }),
     {
@@ -400,7 +421,13 @@ export function useAppProductShortcutListener() {
       },
     },
   ]);
-  const shortcutIds = useMemo(() => availableProductShortcutIds(guest), [guest]);
+  const shortcutIds = useMemo(
+    () =>
+      guest
+        ? shellShortcuts.filter((id) => !guestUnavailableShortcutIds.has(id))
+        : shellShortcuts,
+    [guest, shellShortcuts]
+  );
   useScopedAppShortcutListener(shortcutIds, runShortcut);
 }
 

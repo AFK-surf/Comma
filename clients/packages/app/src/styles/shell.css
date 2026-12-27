@@ -1,0 +1,623 @@
+/* The Home Spaces shell: the window's chrome (SpaceChrome) and the pages that
+   split into a sidebar on it and a canvas beside it (RouteSplit). Every rule
+   here is scoped to a class only that shell draws, or to its mark on the root
+   (homeSpacesFlag.tsx): the shell before it is styled by its own files alone. */
+
+/* One ground under the window bar, the icon rail and a page's sidebar. A Space
+   sets its colour and what lies over it; nothing else on the chrome paints a
+   ground, so a gradient runs through all three without a seam. */
+.comma-chrome {
+  --comma-chrome-bg: var(--color-bg-window);
+  --comma-chrome-image: none;
+  /* A card on the chrome, such as one in Home's sidebar. */
+  --comma-chrome-surface: var(--color-bg-primary);
+  /* The row at the foot: a sidebar's footer and the rail's avatar share its
+     middle, which is the chat composer's. */
+  --comma-chrome-footer-height: var(--shell-footer-height);
+  --comma-chrome-footer-inset: var(--shell-footer-inset);
+
+  /* All that stands on the ground is ink at some share of it, so any ground
+     shows through. A Space sets the words' shares for its own ground. */
+  --comma-chrome-ink: var(--color-base-black);
+  --comma-chrome-ink-primary: var(--shell-ink-primary);
+  --comma-chrome-ink-secondary: var(--shell-ink-secondary);
+  --comma-chrome-ink-tertiary: var(--shell-ink-tertiary);
+  --comma-chrome-fg: color-mix(
+    in srgb,
+    var(--comma-chrome-ink) var(--comma-chrome-ink-primary),
+    transparent
+  );
+  --comma-chrome-fg-secondary: color-mix(
+    in srgb,
+    var(--comma-chrome-ink) var(--comma-chrome-ink-secondary),
+    transparent
+  );
+  --comma-chrome-fg-tertiary: color-mix(
+    in srgb,
+    var(--comma-chrome-ink) var(--comma-chrome-ink-tertiary),
+    transparent
+  );
+  --comma-chrome-hover: color-mix(
+    in srgb,
+    var(--comma-chrome-ink) var(--shell-ink-hover),
+    transparent
+  );
+  --comma-chrome-selected: color-mix(
+    in srgb,
+    var(--comma-chrome-ink) var(--shell-ink-selected),
+    transparent
+  );
+  --comma-chrome-line: color-mix(
+    in srgb,
+    var(--comma-chrome-ink) var(--shell-ink-line),
+    transparent
+  );
+
+  /* What the components on it already read. */
+  --color-text-primary: var(--comma-chrome-fg);
+  --color-text-secondary: var(--comma-chrome-fg-secondary);
+  --color-text-tertiary: var(--comma-chrome-fg-tertiary);
+  --color-text-quaternary: var(--comma-chrome-fg-tertiary);
+  --color-fg-secondary: var(--comma-chrome-fg-secondary);
+  --color-fg-tertiary: var(--comma-chrome-fg-tertiary);
+  --color-fg-quaternary: var(--comma-chrome-fg-tertiary);
+  --color-sidebar-text-primary: var(--comma-chrome-fg);
+  --color-sidebar-text-highlight: var(--comma-chrome-fg);
+  --color-sidebar-text-secondary: var(--comma-chrome-fg-secondary);
+  --color-sidebar-text-tertiary: var(--comma-chrome-fg-tertiary);
+  --color-sidebar-icon-primary: var(--comma-chrome-fg-tertiary);
+  --color-sidebar-icon-secondary: var(--comma-chrome-fg-tertiary);
+  --color-sidebar-icon-disabled: color-mix(
+    in srgb,
+    var(--comma-chrome-ink) var(--shell-ink-disabled),
+    transparent
+  );
+  --color-sidebar-bg-item: var(--comma-chrome-hover);
+  --color-sidebar-bg-selection: var(--comma-chrome-hover);
+  --color-bg-secondary-hover: var(--comma-chrome-hover);
+  --color-bg-tertiary: var(--comma-chrome-hover);
+  --color-bg-quaternary: var(--comma-chrome-hover);
+  --color-bg-quaternary-hover: var(--comma-chrome-selected);
+  --color-border-primary: var(--comma-chrome-line);
+  --color-border-secondary: var(--comma-chrome-line);
+  --color-avatar-bg: var(--comma-chrome-selected);
+  --color-avatar-profile-photo-border: transparent;
+  /* What cuts itself out of the ground (a face's ring) cuts out this one. */
+  --color-main-panel-bg: var(--comma-chrome-bg);
+
+  /* The icon rail and the lists draw smaller and rounder here than off it. */
+  --comma-left-rail-glyph-size: 16px;
+  --comma-left-rail-icon-radius: var(--radius-md);
+  --comma-inbox-item-radius: var(--radius-md);
+  --comma-inbox-item-padding: var(--spacing-sm);
+
+  color: var(--comma-chrome-fg);
+
+  @variant dark {
+    --comma-chrome-ink: var(--color-base-white);
+    --comma-chrome-ink-primary: var(--shell-ink-primary-dark);
+    --comma-chrome-ink-secondary: var(--shell-ink-secondary-dark);
+    --comma-chrome-ink-tertiary: var(--shell-ink-tertiary-dark);
+    --comma-chrome-surface: color-mix(
+      in srgb,
+      var(--comma-chrome-ink) 7%,
+      var(--comma-chrome-bg)
+    );
+  }
+}
+
+.comma-chrome
+  :is(
+    [data-selected="true"],
+    [aria-selected="true"],
+    [aria-current="page"],
+    [aria-current="true"],
+    [aria-pressed="true"],
+    [data-filtered="true"]
+  ) {
+  --color-sidebar-bg-item: var(--comma-chrome-selected);
+  --color-bg-tertiary: var(--comma-chrome-selected);
+}
+
+/* A sidebar's header runs on into its list, with no rule between them. Its
+   title starts where the rows' content does and its last glyph (16px in a 24px
+   button) ends where that does. */
+.comma-chrome .comma-content-header {
+  padding-inline: var(--spacing-lg) var(--spacing-md);
+  box-shadow: none;
+}
+
+.comma-chrome [data-slot="inbox-item-avatar"] {
+  --color-avatar-bg: var(--comma-chrome-selected);
+}
+
+.comma-chrome [data-slot="inbox-item"][data-unread="true"] {
+  background: var(--color-sidebar-bg-item);
+}
+
+/* An icon button in a sidebar's header: its glyph, and ink under the pointer. */
+.comma-chrome-icon-button {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  outline: none;
+  transition:
+    background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
+}
+
+.comma-chrome-icon-button svg {
+  width: 16px;
+  height: 16px;
+}
+
+.comma-chrome-icon-button:hover,
+.comma-chrome-icon-button[data-pressed="true"],
+.comma-chrome-icon-button[aria-expanded="true"] {
+  background: var(--color-bg-secondary-hover);
+  color: var(--color-text-primary);
+  transition-duration: var(--motion-duration-feedback-in);
+}
+
+.comma-chrome-icon-button[aria-pressed="true"],
+.comma-chrome-icon-button[data-filtered="true"] {
+  background: var(--color-bg-tertiary);
+  color: var(--color-text-primary);
+}
+
+.comma-chrome-icon-button[data-focus-visible],
+.comma-chrome-icon-button:focus-visible {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-chrome .comma-sidebar-nav {
+  gap: var(--spacing-md);
+}
+
+.comma-chrome .comma-window-bar-search-slot > * {
+  background: var(--comma-chrome-surface);
+}
+
+.comma-chrome .comma-inbox-section-bar {
+  padding: 0 var(--spacing-xs) 10px var(--spacing-lg);
+}
+
+/* Picked up: the row blurs the rows it crosses, so they give way to it on any
+   ground the chrome has. */
+.comma-chrome .comma-sidebar-nav-row[data-pointer-dragging="true"] .comma-sidebar-link {
+  background: transparent;
+  backdrop-filter: blur(var(--spacing-md));
+}
+
+/* The unread pip's ring cannot paint a ground that may be a gradient or the
+   system's material: it is a clear gap cut through the icon slot, through its
+   selected or hovered fill and its glyph alike. The pip is 7.2px, 4px from
+   the slot's right edge and 2px from its top, so its centre sits 7.6px and
+   5.6px inside the slot's top-right corner; the gap is the ring's 1.5px
+   around it. The pip inside the gap stays drawn. */
+.comma-chrome [data-slot="left-rail-item-badge"] {
+  box-shadow: none;
+}
+
+.comma-chrome
+  [data-slot="left-rail-item-icon"]:has(> [data-slot="left-rail-item-badge"]) {
+  mask-image: radial-gradient(
+    circle at calc(100% - 7.6px) 5.6px,
+    #000 3.6px,
+    transparent 3.6px,
+    transparent 5.1px,
+    #000 5.1px
+  );
+}
+
+/* An icon that turns into another in place. */
+.comma-icon-swap {
+  display: grid;
+  width: 100%;
+  height: 100%;
+}
+
+.comma-icon-swap > * {
+  grid-area: 1 / 1;
+  transition: opacity var(--motion-duration-panel-enter)
+    var(--motion-easing-surface-smooth-out);
+}
+
+.comma-icon-swap[data-on="true"] > :first-child,
+.comma-icon-swap[data-on="false"] > :last-child {
+  opacity: 0;
+}
+
+.comma-chrome-ground {
+  position: absolute;
+  inset: 0;
+  background-color: var(--comma-chrome-bg);
+  background-image: var(--comma-chrome-image);
+  pointer-events: none;
+}
+
+/* Over the system's frosted material (window-chrome.css) the ground alone is
+   tinted, by the window transparency; the shell under it is clear, so the two
+   tints do not stack. The material follows the system appearance: when the
+   chrome's own scheme differs, the ground is opaque. */
+:root[data-home-spaces][data-comma-window-material] .comma-app-shell {
+  background-color: transparent;
+}
+
+[data-comma-window-material]:not([data-comma-window-translucency="off"])
+  .comma-chrome-ground {
+  --comma-window-material-tint: calc(100% - var(--comma-window-transparency));
+  background-color: color-mix(
+    in srgb,
+    var(--comma-chrome-bg) var(--comma-window-material-tint),
+    transparent
+  );
+}
+
+@media (prefers-color-scheme: light) {
+  html[data-comma-window-material]:not([data-comma-window-translucency="off"])
+    .comma-chrome-ground[data-theme="Dark mode"] {
+    --comma-window-material-tint: 100%;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-comma-window-material]:not([data-comma-window-translucency="off"])
+    .comma-chrome-ground[data-theme="Light mode"] {
+    --comma-window-material-tint: 100%;
+  }
+}
+
+/* Windows' acrylic lets the desktop behind the window through, so the chrome
+   draws its icons one step stronger; disabled keeps below enabled. */
+[data-comma-window-material="acrylic"]:not([data-comma-window-translucency="off"])
+  .comma-chrome {
+  --color-sidebar-icon-primary: var(--color-sidebar-text-secondary);
+  --color-sidebar-icon-secondary: var(--color-sidebar-text-secondary);
+  --color-sidebar-icon-disabled: var(--comma-chrome-fg-tertiary);
+}
+
+/* A page's own cards replace the outlet's: the outlet lets the chrome through
+   and leaves room for the canvas's hairline and shadow. */
+.comma-content-split > .comma-route-outlet[data-split] {
+  overflow: visible;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* The springs write these on the layout and the sidebar's surface each frame
+   (railFoldSpring.ts). None is inherited: a frame restyles those two, not
+   what is in the sidebar or the canvas. */
+@property --comma-sidebar-fold {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --comma-sidebar-grow {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --comma-sidebar-fold-progress {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --comma-sidebar-preferred {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 336px;
+}
+
+@property --comma-sidebar-grown {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 336px;
+}
+
+@property --comma-sidebar-width {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 336px;
+}
+
+.comma-route-split {
+  container: comma-route / inline-size;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+}
+
+.comma-route-split-layout {
+  /* The reader's width, or what the page grew it to; the canvas keeps its
+     minimum, so the sidebar narrows to its own first. */
+  --comma-sidebar-width: clamp(
+    var(--shell-sidebar-min-width),
+    calc(100cqw - var(--shell-canvas-min-width)),
+    max(
+      var(--comma-sidebar-preferred),
+      calc(
+        var(--comma-sidebar-preferred) +
+          (var(--comma-sidebar-grown) - var(--comma-sidebar-preferred)) *
+          var(--comma-sidebar-grow)
+      )
+    )
+  );
+
+  position: relative;
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  grid-template-columns:
+    calc(var(--comma-sidebar-width) * (1 - var(--comma-sidebar-fold)))
+    minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.comma-route-sidebar {
+  --comma-sidebar-width: inherit;
+  --comma-sidebar-fold: inherit;
+
+  position: relative;
+  grid-column: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: clip;
+}
+
+/* The hairline between the icon rail and the sidebar goes with the sidebar, and
+   does not slide with what is in it. */
+.comma-route-sidebar-line {
+  --comma-sidebar-fold: inherit;
+  /* Each end fades out over this much, on 1 - u^3(4 - 3u), so neither shows where it starts. */
+  --fade: min(var(--spacing-7xl), 50%);
+
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  /* A shadow, as the headers' hairlines are: a box under 1px may round up to a whole one. */
+  width: 1px;
+  box-shadow: inset var(--border-width-0-5) 0 0 0 var(--comma-chrome-line);
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    rgb(0 0 0 / 7.9%) calc(var(--fade) * 1 / 8),
+    rgb(0 0 0 / 26.2%) calc(var(--fade) * 2 / 8),
+    rgb(0 0 0 / 48.1%) calc(var(--fade) * 3 / 8),
+    rgb(0 0 0 / 68.8%) calc(var(--fade) * 4 / 8),
+    rgb(0 0 0 / 84.8%) calc(var(--fade) * 5 / 8),
+    rgb(0 0 0 / 94.9%) calc(var(--fade) * 6 / 8),
+    rgb(0 0 0 / 99.3%) calc(var(--fade) * 7 / 8),
+    black var(--fade),
+    black calc(100% - var(--fade)),
+    rgb(0 0 0 / 99.3%) calc(100% - var(--fade) * 7 / 8),
+    rgb(0 0 0 / 94.9%) calc(100% - var(--fade) * 6 / 8),
+    rgb(0 0 0 / 84.8%) calc(100% - var(--fade) * 5 / 8),
+    rgb(0 0 0 / 68.8%) calc(100% - var(--fade) * 4 / 8),
+    rgb(0 0 0 / 48.1%) calc(100% - var(--fade) * 3 / 8),
+    rgb(0 0 0 / 26.2%) calc(100% - var(--fade) * 2 / 8),
+    rgb(0 0 0 / 7.9%) calc(100% - var(--fade) * 1 / 8),
+    transparent 100%
+  );
+  opacity: calc(1 - min(1, var(--comma-sidebar-fold) / 0.4));
+  pointer-events: none;
+}
+
+/* The track clips; the surface keeps its width, so no row rewraps in a fold. */
+.comma-route-sidebar-surface {
+  --comma-sidebar-width: inherit;
+
+  position: relative;
+  display: flex;
+  width: var(--comma-sidebar-width);
+  height: 100%;
+  min-height: 0;
+  flex-direction: column;
+  padding-inline: var(--shell-sidebar-inset-start) var(--shell-sidebar-inset-end);
+  /* Faded out by 40% of the fold, before the track crops it hard. */
+  opacity: calc(1 - min(1, var(--comma-sidebar-fold-progress) / 0.4));
+  transform: translateX(
+      calc(-1 * var(--comma-rail-fold-shift) * var(--comma-sidebar-fold-progress))
+    )
+    scale(
+      calc(1 - (1 - var(--comma-rail-fold-scale)) * var(--comma-sidebar-fold-progress))
+    );
+  transform-origin: left center;
+}
+
+.comma-route-split-layout[data-sidebar="folded"]:not([data-fold-moving])
+  > .comma-route-sidebar {
+  visibility: hidden;
+  content-visibility: hidden;
+}
+
+/* A sidebar on its way out takes no input. */
+.comma-route-split-layout[data-sidebar="folded"] > .comma-route-sidebar::after {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  content: "";
+  user-select: none;
+}
+
+.comma-route-canvas {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  grid-column: 2;
+  overflow: clip;
+  border-radius: var(--comma-window-inner-corner-radius);
+  background: var(--color-main-panel-bg);
+  box-shadow:
+    0 0 0 var(--border-width-0-5) var(--color-border-primary),
+    var(--shadow-xs);
+}
+
+.comma-route-canvas-content {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+}
+
+/* Its width is held while the canvas grows round it. */
+.comma-route-canvas-content[data-held="true"] {
+  flex: none;
+  margin-inline: auto;
+}
+
+/* Too narrow for two: one takes the route's width, in the place of the other. */
+.comma-route-split-layout[data-room="single"] {
+  --comma-sidebar-width: 100cqw;
+
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.comma-route-split-layout[data-room="single"] > .comma-route-canvas {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.comma-route-split-layout[data-room="single"] > .comma-route-sidebar {
+  grid-row: 1;
+}
+
+.comma-route-split-layout[data-room="single"][data-sidebar="shown"]
+  > .comma-route-canvas {
+  visibility: hidden;
+}
+
+/* The seam rides the sidebar's trailing inset, and stops at the route's edge
+   when the sidebar is folded: where a reader looks for the way back. */
+.comma-route-sidebar-handle {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  bottom: 0;
+  left: max(0px, calc(100% - var(--shell-sidebar-inset-end)));
+  width: var(--shell-sidebar-inset-end);
+  grid-column: 1 / 2;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  outline: none;
+  -webkit-app-region: no-drag;
+}
+
+.comma-route-sidebar-handle[aria-expanded="true"] {
+  cursor: col-resize;
+  touch-action: none;
+}
+
+/* The whole seam, under the pointer. */
+.comma-route-sidebar-handle::before {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 1px;
+  height: calc(100% - 2 * var(--comma-window-inner-corner-radius));
+  border-radius: var(--radius-full);
+  background: linear-gradient(
+    to bottom,
+    transparent 10%,
+    var(--color-fg-quinary-hover) 50%,
+    transparent 90%
+  );
+  content: "";
+  opacity: 0;
+  transform: translate(-50%, -50%);
+  transition: opacity 140ms ease;
+}
+
+.comma-route-sidebar-handle[aria-expanded="false"]::before {
+  display: none;
+}
+
+/* The short indicator: a hint on entering the sidebar, longer under the
+   pointer. Leaving is the slow, quiet direction; each state below points these
+   at the direction it owns. */
+.comma-route-sidebar-handle::after {
+  --comma-seam-fade: var(--motion-duration-feedback-out);
+  --comma-seam-press: var(--motion-duration-press-recoil);
+  --comma-seam-press-easing: var(--motion-easing-press-recoil);
+
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: var(--spacing-xs);
+  height: var(--spacing-3xl);
+  border-radius: var(--radius-full);
+  background: var(--color-fg-quinary);
+  content: "";
+  opacity: 0;
+  transform: translate(-50%, -50%);
+  transition:
+    height var(--comma-seam-fade) var(--motion-easing-smooth-out),
+    opacity var(--comma-seam-fade) var(--motion-easing-smooth-out),
+    background-color var(--comma-seam-press) var(--comma-seam-press-easing);
+}
+
+.comma-route-sidebar-handle:is(:hover, :focus-visible)::before,
+.comma-route-split-layout[data-resizing] > .comma-route-sidebar-handle::before,
+.comma-route-split-layout[data-resizing] > .comma-route-sidebar-handle::after {
+  opacity: 1;
+}
+
+.comma-route-sidebar-handle[aria-expanded="true"][data-region-hint="true"]::after,
+.comma-route-sidebar-handle[aria-expanded="false"][data-mouse-active="true"]::after {
+  --comma-seam-fade: var(--motion-duration-feedback-in);
+
+  opacity: 1;
+}
+
+/* A folded sidebar's hover grows the indicator but must not keep it painted
+   after the one-second idle timer. */
+.comma-route-sidebar-handle[aria-expanded="true"]:hover::after,
+.comma-route-sidebar-handle[aria-expanded="false"][data-mouse-active="true"]:hover::after,
+.comma-route-sidebar-handle:focus-visible::after {
+  --comma-seam-fade: var(--motion-duration-feedback-in);
+
+  height: var(--spacing-6xl);
+  opacity: 1;
+}
+
+.comma-route-sidebar-handle:active::after {
+  --comma-seam-press: var(--motion-duration-press-travel);
+  --comma-seam-press-easing: var(--motion-easing-press-travel);
+
+  background: var(--color-fg-quinary-hover);
+}
+
+.comma-route-sidebar-handle:focus-visible::after {
+  outline: var(--border-width-default) solid var(--color-border-brand);
+  outline-offset: var(--spacing-xxs);
+}
+
+:root[data-comma-reduced-motion="true"] .comma-route-sidebar-handle::after {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-route-sidebar-handle::after {
+    transition: none;
+  }
+}

@@ -194,7 +194,7 @@ object IconSources {
         outlined("ic_trash_can", "Labels: delete", "IconTrashCan"),
         outlined("ic_warning_triangle", "Warnings: reconnect an app, load failures", "IconExclamationTriangle", note = "source sets no line join"),
         inbox("ic_inbox_badge_loader", "Inbox badge: In progress", FILLED, "IconLoader"),
-        inbox("ic_inbox_badge_bubble_alert", "Inbox badge: Needs review", FILLED, "IconBubbleAlert"),
+        inbox("ic_inbox_badge_exclamation_circle", "Inbox badge: Needs review", FILLED, "IconExclamationCircle"),
         inbox("ic_inbox_badge_circle_check", "Inbox badge: Done", FILLED, "IconCircleCheck"),
         inbox("ic_inbox_badge_circle_x", "Inbox badge: Cancelled", FILLED, "IconCircleX"),
         inbox("ic_inbox_badge_infinity", "Inbox badge: Loops", FILLED, "IconInfinity", note = "source clips to its 24 grid; the viewport does"),

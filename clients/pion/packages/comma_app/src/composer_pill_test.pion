@@ -37,6 +37,10 @@ test "composer pills: each token one inline over its label: a 16px glyph, gap-xx
 test "composer pills: each kind's glyph" {
   debug_assert(token_glyph("[Kai](comma:share/u1)") == ic("PeopleGroupIcon").svg && token_glyph("[Mia](comma:request/g)") == ic("ArrowUpRightIcon").svg, "people")
   debug_assert(token_glyph("[Fix](comma:task/t1)") == ic("ListChecksIcon").svg && token_glyph("/new-task") == ic("ListChecksIcon").svg, "Tasks")
+  debug_assert(token_glyph("/mini-app-builder") == ic("SquareGridCircleIcon").svg, "New app")
+  let (shown_app, app_toks) = project_tokens("/mini-app-builder sketchpad")
+  debug_assert(shown_app == "New app sketchpad" && app_toks.length() == 1 && app_toks[0].label == "New app" && app_toks[0].wire == "/mini-app-builder", "project /mini-app-builder into New app pill: \{shown_app}")
+  debug_assert(wire_words(shown_app, app_toks) == "/mini-app-builder sketchpad", "round-trip /mini-app-builder")
   debug_assert(token_glyph("@Comma") == comma_icons::brand_comma_mark.svg && token_glyph("/skill-x") == ic("CubeIcon").svg, "Comma, a skill")
   let slack = comma_icons::brand_logo("SlackProviderLogo")
   for w in ["[#eng](https://acme.slack.com/archives/C1)", "[DM](https://Slack.COM/team/U1)", "[x](https://kai@acme.slack.com:443/a?b#c)", "[x](https://kai@slack.com/)"] {

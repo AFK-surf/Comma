@@ -14,7 +14,7 @@ import { attachmentLabel } from "./attachmentLabels";
 
 type AttachmentFileFields = Pick<
   ConversationFileSource,
-  "attachmentIndex" | "fileName" | "mimeType" | "size" | "workspacePath"
+  "attachmentIndex" | "blobUuid" | "fileName" | "mimeType" | "size" | "workspacePath"
 >;
 
 /**
@@ -44,6 +44,7 @@ export function attachmentFileSource(
     fileName: attachment.fileName,
     ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
     ...(attachment.size === undefined ? {} : { size: attachment.size }),
+    ...(attachment.blobUuid ? { blobUuid: attachment.blobUuid } : {}),
   };
 }
 
@@ -64,6 +65,7 @@ export function useAttachmentFileActions(
       fileName: attachmentLabel(attachment, messagesApi),
       mimeType: attachment.mimeType,
       size: attachment.size,
+      blobUuid: attachment.blobRef?.uuid ?? undefined,
     }))
   );
   const activeHost = sidebar?.activeHost;
@@ -78,7 +80,12 @@ export function useAttachmentFileActions(
         (
           JSON.parse(fileActionSignature) as Pick<
             ConversationFileSource,
-            "attachmentIndex" | "fileName" | "mimeType" | "size" | "workspacePath"
+            | "attachmentIndex"
+            | "blobUuid"
+            | "fileName"
+            | "mimeType"
+            | "size"
+            | "workspacePath"
           >[]
         ).flatMap((attachment, position) => {
           const source = attachmentFileSource(

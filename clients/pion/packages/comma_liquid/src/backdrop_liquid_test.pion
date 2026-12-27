@@ -1,0 +1,222 @@
+// `backdrop_glass_capsule`: Invar's floating Liquid Glass on a capsule while it stands on the host's backdrop, none
+// of it while not, and never anything of the face its caller gave it. `backdrop_scroll_edge`: Invar's scroll edge
+// with no veil at the top of what holds it, at the strength it is given, none of it off the backdrop.
+
+import "comma_ui"
+import "lg"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+fn backdrop_liquid_tester(body : (view::View) -> Unit, dark~ : Bool = false) -> ui::Tester {
+  comma_ui::set_dark(Some(dark))
+  ui::Tester::tree(fn(root : view::View) {
+    comma_ui::backdrop_liquid.provide_is(root, Some(backdrop_liquid()))
+    body(root)
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme)
+}
+
+// What is drawn of the box `w` wide: (its ground, its edge, its shadow, whether it clips, its radius), and its glass.
+fn backdrop_glass_drawn(w : Double) -> ((Int64, (Double, Int64), (Double, Double, Int64), Bool, Double), Option[paint::Glass]) {
+  let mut found : Option[((Int64, (Double, Int64), (Double, Double, Int64), Bool, Double), Option[paint::Glass])] = None
+  match ui::view_tree() {
+    Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) {
+      if (c.w - w).abs() < 0.01 && (c.h - 40.0).abs() < 0.01 {
+        found = Some(((c.ground, c.edge, c.shadow, c.clips, c.radius), c.glass))
+      }
+    })
+    None => ()
+  }
+  match found {
+    Some(f) => f
+    None => panic("backdrop glass: the box \{w} wide is not drawn")
+  }
+}
+
+// Two capsules with one face, 120 and 121 wide: the first given `backdrop_glass_capsule` while `on`, the second not.
+fn backdrop_glass_case(on : signals::Signal[Bool], dark : Bool) -> ui::Tester {
+  backdrop_liquid_tester(fn(p : view::View) {
+    for w in [120.0, 121.0] {
+      let _ = p.box(fn(b : view::View) -> Unit {
+        let _ = b.size(w, 40.0)
+        comma_ui::face(b, fn() { 20.0 }, fn() { 0x12345600L }, edge=fn() { (2.0, 0xFFFFFFCCL) })
+        if w == 120.0 {
+          comma_ui::backdrop_glass_capsule(b, fn() { on.get() }, radius=fn() { 20.0 })
+        }
+      })
+    }
+  }, dark=dark)
+}
+
+test "backdrop glass: on the backdrop a capsule is Invar's floating Liquid Glass, light or dark as Comma is, and none of it off the backdrop" {
+  let prev_dark = comma_ui::dark_override()
+  for dark in [false, true] {
+    let on = signals::signal(true)
+    let t = backdrop_glass_case(on, dark)
+    t.run_shown(100.0)
+    let want = lg::liquid_floating_glass(sharing=true, dark=dark)
+    let other = lg::liquid_floating_glass(sharing=true, dark=!dark)
+    debug_assert(want.tint != other.tint, "the kit's light and dark glass differ in tint")
+    let (_, glass) = backdrop_glass_drawn(120.0)
+    match glass {
+      Some(g) => {
+        debug_assert(g.liquid, "liquid glass (dark \{dark})")
+        debug_assert(g.tint == want.tint, "the kit's tint (dark \{dark}), want \{want.tint}, got \{g.tint}")
+        debug_assert(g.blur == want.blur && g.rim == want.rim && g.bezel == want.bezel && g.refraction == want.refraction && g.chroma == want.chroma, "the kit's floating recipe (dark \{dark}), got blur \{g.blur} rim \{g.rim} bezel \{g.bezel} refraction \{g.refraction} chroma \{g.chroma}")
+        debug_assert(g.adaptive == want.adaptive && g.shares_capture == want.shares_capture && g.shares_capture, "adaptive, and shares its capture with the other capsules (dark \{dark})")
+        debug_assert(g.spot is None, "no spot of its own (dark \{dark})")
+      }
+      None => panic("backdrop glass: no glass on the backdrop (dark \{dark})")
+    }
+    let (_, twin) = backdrop_glass_drawn(121.0)
+    debug_assert(twin is None, "a capsule not given it has no glass (dark \{dark})")
+    debug_assert(lg::count_liquid_glass(t) == 1, "one liquid glass is drawn (dark \{dark}), got \{lg::count_liquid_glass(t)}")
+    lg::assert_no_nested_glass(t, label="backdrop glass")
+    // Off the backdrop: none of it, hidden or shown.
+    on.set(false)
+    t.run_shown(100.0)
+    let (_, off) = backdrop_glass_drawn(120.0)
+    debug_assert(off is None, "no glass off the backdrop (dark \{dark})")
+    debug_assert(lg::count_liquid_glass(t) == 0, "no liquid glass is drawn off the backdrop (dark \{dark}), got \{lg::count_liquid_glass(t)}")
+    // And on it again.
+    on.set(true)
+    t.run_shown(100.0)
+    let (_, again) = backdrop_glass_drawn(120.0)
+    debug_assert(again is Some(_), "glass again once the backdrop is back (dark \{dark})")
+    t.dispose()
+  }
+  comma_ui::set_dark(prev_dark)
+}
+
+test "backdrop glass: the capsule's ground, edge, shadow, clip and radius stay its caller's, on the backdrop and off it" {
+  let prev_dark = comma_ui::dark_override()
+  for on_now in [true, false] {
+    let on = signals::signal(on_now)
+    let t = backdrop_glass_case(on, false)
+    t.run_shown(100.0)
+    let (mine, _) = backdrop_glass_drawn(120.0)
+    let (twin, _) = backdrop_glass_drawn(121.0)
+    debug_assert(mine.0 == 0x12345600L && mine.0 == twin.0, "its ground is the one given (on \{on_now}), got \{mine.0}")
+    debug_assert(mine.1.0 == 2.0 && mine.1.1 == 0xFFFFFFCCL && twin.1.0 == 2.0 && twin.1.1 == 0xFFFFFFCCL, "its edge is the one given (on \{on_now}), got \{mine.1.0} \{mine.1.1}")
+    debug_assert(mine.2.0 == twin.2.0 && mine.2.1 == twin.2.1 && mine.2.2 == twin.2.2, "it casts no shadow of the kit's (on \{on_now}), got \{mine.2.0} \{mine.2.1} \{mine.2.2}")
+    debug_assert(mine.3 == twin.3 && !mine.3, "it does not clip (on \{on_now})")
+    debug_assert(mine.4 == 20.0 && twin.4 == 20.0, "its radius is the one given (on \{on_now}), got \{mine.4}")
+    t.dispose()
+  }
+  comma_ui::set_dark(prev_dark)
+}
+
+// A box 200 by 300 that holds a page of its own size, `backdrop_scroll_edge` 72 deep at its top (its ramp 32) while
+// `on`, at `strength`, and over that a capsule given `backdrop_glass_capsule`: the tester, the box, what the edge's
+// maker gave back, and the page.
+fn backdrop_edge_case(on : signals::Signal[Bool], strength : signals::Signal[Double], dark : Bool) -> (ui::Tester, view::View, view::View, view::View) {
+  let mut held : Option[view::View] = None
+  let mut band : Option[view::View] = None
+  let mut page : Option[view::View] = None
+  let t = backdrop_liquid_tester(fn(p : view::View) {
+    held = Some(p.box(fn(b : view::View) -> Unit {
+      let _ = b.size(200.0, 300.0)
+      page = Some(b.box(fn(pg : view::View) -> Unit {
+        let _ = pg.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).size(200.0, 300.0).ground(view::Live::Is(0x445566FFL))
+      }))
+      band = Some(comma_ui::backdrop_scroll_edge(b, 72.0, 32.0, fn() { on.get() }, strength=fn() { strength.get() }))
+      let _ = b.box(fn(cap : view::View) -> Unit {
+        let _ = cap.over(view::Live::Is(true), edges=(Some(40.0), Some(16.0), None, None)).size(120.0, 40.0)
+        comma_ui::face(cap, fn() { 20.0 }, fn() { 0x12345600L }, edge=fn() { (2.0, 0xFFFFFFCCL) })
+        comma_ui::backdrop_glass_capsule(cap, fn() { on.get() }, radius=fn() { 20.0 })
+      })
+    }))
+  }, dark=dark)
+  match (held, band, page) {
+    (Some(b), Some(e), Some(pg)) => (t, b, e, pg)
+    _ => panic("backdrop edge: nothing made")
+  }
+}
+
+// The glass drawn on the box 200 wide and 72 tall (the edge's frost), where it is drawn, and whether its box takes
+// the pointer; None where no such box draws a glass.
+fn backdrop_edge_drawn() -> Option[(paint::Glass, Double, Double, Bool)] {
+  let mut found : Option[(paint::Glass, Double, Double, Bool)] = None
+  match ui::view_tree() {
+    Some(tr) => tr.each_drawn(fn(c, x, y, _a) {
+      if (c.w - 200.0).abs() < 0.01 && (c.h - 72.0).abs() < 0.01 {
+        match c.glass {
+          Some(g) => found = Some((g, x, y, tr.takes_points(c.id)))
+          None => ()
+        }
+      }
+    })
+    None => ()
+  }
+  found
+}
+
+test "backdrop glass: on the backdrop the scroll edge is Invar's with no veil, across the top of what holds it, fading out over its ramp, at its strength, drawn only; none of it off the backdrop or at no strength" {
+  let prev_dark = comma_ui::dark_override()
+  for dark in [false, true] {
+    let on = signals::signal(true)
+    let strength = signals::signal(1.0)
+    let (t, held, band, page) = backdrop_edge_case(on, strength, dark)
+    t.run_shown(100.0)
+    let kit = lg::liquid_scroll_edge_glass(dark=dark)
+    debug_assert(kit.progressive && !kit.liquid && kit.tint != 0L && kit.solid != 0L && kit.saturation != 1.0, "the kit's scroll edge is a progressive frost with a veil (dark \{dark}), got tint \{kit.tint} solid \{kit.solid} saturation \{kit.saturation}")
+    let place = held.rect()
+    match backdrop_edge_drawn() {
+      Some((g, x, y, points)) => {
+        debug_assert(g.progressive && !g.liquid, "a progressive frost, not Liquid Glass (dark \{dark})")
+        debug_assert(g.blur == kit.blur && g.tail == kit.tail && g.contained == kit.contained && g.shares_capture == kit.shares_capture, "the kit's blur (dark \{dark}), want \{kit.blur}, got \{g.blur}")
+        debug_assert(g.tint == 0L && g.solid == 0L && g.saturation == 1.0, "no veil, no solid stand-in, no colour of its own (dark \{dark}), got tint \{g.tint} solid \{g.solid} saturation \{g.saturation}")
+        debug_assert(g.strength == 1.0, "whole at strength 1 (dark \{dark}), got \{g.strength}")
+        debug_assert((x - place.0).abs() < 0.01 && (y - place.1).abs() < 0.01, "at the top left of what holds it (dark \{dark}): \{place.0},\{place.1}, got \{x},\{y}")
+        debug_assert(!points, "its box takes no pointer (dark \{dark})")
+      }
+      None => panic("backdrop edge: no frost on the backdrop (dark \{dark})")
+    }
+    let edge = band.rect()
+    debug_assert((edge.0 - place.0).abs() < 0.01 && (edge.1 - place.1).abs() < 0.01 && (edge.2 - 200.0).abs() < 0.01 && (edge.3 - 72.0).abs() < 0.01, "the edge is as wide as what holds it and as deep as said (dark \{dark}), got \{edge.0},\{edge.1} \{edge.2}x\{edge.3}")
+    match ui::view_tree() {
+      Some(tr) => {
+        let f = tr.fades_of(band.id())
+        debug_assert(f.0 == 0.0 && f.1 == 0.0 && f.2 == 0.0 && f.3 == 32.0, "it goes out over its ramp at its foot alone (dark \{dark}), got \{f.0} \{f.1} \{f.2} \{f.3}")
+        debug_assert(!tr.takes_points(band.id()), "the edge takes no pointer (dark \{dark})")
+        // (beside the capsule, 66 down: on the frost, the page under it)
+        let lands = tr.drop_at(place.0 + 100.0, place.1 + 66.0)
+        debug_assert(lands == Some(view::DropOn::OnNode(page.id())), "what is let go on the edge lands on what is under it (dark \{dark})")
+      }
+      None => panic("backdrop edge: no tree")
+    }
+    // The capsule over it is Liquid Glass still, the one there is, and Invar's audit finds no glass in glass.
+    debug_assert(lg::count_liquid_glass(t) == 1, "one liquid glass over the edge (dark \{dark}), got \{lg::count_liquid_glass(t)}")
+    lg::assert_no_nested_glass(t, label="backdrop edge")
+    // Its strength is the caller's, never over 1; none of it at no strength.
+    strength.set(0.5)
+    t.run_shown(100.0)
+    match backdrop_edge_drawn() {
+      Some((g, _, _, _)) => debug_assert(g.strength == 0.5 && g.tint == 0L && g.solid == 0L, "at half strength (dark \{dark}), got \{g.strength}")
+      None => panic("backdrop edge: no frost at half strength (dark \{dark})")
+    }
+    strength.set(1.7)
+    t.run_shown(100.0)
+    match backdrop_edge_drawn() {
+      Some((g, _, _, _)) => debug_assert(g.strength == 1.0, "never over whole (dark \{dark}), got \{g.strength}")
+      None => panic("backdrop edge: no frost over strength 1 (dark \{dark})")
+    }
+    strength.set(0.0)
+    t.run_shown(100.0)
+    debug_assert(backdrop_edge_drawn() is None, "no glass at no strength (dark \{dark})")
+    strength.set(1.0)
+    t.run_shown(100.0)
+    debug_assert(backdrop_edge_drawn() is Some(_), "glass again at strength (dark \{dark})")
+    // Off the backdrop: none of it, and the capsule's glass gone with it.
+    on.set(false)
+    t.run_shown(100.0)
+    debug_assert(backdrop_edge_drawn() is None, "no frost off the backdrop (dark \{dark})")
+    debug_assert(lg::count_liquid_glass(t) == 0, "no liquid glass off the backdrop (dark \{dark})")
+    on.set(true)
+    t.run_shown(100.0)
+    debug_assert(backdrop_edge_drawn() is Some(_), "the frost again once the backdrop is back (dark \{dark})")
+    t.dispose()
+  }
+  comma_ui::set_dark(prev_dark)
+}

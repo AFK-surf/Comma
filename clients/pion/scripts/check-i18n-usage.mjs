@@ -31,7 +31,7 @@ const paramsOf = (key) => {
 
 const targetPkgs = [
   "comma_android", "comma_app", "comma_app_state", "comma_bridge", "comma_core", "comma_desktop",
-  "comma_harness", "comma_host", "comma_i18n", "comma_mobile", "comma_net", "comma_phone",
+  "comma_harness", "comma_host", "comma_i18n", "comma_liquid", "comma_mobile", "comma_net", "comma_phone",
   "comma_ui", "comma_ui_shots", "comma_web",
 ];
 const files = [];

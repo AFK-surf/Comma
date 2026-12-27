@@ -125,6 +125,7 @@ test "parity gate: Mermaid's card offers Preview and Source (MarkdownStream), ne
 test "parity gate: Home's task panel sits 8 over the composer, their left edges one (chat-task-dock.css)" {
   for chat in [comma_app_state::fixture_home_chat(), []] {
     let m = comma_app_state::AppModel::new(chat~)
+    enable_home_spaces(m)
     let t = gate_page(m)
     let (px, py, _pw, ph) = gate_rect(t, view::Role::Group, msg("chat_task_panel_label"))
     // (the composer's shell: 37 high at 2x, its add button 30 across in its middle, `px-xs` inside a 0.5px border)
@@ -134,8 +135,8 @@ test "parity gate: Home's task panel sits 8 over the composer, their left edges 
     let gap = shell_top - (py + ph)
     debug_assert(gap >= 6.0 && gap <= 10.0, "the task panel's foot to the composer's top: \{gap} (React: 8, margin-block-end md), chat of \{chat.length()}")
     debug_assert((px - shell_left).abs() < 0.5, "the panel and the composer start at one left edge: \{px} vs \{shell_left}")
-    // (2-column Home at 1440px without permanently docked right deck rail: panel 558, Add attachment 562.5 at 2x)
-    debug_assert(px == 558.0 && ax == 562.5, "2-column Home left edges: panel \{px} (558), Add attachment \{ax} (562.5)")
+    // (the chat in the middle of its canvas at 1440: panel 568, Add attachment 572.5 at 2x)
+    debug_assert(px == 568.0 && ax == 572.5, "Home's left edges: panel \{px} (568), Add attachment \{ax} (572.5)")
     t.dispose()
   }
 }

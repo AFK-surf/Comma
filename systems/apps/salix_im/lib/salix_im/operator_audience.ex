@@ -270,22 +270,6 @@ defmodule SalixIM.OperatorAudience do
 
   def classify_slack_user(_connect, _user_id, _opts), do: :unknown
 
-  @doc "Classifies a list of Slack users live (never using the 60-second positive cache)."
-  @spec classify_slack_users(map(), [String.t()], keyword()) :: audience()
-  def classify_slack_users(connect, user_ids, opts \\ [])
-
-  def classify_slack_users(connect, user_ids, opts)
-      when is_map(connect) and is_list(user_ids) do
-    deadline_ms = Keyword.get(opts, :deadline_ms)
-
-    lookup_user =
-      Keyword.get(opts, :lookup_user, &live_slack_placement(connect, &1, deadline_ms))
-
-    classify_slack_people(user_ids, lookup_user, deadline_ms)
-  end
-
-  def classify_slack_users(_connect, _user_ids, _opts), do: :unknown
-
   @doc """
   Classifies a Slack bot/app sender live (never using a positive cache) for
   Operator group triage and triage-to-Router handoffs.

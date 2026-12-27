@@ -102,6 +102,8 @@ export interface VideoEditorBarProps {
   canUndo: boolean;
   canRedo: boolean;
   canSplit: boolean;
+  /** False for External Guests without server FFmpeg video-export: keeps playback/scrub/mute preview, hides trim/speed/split writes. */
+  canEditVideo?: boolean | undefined;
   isTrimmed: boolean;
   isBusy?: boolean | undefined;
   filmstripFrames: readonly string[];
@@ -200,6 +202,7 @@ export const VideoEditorBar = memo(function VideoEditorBar({
   canUndo,
   canRedo,
   canSplit,
+  canEditVideo = true,
   isTrimmed,
   isBusy = false,
   filmstripFrames,
@@ -525,46 +528,50 @@ export const VideoEditorBar = memo(function VideoEditorBar({
         testId="whiteboard-video-editor-redo"
         onPress={onRedo}
       />
-      {showDividers ? <BarDivider /> : null}
-      {splitLabel ? (
-        <Tooltip
-          content={messages.whiteboard_video_split()}
-          placement="top"
-          shortcut="S"
-        >
-          <Button
-            hierarchy="tertiary-gray"
-            size="medium"
-            isDisabled={isBusy || !canSplit}
-            iconLeading={<VideoSplitIcon />}
-            className={cx(
-              "shrink-0 rounded-md text-primary disabled:opacity-40",
-              whiteboardToolbarButtonFocusClasses
-            )}
-            data-testid="whiteboard-video-split"
-            onPress={onSplit}
-          >
-            {messages.whiteboard_video_split()}
-          </Button>
-        </Tooltip>
-      ) : (
-        <BarIconButton
-          label={messages.whiteboard_video_split()}
-          icon={<VideoSplitIcon />}
-          shortcut="S"
-          isDisabled={isBusy || !canSplit}
-          testId="whiteboard-video-split"
-          onPress={onSplit}
-        />
-      )}
-      {isTrimmed ? (
-        <BarIconButton
-          label={messages.whiteboard_video_reset_trim()}
-          icon={<ResetIcon />}
-          isDisabled={isBusy}
-          testId="whiteboard-video-reset-trim"
-          onPress={onResetTrim}
-        />
+      {canEditVideo ? (
+        <>
+          {showDividers ? <BarDivider /> : null}
+          {splitLabel ? (
+            <Tooltip
+              content={messages.whiteboard_video_split()}
+              placement="top"
+              shortcut="S"
+            >
+              <Button
+                hierarchy="tertiary-gray"
+                size="medium"
+                isDisabled={isBusy || !canSplit}
+                iconLeading={<VideoSplitIcon />}
+                className={cx(
+                  "shrink-0 rounded-md text-primary disabled:opacity-40",
+                  whiteboardToolbarButtonFocusClasses
+                )}
+                data-testid="whiteboard-video-split"
+                onPress={onSplit}
+              >
+                {messages.whiteboard_video_split()}
+              </Button>
+            </Tooltip>
+          ) : (
+            <BarIconButton
+              label={messages.whiteboard_video_split()}
+              icon={<VideoSplitIcon />}
+              shortcut="S"
+              isDisabled={isBusy || !canSplit}
+              testId="whiteboard-video-split"
+              onPress={onSplit}
+            />
+          )}
+          {isTrimmed ? (
+            <BarIconButton
+              label={messages.whiteboard_video_reset_trim()}
+              icon={<ResetIcon />}
+              isDisabled={isBusy}
+              testId="whiteboard-video-reset-trim"
+              onPress={onResetTrim}
+            />
+          ) : null}
+        </>
       ) : null}
     </div>
   );
@@ -608,50 +615,54 @@ export const VideoEditorBar = memo(function VideoEditorBar({
 
   const right = (
     <div className="flex min-w-0 items-center justify-self-end gap-xs">
-      <MenuTrigger>
-        <Tooltip content={messages.whiteboard_video_speed()} placement="top">
-          <Button
-            hierarchy="tertiary-gray"
-            size="medium"
-            isDisabled={isBusy}
-            aria-label={`${messages.whiteboard_video_speed()} ${playbackRate}×`}
-            data-testid="whiteboard-video-speed"
-            className={cx(
-              "min-w-9 shrink-0 rounded-md px-xs text-xs tabular-nums",
-              whiteboardToolbarButtonFocusClasses,
-              playbackRate !== 1
-                ? "bg-quaternary text-primary hover:bg-quaternary"
-                : "text-secondary"
-            )}
-          >
-            {`${playbackRate}×`}
-          </Button>
-        </Tooltip>
-        <MenuPopover placement="top end" offset={8}>
-          <Menu
-            aria-label={messages.whiteboard_video_speed()}
-            className={cx(menuSurfaceClasses, "w-28 py-xs")}
-            selectionMode="single"
-            disallowEmptySelection
-            selectedKeys={[`speed:${playbackRate}`]}
-            onAction={(key) => {
-              const rate = Number(String(key).slice(6)) as WhiteboardVideoPlaybackRate;
-              onSetSpeed(rate);
-            }}
-          >
-            {WHITEBOARD_VIDEO_SPEEDS.map((speed) => (
-              <MenuItem
-                key={speed}
-                id={`speed:${speed}`}
-                selectionIndicator="check"
-                textValue={`${speed}×`}
-              >
-                <span className="tabular-nums">{`${speed}×`}</span>
-              </MenuItem>
-            ))}
-          </Menu>
-        </MenuPopover>
-      </MenuTrigger>
+      {canEditVideo ? (
+        <MenuTrigger>
+          <Tooltip content={messages.whiteboard_video_speed()} placement="top">
+            <Button
+              hierarchy="tertiary-gray"
+              size="medium"
+              isDisabled={isBusy}
+              aria-label={`${messages.whiteboard_video_speed()} ${playbackRate}×`}
+              data-testid="whiteboard-video-speed"
+              className={cx(
+                "min-w-9 shrink-0 rounded-md px-xs text-xs tabular-nums",
+                whiteboardToolbarButtonFocusClasses,
+                playbackRate !== 1
+                  ? "bg-quaternary text-primary hover:bg-quaternary"
+                  : "text-secondary"
+              )}
+            >
+              {`${playbackRate}×`}
+            </Button>
+          </Tooltip>
+          <MenuPopover placement="top end" offset={8}>
+            <Menu
+              aria-label={messages.whiteboard_video_speed()}
+              className={cx(menuSurfaceClasses, "w-28 py-xs")}
+              selectionMode="single"
+              disallowEmptySelection
+              selectedKeys={[`speed:${playbackRate}`]}
+              onAction={(key) => {
+                const rate = Number(
+                  String(key).slice(6)
+                ) as WhiteboardVideoPlaybackRate;
+                onSetSpeed(rate);
+              }}
+            >
+              {WHITEBOARD_VIDEO_SPEEDS.map((speed) => (
+                <MenuItem
+                  key={speed}
+                  id={`speed:${speed}`}
+                  selectionIndicator="check"
+                  textValue={`${speed}×`}
+                >
+                  <span className="tabular-nums">{`${speed}×`}</span>
+                </MenuItem>
+              ))}
+            </Menu>
+          </MenuPopover>
+        </MenuTrigger>
+      ) : null}
       <BarIconButton
         label={messages.whiteboard_video_loop()}
         icon={<ArrowsRepeatIcon />}
@@ -810,7 +821,7 @@ export const VideoEditorBar = memo(function VideoEditorBar({
             ))}
 
             {/* Trim handles: 10px wide inside the range, 16px hit slop */}
-            {interactive ? (
+            {interactive && canEditVideo ? (
               <>
                 <div
                   ref={handleStartRef}

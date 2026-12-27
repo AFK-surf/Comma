@@ -10,6 +10,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useActiveWorkspaceId } from "../activeWorkspace";
 import { useCommaAuth } from "../auth-context";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
 import { MiniAppFrame } from "./MiniAppFrame";
 
 /**
@@ -18,6 +19,7 @@ import { MiniAppFrame } from "./MiniAppFrame";
  */
 export function AppLinkRoute({ token }: { token: string }) {
   const messages = useCommaMessages();
+  const homeSpaces = useHomeSpacesEnabled();
   const call = useCall();
   const navigate = useNavigate();
   const { isGuest = false } = useCommaAuth();
@@ -92,6 +94,7 @@ export function AppLinkRoute({ token }: { token: string }) {
     <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="app-link-route">
       <MiniAppFrame
         appId={resolved.app.id}
+        headerClassName={homeSpaces ? "comma-content-header" : undefined}
         known={{ name: resolved.app.name, author: resolved.app.author.name }}
         trailing={
           <>

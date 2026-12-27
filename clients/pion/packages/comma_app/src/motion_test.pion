@@ -97,16 +97,17 @@ test "Settings and the palette come and go as dialogs: on their way at 40 ms, th
   t.dispose()
 }
 
-test "a route's page comes in: Drive from nothing over state-swap-enter" {
+test "a route's page is there at once, its canvas where the page before had it: Home to Drive" {
   let m = comma_app_state::AppModel::new(tasks=[])
+  enable_home_spaces(m)
   let t = moving(m)
   t.run_shown(600.0)
+  let before = split_cards(t)[0]
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
-  t.run_shown(40.0)
-  let (_, mid) = drawn_of(t, "greet.ts")
-  t.run_shown(400.0)
-  let (_, rest) = drawn_of(t, "greet.ts")
-  debug_assert(mid < rest && rest > 0.99, "Drive coming in: \{mid} then \{rest}")
+  t.run_shown(16.0)
+  let (_, first) = drawn_of(t, "greet.ts")
+  debug_assert(first > 0.99, "Drive on the first frame: \{first}")
+  debug_assert(split_cards(t)[0] == before, "its canvas where Home's was: \{r4(before)} then \{r4(split_cards(t)[0])}")
   t.dispose()
 }
 

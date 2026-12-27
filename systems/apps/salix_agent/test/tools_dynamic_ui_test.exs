@@ -1,6 +1,7 @@
 defmodule SalixAgent.Tools.DynamicUITest do
   use SystemsClock.Case, async: true
   alias SalixAgent.Tools.DynamicUI
+  alias SalixStore.DynamicUIView
 
   defp input do
     %{
@@ -12,6 +13,9 @@ defmodule SalixAgent.Tools.DynamicUITest do
   end
 
   # Markup alone: a script would have to name its elements.
+  # The same check for a Group with Home Spaces.
+  defp home(args), do: DynamicUI.validate(args, home: true)
+
   defp html_only(html), do: %{input() | "html" => html, "script" => ""}
 
   test "accepts data-backed local interaction without executing the script" do
@@ -541,15 +545,7 @@ defmodule SalixAgent.Tools.DynamicUITest do
       assert reason =~ "not both"
     end
 
-    test "rejects adversarial edge cases: depth, node budget, unsafe urls, bad controls, mismatched tables" do
-      # Depth > 20
-      deep =
-        Enum.reduce(1..22, %{"type" => "text", "text" => "leaf"}, fn _, acc ->
-          %{"type" => "stack", "children" => [acc]}
-        end)
-
-      assert {:error, "view", _, _} = DynamicUI.validate(declarative_input(deep, %{}))
-
+    test "rejects adversarial edge cases: unsafe urls, bad controls, mismatched tables" do
       # Invalid slider range
       bad_slider = %{
         "type" => "slider",
@@ -608,6 +604,31 @@ defmodule SalixAgent.Tools.DynamicUITest do
                DynamicUI.validate(
                  declarative_input(%{"type" => "text", "text" => "ok"}, %{"nested" => %{"a" => 1}})
                )
+    end
+
+    test "rejects a tree nested deeper than 12 levels" do
+      nested = fn levels ->
+        Enum.reduce(1..levels, %{"type" => "text", "text" => "leaf"}, fn _, child ->
+          %{"type" => "stack", "children" => [child]}
+        end)
+      end
+
+      assert {:ok, _} = home(declarative_input(nested.(12), %{}))
+      assert {:error, "view", reason, _} = home(declarative_input(nested.(13), %{}))
+      assert reason =~ "depth"
+    end
+
+    test "rejects a tree of more than 250 nodes" do
+      wide = fn nodes ->
+        %{
+          "type" => "stack",
+          "children" => List.duplicate(%{"type" => "text", "text" => "leaf"}, nodes - 1)
+        }
+      end
+
+      assert {:ok, _} = home(declarative_input(wide.(250), %{}))
+      assert {:error, "view", reason, _} = home(declarative_input(wide.(251), %{}))
+      assert reason =~ "nodes"
     end
 
     test "accepts the stepper, segmented, diff, range_bar and svg primitives" do
@@ -788,6 +809,270 @@ defmodule SalixAgent.Tools.DynamicUITest do
       worker_block = Jason.decode!(worker_res)["content"]
       assert worker_block["type"] == "dynamic_ui"
       assert worker_block["version"] == 1
+    end
+  end
+
+  describe "Home widgets (level 5)" do
+    # The widgets every renderer draws in its own tests and pictures.
+    @home_widgets Path.expand("../../../../clients/shared/home-widgets.json", __DIR__)
+    @external_resource @home_widgets
+    # Cards the same renderers draw in a chat message.
+    @chat_widgets Path.expand("../../../../clients/shared/chat-widgets.json", __DIR__)
+    @external_resource @chat_widgets
+
+    defp surface(children), do: %{"type" => "surface", "title" => "T", "children" => children}
+    defp text(attrs \\ %{}), do: Map.merge(%{"type" => "text", "text" => "Hi"}, attrs)
+    defp list(item), do: %{"type" => "list", "items" => [item]}
+    defp segment, do: %{"label" => "Part", "value" => 2}
+
+    defp validated(child),
+      do: home(%{"view" => surface([child]), "summary" => "s"})
+
+    test "accepts the shared Home widgets as they are and marks them for level 5 runtimes" do
+      widgets = @home_widgets |> File.read!() |> Jason.decode!()
+      assert map_size(widgets) == 8
+
+      for {_name, widget} <- widgets do
+        view = widget["view"]
+
+        assert {:ok, %{"version" => 5, "view" => ^view}} =
+                 home(Map.delete(widget, "version"))
+      end
+    end
+
+    test "accepts the shared chat cards as they are, at the level each one names" do
+      for {name, widget} <- @chat_widgets |> File.read!() |> Jason.decode!() do
+        {view, version} = {widget["view"], widget["version"]}
+
+        assert {:ok, %{"version" => ^version, "view" => ^view}} =
+                 home(Map.delete(widget, "version")),
+               name
+      end
+    end
+
+    test "raises the level for each drawing and tone a level 4 runtime lacks" do
+      chart = %{"type" => "chart", "chart" => "bar", "labels" => ["a", "b"], "values" => [1, 2]}
+
+      for child <- [
+            %{"type" => "gauge", "value" => 3, "ends" => ["0", "5"], "max" => 5},
+            %{"type" => "progress", "value" => 3, "steps" => 5},
+            %{"type" => "progress", "segments" => List.duplicate(segment(), 2), "max" => 9},
+            %{"type" => "metric", "value" => "11°"},
+            text(%{"role" => "label"}),
+            text(%{"tone" => "info"}),
+            %{
+              "type" => "kv",
+              "items" => [%{"label" => "L", "value" => "v", "tone" => "info"}]
+            },
+            %{
+              "type" => "table",
+              "columns" => ["A"],
+              "rows" => [[%{"text" => "x", "tone" => "info"}]]
+            },
+            %{chart | "chart" => "dots"},
+            Map.put(chart, "highlight", "b"),
+            Map.put(chart, "max", 4),
+            Map.put(chart, "from", [0, 1]),
+            Map.put(chart, "tone", "success")
+          ] do
+        assert {:ok, %{"version" => 5}} = validated(child)
+      end
+
+      for child <- [
+            chart,
+            %{"type" => "progress", "value" => 3, "tone" => "success"},
+            %{"type" => "metric", "label" => "L", "value" => 1}
+          ] do
+        assert {:ok, %{"version" => 4}} = validated(child)
+      end
+
+      for attrs <- [
+            %{"status" => "active"},
+            %{"people" => ["Lin"]}
+          ] do
+        view = Map.merge(surface([text()]), attrs)
+        assert {:ok, %{"version" => 5}} = home(%{"view" => view, "summary" => "s"})
+      end
+
+      # A ground is not the author's to colour: a view that still asks for one is an ordinary card.
+      tinted = Map.merge(surface([text()]), %{"tint" => true, "tone" => "brand"})
+      assert {:ok, %{"version" => 4}} = home(%{"view" => tinted, "summary" => "s"})
+
+      badge = %{"type" => "badge", "label" => "Signed"}
+      assert {:ok, %{"version" => 4}} = validated(badge)
+      assert {:ok, %{"version" => 5}} = validated(Map.put(badge, "status", "done"))
+    end
+
+    test "rejects a drawing whose parts do not fit together" do
+      chart = %{"type" => "chart", "chart" => "bar", "labels" => ["a", "b"], "values" => [1, 2]}
+
+      for child <- [
+            %{"type" => "gauge", "min" => 0, "max" => 5},
+            %{"type" => "gauge", "value" => 3, "min" => 5, "max" => 5},
+            %{"type" => "gauge", "value" => 3, "ends" => ["0"]},
+            %{"type" => "gauge", "value" => 3, "style" => "dial"},
+            %{"type" => "progress", "steps" => 5},
+            %{"type" => "progress", "value" => 3, "steps" => 1},
+            %{"type" => "progress", "segments" => [segment()]},
+            %{"type" => "progress", "segments" => List.duplicate(segment(), 2), "steps" => 4},
+            %{"type" => "progress", "segments" => [segment(), %{segment() | "value" => -1}]},
+            Map.put(chart, "highlight", "c"),
+            Map.put(chart, "from", [0]),
+            Map.merge(chart, %{"chart" => "line", "max" => 4}),
+            Map.merge(chart, %{"chart" => "line", "from" => [0, 0]}),
+            %{
+              "type" => "chart",
+              "chart" => "dots",
+              "labels" => ["a"],
+              "series" => [%{"name" => "S", "values" => [1]}]
+            },
+            Map.put(list(%{"title" => "Row"}), "marker", "star"),
+            list(%{"title" => "Row", "lead" => String.duplicate("x", 17)})
+          ] do
+        assert {:error, "view", _, _} = validated(child)
+      end
+    end
+
+    test "names a tab its author left without an id" do
+      tab = fn attrs -> Map.merge(%{"label" => "One", "body" => [text()]}, attrs) end
+
+      nested = %{"type" => "tabs", "items" => [tab.(%{}), tab.(%{})]}
+
+      tabs = %{
+        "type" => "tabs",
+        "items" => [tab.(%{"id" => "tab2"}), tab.(%{}), tab.(%{"body" => [nested]})]
+      }
+
+      assert {:ok, %{"view" => %{"children" => [filled]}}} = validated(tabs)
+      ids = Enum.map(filled["items"], & &1["id"])
+      assert hd(ids) == "tab2"
+      assert Enum.all?(ids, &is_binary/1)
+      assert Enum.uniq(ids) == ids
+
+      # A tab with no label, or two of one id, is still the author's to answer.
+      assert {:error, "view", _, _} =
+               validated(%{"type" => "tabs", "items" => [%{"body" => [text()]}]})
+
+      assert {:error, "view", _, _} =
+               validated(%{
+                 "type" => "tabs",
+                 "items" => List.duplicate(tab.(%{"id" => "a"}), 2)
+               })
+    end
+
+    test "shows in chat what expanded shows, unless the author laid chat out" do
+      shown = fn children ->
+        {:ok, %{"view" => view}} =
+          home(%{"view" => surface(children), "summary" => "s"})
+
+        for size <- ~w(regular large expanded chat), into: %{} do
+          texts =
+            for node <- view["children"],
+                is_nil(node["when"]) or DynamicUIView.size_match(node["when"], size),
+                do: node["text"]
+
+          {size, texts}
+        end
+      end
+
+      at = fn text, condition -> text(%{"text" => text, "when" => condition}) end
+
+      home =
+        shown.([
+          at.("one number", "$size=regular"),
+          at.("rows", "$size=large|expanded"),
+          at.("all", "$size=expanded"),
+          at.("tile", "$size!=expanded"),
+          at.("three", "$size=regular|large|expanded")
+        ])
+
+      assert home["regular"] == ["one number", "tile", "three"]
+      assert home["large"] == ["rows", "tile", "three"]
+      assert home["expanded"] == ["rows", "all", "three"]
+      assert home["chat"] == home["expanded"]
+
+      own = shown.([at.("all", "$size=expanded"), at.("message", "$size=chat")])
+      assert own["chat"] == ["message"]
+      assert own["expanded"] == ["all"]
+    end
+
+    test "keeps the title of an inset as a label at its top" do
+      inset = %{"type" => "inset", "title" => "Candidate A", "children" => [text()]}
+
+      assert {:ok, %{"view" => %{"children" => [%{"children" => [label, body]} = shown]}}} =
+               validated(inset)
+
+      assert %{"type" => "text", "role" => "label", "text" => "Candidate A"} = label
+      assert body == text()
+      refute Map.has_key?(shown, "title")
+    end
+
+    test "raises the level only for what an older runtime would show in part" do
+      for child <- [
+            %{"type" => "inset", "children" => [text()]},
+            list(%{"title" => "Row"}),
+            text(%{"when" => "$size=large|expanded"}),
+            text(%{"when" => "$size != regular"}),
+            %{"type" => "button", "label" => "Open", "action" => %{"expand" => true}},
+            %{
+              "type" => "button",
+              "label" => "Send",
+              "action" => %{"request" => "Save\n{$state}"}
+            },
+            %{"type" => "collapse", "title" => "More", "body" => [list(%{"title" => "Row"})]}
+          ] do
+        assert {:ok, %{"version" => 5}} = validated(child)
+      end
+
+      assert {:ok, %{"version" => 4}} =
+               validated(text(%{"lines" => 2, "emphasis" => ["Hi"], "when" => "ready"}))
+    end
+
+    test "takes a condition of at most 80 characters, on a size as on a key" do
+      padded = fn condition, length ->
+        text(%{"when" => String.replace(condition, "=", "=" <> String.duplicate(" ", length))})
+      end
+
+      assert {:ok, _} = validated(padded.("$size=large", 69))
+      assert {:error, "view", _, _} = validated(padded.("$size=large", 70))
+      assert {:error, "view", _, _} = validated(padded.("ready=large", 70))
+    end
+
+    test "rejects a condition, row, icon or action no renderer reads" do
+      for child <- [
+            list(%{"title" => "Row", "status" => "late"}),
+            list(%{"title" => "Row", "people" => "Lin"}),
+            list(%{"title" => "Row", "people" => []}),
+            list(%{"title" => "Row", "people" => ["Lin", " "]}),
+            list(%{"title" => "Row", "people" => List.duplicate("Lin", 13)}),
+            %{"type" => "badge", "label" => "Signed", "status" => "ok"},
+            text(%{"when" => "$size"}),
+            text(%{"when" => "!$size"}),
+            text(%{"when" => "$size=xl"}),
+            text(%{"when" => "$size=regular|"}),
+            text(%{"when" => "$size=regular|large|expanded|chat|chat"}),
+            text(%{"when" => "$theme=dark"}),
+            text(%{"lines" => 0}),
+            text(%{"lines" => 7}),
+            text(%{"emphasis" => "Hi"}),
+            text(%{"emphasis" => [""]}),
+            %{"type" => "list", "items" => []},
+            %{"type" => "list", "items" => List.duplicate(%{"title" => "Row"}, 25)},
+            list(%{"subtitle" => "No title"}),
+            list(%{"title" => "Row", "icon" => "rocket"}),
+            list(%{"title" => "Row", "at" => "yesterday"}),
+            list(%{"title" => "Row", "action" => %{"openUrl" => "http://example.com"}}),
+            list(%{"title" => "Row", "action" => %{"expand" => false}}),
+            %{"type" => "button", "label" => "Open", "action" => %{"expand" => "large"}}
+          ] do
+        assert {:error, "view", _, _} = validated(child)
+      end
+
+      assert {:error, "view", _, _} =
+               home(%{
+                 "view" => Map.put(surface([text()]), "density", "tight"),
+                 "summary" => "s"
+               })
     end
   end
 end

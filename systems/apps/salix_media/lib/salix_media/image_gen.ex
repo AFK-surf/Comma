@@ -12,6 +12,82 @@ defmodule SalixMedia.ImageGen do
 
   alias SalixMedia.HTTP
 
+  @image_option_keys [:size, :quality, :format, :background, :input_fidelity, :aspect_ratio]
+
+  @doc """
+  Returns whether an OpenAI image model accepts the `input_fidelity` parameter.
+
+  Safe-by-default: only `gpt-image-1`, `gpt-image-1.5`, and their dated variants
+  (excluding `gpt-image-1-mini*`) return `true`. `gpt-image-2`, `dall-e-*`, and
+  unknown or future models return `false`.
+  """
+  @spec supports_input_fidelity?(term()) :: boolean()
+  def supports_input_fidelity?(model) when is_binary(model) do
+    normalized = model |> String.trim() |> String.downcase()
+
+    cond do
+      normalized in ["gpt-image-1", "gpt-image-1.5"] ->
+        true
+
+      String.starts_with?(normalized, "gpt-image-1-mini") ->
+        false
+
+      String.starts_with?(normalized, "gpt-image-1-") ->
+        true
+
+      String.starts_with?(normalized, "gpt-image-1.5-") ->
+        true
+
+      true ->
+        false
+    end
+  end
+
+  def supports_input_fidelity?(_), do: false
+
+  @doc """
+  Returns whether an OpenAI image model belongs to the `gpt-image-*` family
+  (which supports `output_format` and `background`).
+  """
+  @spec gpt_image_model?(term()) :: boolean()
+  def gpt_image_model?(model) when is_binary(model) do
+    model |> String.trim() |> String.downcase() |> String.starts_with?("gpt-image-")
+  end
+
+  def gpt_image_model?(_), do: false
+
+  @doc """
+  Filters OpenAI image options against the target model's supported parameters.
+  """
+  @spec sanitize_openai_opts(term(), keyword()) :: keyword()
+  def sanitize_openai_opts(model, opts) when is_list(opts) do
+    opts =
+      if supports_input_fidelity?(model),
+        do: opts,
+        else: Keyword.delete(opts, :input_fidelity)
+
+    if gpt_image_model?(model),
+      do: opts,
+      else: Keyword.drop(opts, [:format, :background])
+  end
+
+  @doc """
+  Returns the effective image options map for logging and archiving, applying
+  the same OpenAI model capability filter used on the wire.
+  """
+  @spec effective_image_options(term(), term(), keyword()) :: map()
+  def effective_image_options(provider, model, opts) when is_list(opts) do
+    opts =
+      case normalize_provider(provider) do
+        "openai" -> sanitize_openai_opts(model, opts)
+        _ -> opts
+      end
+
+    opts
+    |> Keyword.take(@image_option_keys)
+    |> Map.new()
+  end
+
   @impl true
   def generate(prompt, opts \\ []) do
     provider = HTTP.provider_config(opts)
@@ -41,50 +117,115 @@ defmodule SalixMedia.ImageGen do
   end
 
   defp legacy(prompt, opts) do
-    body =
-      %{"prompt" => prompt, "n" => Keyword.get(opts, :n, 1)}
-      |> put_if("size", Keyword.get(opts, :size))
-      |> put_if("model", Keyword.get(opts, :model))
+    if Keyword.get(opts, :input_images, []) != [] do
+      {:error, :image_edit_unsupported}
+    else
+      body =
+        %{"prompt" => prompt, "n" => Keyword.get(opts, :n, 1)}
+        |> put_if("size", Keyword.get(opts, :size))
+        |> put_if("model", Keyword.get(opts, :model))
 
-    with {:ok, resp} <- HTTP.post("/v1/images/generations", body) do
-      parse_openai(resp, Keyword.get(opts, :format, "png"))
+      with {:ok, resp} <- HTTP.post("/v1/images/generations", body) do
+        parse_openai(resp, Keyword.get(opts, :format, "png"))
+      end
     end
   end
 
   defp openai(prompt, opts, provider) do
-    body =
-      %{"model" => provider.model, "prompt" => prompt, "n" => 1}
-      |> put_if("size", Keyword.get(opts, :size))
-      |> put_if("quality", Keyword.get(opts, :quality))
-      |> put_if("output_format", normalize_format(Keyword.get(opts, :format)))
+    sanitized = sanitize_openai_opts(provider.model, opts)
+    input_images = Keyword.get(opts, :input_images, [])
+    base_url = String.trim_trailing(provider.base_url, "/")
+    http_opts = Keyword.take(opts, [:retry, :redirect, :receive_timeout, :max_response_bytes])
 
-    # Subscription edits use the SDK's JSON image adapter. The ordinary API
-    # route keeps its existing generation behavior.
-    {path, body} =
-      if is_function(opts[:transport], 2) and Keyword.get(opts, :input_images, []) != [] do
-        images =
-          Enum.map(opts[:input_images], fn img ->
-            %{"image_url" => "data:" <> img.mime_type <> ";base64," <> Base.encode64(img.data)}
-          end)
+    response =
+      cond do
+        input_images != [] and is_function(opts[:transport], 2) ->
+          images =
+            Enum.map(input_images, fn img ->
+              mime = img[:mime_type] || img["mime_type"] || "image/png"
+              data = img[:data] || img["data"] || <<>>
+              %{"image_url" => "data:" <> mime <> ";base64," <> Base.encode64(data)}
+            end)
 
-        {"/images/edits", Map.put(body, "images", images)}
-      else
-        {"/images/generations", body}
+          body =
+            %{"model" => provider.model, "prompt" => prompt, "n" => 1, "images" => images}
+            |> put_if("size", Keyword.get(sanitized, :size))
+            |> put_if("quality", Keyword.get(sanitized, :quality))
+            |> put_if("output_format", normalize_format(Keyword.get(sanitized, :format)))
+            |> put_if("background", Keyword.get(sanitized, :background))
+            |> put_if("input_fidelity", Keyword.get(sanitized, :input_fidelity))
+
+          HTTP.post(
+            base_url <> "/images/edits",
+            body,
+            [provider: provider, auth: :bearer, transport: opts[:transport]] ++ http_opts
+          )
+
+        input_images != [] ->
+          parts = build_openai_edit_multipart(prompt, sanitized, provider, input_images)
+
+          HTTP.post_multipart(
+            base_url <> "/images/edits",
+            parts,
+            [provider: provider, auth: :bearer] ++ http_opts
+          )
+
+        true ->
+          body =
+            %{"model" => provider.model, "prompt" => prompt, "n" => 1}
+            |> put_if("size", Keyword.get(sanitized, :size))
+            |> put_if("quality", Keyword.get(sanitized, :quality))
+            |> put_if("output_format", normalize_format(Keyword.get(sanitized, :format)))
+            |> put_if("background", Keyword.get(sanitized, :background))
+
+          HTTP.post(
+            base_url <> "/images/generations",
+            body,
+            [provider: provider, auth: :bearer, transport: opts[:transport]] ++ http_opts
+          )
       end
 
-    url = String.trim_trailing(provider.base_url, "/") <> path
-
-    with {:ok, resp} <-
-           HTTP.post(
-             url,
-             body,
-             [provider: provider, auth: :bearer, transport: opts[:transport]] ++
-               Keyword.take(opts, [:retry, :redirect, :receive_timeout, :max_response_bytes])
-           ) do
+    with {:ok, resp} <- response do
       format = if is_map(resp), do: resp["output_format"], else: nil
       parse_openai(resp, format || Keyword.get(opts, :format, "jpeg"))
     end
   end
+
+  defp build_openai_edit_multipart(prompt, opts, provider, input_images) do
+    text_parts =
+      []
+      |> append_part_if("model", provider.model)
+      |> append_part_if("prompt", prompt)
+      |> append_part_if("n", "1")
+      |> append_part_if("size", Keyword.get(opts, :size))
+      |> append_part_if("quality", Keyword.get(opts, :quality))
+      |> append_part_if("output_format", normalize_format(Keyword.get(opts, :format)))
+      |> append_part_if("background", Keyword.get(opts, :background))
+      |> append_part_if("input_fidelity", Keyword.get(opts, :input_fidelity))
+
+    field_name = if length(input_images) == 1, do: "image", else: "image[]"
+
+    image_parts =
+      input_images
+      |> Enum.with_index(1)
+      |> Enum.map(fn {img, idx} ->
+        mime = img[:mime_type] || img["mime_type"] || "image/png"
+        data = img[:data] || img["data"] || <<>>
+        filename = img[:filename] || img["filename"] || default_image_filename(mime, idx)
+        {field_name, filename, mime, data}
+      end)
+
+    text_parts ++ image_parts
+  end
+
+  defp append_part_if(parts, _key, nil), do: parts
+  defp append_part_if(parts, _key, ""), do: parts
+  defp append_part_if(parts, key, val), do: parts ++ [{key, to_string(val)}]
+
+  defp default_image_filename("image/jpeg", idx), do: "image_#{idx}.jpg"
+  defp default_image_filename("image/webp", idx), do: "image_#{idx}.webp"
+  defp default_image_filename("image/gif", idx), do: "image_#{idx}.gif"
+  defp default_image_filename(_mime, idx), do: "image_#{idx}.png"
 
   defp gemini(prompt, opts, provider) do
     image_config =
@@ -92,16 +233,17 @@ defmodule SalixMedia.ImageGen do
       |> put_if("aspectRatio", Keyword.get(opts, :aspect_ratio))
       |> put_if("imageSize", Keyword.get(opts, :image_size))
 
-    parts =
-      [%{"text" => prompt}] ++
-        Enum.map(Keyword.get(opts, :input_images, []), fn img ->
-          %{
-            "inlineData" => %{
-              "mimeType" => img[:mime_type] || img["mime_type"],
-              "data" => Base.encode64(img[:data] || img["data"] || "")
-            }
+    image_parts =
+      Enum.map(Keyword.get(opts, :input_images, []), fn img ->
+        %{
+          "inlineData" => %{
+            "mimeType" => img[:mime_type] || img["mime_type"] || "image/png",
+            "data" => Base.encode64(img[:data] || img["data"] || "")
           }
-        end)
+        }
+      end)
+
+    parts = image_parts ++ [%{"text" => prompt}]
 
     generation_config = %{"responseModalities" => ["TEXT", "IMAGE"]}
 

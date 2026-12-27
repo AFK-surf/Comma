@@ -1100,3 +1100,89 @@ describe("reading attachments directly from signed media URLs", () => {
     expect(otherMints).toBe(2);
   });
 });
+
+describe("collaborator whiteboard upload routing (P1-3)", () => {
+  it("routes cross-workspace /uploads/<name> group-file reads through /v1/comma/collaborations/:group/:task/whiteboard/uploads/:name while keeping own-workspace uploads on /groups/:group/uploads/:name", async () => {
+    const host = new FakeHost();
+    const core = startTestCore(host);
+    const client = new CoreClient(inProcessOpener(core, host), {
+      schedule: () => undefined,
+    });
+    core.observeSession(signedIn());
+    host.api.on(
+      "GET",
+      "/v1/comma/workspaces",
+      json(200, {
+        data: [
+          {
+            id: "ws_mine",
+            group_id: "g_mine",
+            name: "Personal",
+            kind: "standard",
+            status: "ready",
+          },
+        ],
+      })
+    );
+    host.api.on(
+      "GET",
+      "/v1/comma/collaborations/g_host/t_shared/whiteboard/uploads/aaaaaaaaaaaaaaaaaaaaaa-shot.png",
+      {
+        status: 200,
+        headers: [["content-type", "image/png"]],
+        body: new Uint8Array([137, 80, 78, 71]),
+      }
+    );
+    host.api.on("GET", "/v1/comma/groups/g_mine/files", {
+      status: 200,
+      headers: [["content-type", "image/png"]],
+      body: new Uint8Array([1, 2, 3, 4]),
+    });
+
+    // Load the active workspace so core knows g_mine is the account's own group.
+    const unsub = client.subscribe(
+      { topic: "workspace", prefer: "" },
+      () => undefined,
+      () => undefined
+    );
+    await host.time!.pass(50);
+
+    const collabRead = client.call("files.read", {
+      source: "group-file",
+      group: "g_host",
+      task: "t_shared",
+      path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-shot.png",
+    });
+    await host.time!.pass(50);
+    expect(await collabRead).toEqual({
+      bytes: new Uint8Array([137, 80, 78, 71]),
+      type: "image/png",
+    });
+    expect(
+      host.api.seen(
+        "GET",
+        "/v1/comma/collaborations/g_host/t_shared/whiteboard/uploads/aaaaaaaaaaaaaaaaaaaaaa-shot.png"
+      )
+    ).toHaveLength(1);
+    expect(
+      host.api.seen(
+        "GET",
+        "/v1/comma/groups/g_host/uploads/aaaaaaaaaaaaaaaaaaaaaa-shot.png"
+      )
+    ).toEqual([]);
+
+    const ownRead = client.call("files.read", {
+      source: "group-file",
+      group: "g_mine",
+      task: "t_own",
+      path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-own.png",
+    });
+    await host.time!.pass(50);
+    expect(await ownRead).toEqual({
+      bytes: new Uint8Array([1, 2, 3, 4]),
+      type: "image/png",
+    });
+    expect(host.api.seen("GET", "/v1/comma/groups/g_mine/files")).toHaveLength(1);
+    unsub();
+  });
+});

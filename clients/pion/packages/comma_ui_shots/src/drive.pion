@@ -170,7 +170,7 @@ fn drive_state(m : comma_app_state::AppModel, which : Int, files : Array[comma_a
     }
     94 => {
       comma_app::set_drive_writer(Some(comma_app::DriveWriter::{ delete: fn(_d : comma_app::DriveDeletion, _done : (String) -> Unit) { () } }))
-      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app::drive_rail_pref, "480"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::sidebar_width_pref, "456"))))
     }
     _ => ()
   }

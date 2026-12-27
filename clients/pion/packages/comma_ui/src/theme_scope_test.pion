@@ -1,0 +1,136 @@
+// A theme scope beside the app's own theme: neither one's light, dark or hue reaches the other, as drawn first, as
+// either changes after, and in a menu the scope opens in the window's layer.
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+// (the ground of the box drawn exactly `w` wide)
+fn ground_of_width(t : ui::Tester, w : Double) -> Int64 {
+  let mut g = 0L
+  for d in t.drawn() {
+    if (d.w - w).abs() < 0.01 && d.ground != 0L {
+      g = d.ground
+    }
+  }
+  g
+}
+
+fn swatch(p : view::View, w : Double) -> Unit {
+  let _ = p.box(fn(b : view::View) -> Unit {
+    let _ = b.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(20.0))).ground(view::Live::By(fn() { colors().bg_window }))
+  })
+}
+
+test "theme scope: the app's Dark mode and hue stay out of it, and its own stay in" {
+  set_theme(None)
+  let mode = signals::signal(ScopeMode::ScopeLight)
+  let hue : signals::Signal[Option[comma_tokens::Theme]] = signals::signal(None)
+  let scope_ = ThemeScope::new(fn() { mode.get() }, hue=fn() { hue.get() })
+  let later = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    swatch(p, 101.0)
+    theme_scope(scope_, fn() {
+      swatch(p, 103.0)
+      // (made long after the scope's own run ended: a `show` keeps the scope it was asked in)
+      p.show(fn() { later.get() }, at_once=true, fn(v : view::View) { swatch(v, 107.0) })
+    })
+    swatch(p, 109.0)
+  })
+  let light = colors_as(false).bg_window
+  let dark = colors_as(true).bg_window
+  debug_assert(light != dark, "the two grounds differ")
+  debug_assert(theme_scope_now() is None, "the scope is left once made")
+  debug_assert(ground_of_width(t, 101.0) == light && ground_of_width(t, 103.0) == light, "both light at first")
+
+  set_dark(Some(true))
+  later.set(true)
+  t.run_shown(50.0)
+  debug_assert(ground_of_width(t, 101.0) == dark && ground_of_width(t, 109.0) == dark, "the app's own go dark, before and after the scope")
+  debug_assert(ground_of_width(t, 103.0) == light, "the scope stays light under the app's Dark mode")
+  debug_assert(ground_of_width(t, 107.0) == light, "and what it makes later too")
+
+  mode.set(ScopeMode::ScopeDark)
+  set_dark(Some(false))
+  t.run_shown(50.0)
+  debug_assert(ground_of_width(t, 101.0) == light && ground_of_width(t, 109.0) == light, "the app's own go light")
+  debug_assert(ground_of_width(t, 103.0) == dark && ground_of_width(t, 107.0) == dark, "the scope dark as its mode says")
+
+  let signal_dark = signal_dark_theme()
+  hue.set(Some(signal_dark))
+  t.run_shown(50.0)
+  debug_assert(ground_of_width(t, 103.0) == comma_tokens::colors_for(true, signal_dark).bg_window, "the scope on its own hue")
+  debug_assert(ground_of_width(t, 101.0) == light, "the app's neutrals untouched by it")
+  hue.set(None)
+  let signal_light = signal_light_theme()
+  set_theme(Some(signal_light))
+  t.run_shown(50.0)
+  debug_assert(ground_of_width(t, 101.0) == comma_tokens::colors_for(false, signal_light).bg_window, "the app in the sample it was given")
+  debug_assert(ground_of_width(t, 103.0) == dark, "with none of its own, the scope keeps Comma's default greys")
+  set_theme(None)
+  t.dispose()
+}
+
+test "theme scope: auto follows the system's appearance, not the app's Dark mode" {
+  set_theme(None)
+  let scope_ = ThemeScope::new(fn() { ScopeMode::ScopeAuto })
+  let t = case(fn(p : view::View) {
+    swatch(p, 101.0)
+    theme_scope(scope_, fn() { swatch(p, 103.0) })
+  })
+  let light = colors_as(false).bg_window
+  let dark = colors_as(true).bg_window
+  set_dark(Some(true))
+  t.run_shown(50.0)
+  debug_assert(ground_of_width(t, 101.0) == dark && ground_of_width(t, 103.0) == light, "a light system under the app's Dark mode")
+  set_dark(Some(false))
+  t.set_dark(true)
+  t.run_shown(50.0)
+  debug_assert(ground_of_width(t, 101.0) == light && ground_of_width(t, 103.0) == dark, "a dark system under the app's light")
+  t.set_dark(false)
+  t.dispose()
+}
+
+test "theme scope: a menu opened from it is drawn in it; the app's own part inside it is not" {
+  set_theme(None)
+  let scope_ = ThemeScope::new(fn() { ScopeMode::ScopeDark })
+  let open = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    theme_scope(scope_, fn() {
+      let a = button_node(p, fn() { "More" }, fn() { open.set(true) })
+      menu_node(layer, a, open, fn() { [menu_item("Rename", fn() { () })] }, width=211.0)
+      in_app_theme(fn() { swatch(p, 101.0) })
+    })
+  })
+  set_dark(Some(false))
+  open.set(true)
+  t.run_shown(600.0)
+  debug_assert(ground_of_width(t, 211.0) == colors_as(true).bg_popup_secondary, "the menu's panel in the scope's dark")
+  debug_assert(ground_of_width(t, 101.0) == colors_as(false).bg_window, "the app's own part light")
+  t.dispose()
+}
+
+test "theme scope: what the chrome gives over to a surface of the app's is drawn in the app's own theme, its sample too, and in the chrome's again after" {
+  let over = signals::signal(false)
+  let sample = comma_tokens::theme_from(comma_tokens::palette_brand_500)
+  set_theme(Some(sample))
+  set_dark(Some(false))
+  let t = case(fn(p : view::View) {
+    swatch(p, 101.0)
+    in_chrome(fn() { swatch(p, 103.0) })
+    theme_scope(ThemeScope::chrome_unless(fn() { over.get() }), fn() { swatch(p, 107.0) })
+  })
+  t.run_shown(50.0)
+  let (app, chrome) = (ground_of_width(t, 101.0), ground_of_width(t, 103.0))
+  debug_assert(app == comma_tokens::colors_for(false, sample).bg_window, "the app in its sample")
+  debug_assert(ground_of_width(t, 107.0) == chrome, "the chrome's while on it")
+  over.set(true)
+  t.run_shown(50.0)
+  debug_assert(ground_of_width(t, 107.0) == app && app != chrome, "the app's own, sample and all, over its surface")
+  over.set(false)
+  t.run_shown(50.0)
+  debug_assert(ground_of_width(t, 107.0) == chrome, "the chrome's again")
+  set_theme(None)
+  t.dispose()
+}

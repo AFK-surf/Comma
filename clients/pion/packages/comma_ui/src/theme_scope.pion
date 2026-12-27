@@ -1,0 +1,191 @@
+// A part of the window drawn in a theme of its own (packages/app themeScope.tsx `ThemeScope`): light or dark, and the
+// hue its neutrals take, whatever the app's own theme is. The shell's chrome (the icon rail, the pages' rails, the
+// window bar) is one: it follows the Space's theme, and the app's Dark mode never reaches it.
+//
+// `is_dark`, `colors`, `theme_hue` and `theme_sample` (look.pion) read the scope they are asked in. What is made in a
+// scope keeps it: Invar captures the scope with every binding, `show` and timer made in it, and enters it as each runs
+// again, so a menu or a tooltip a part of the scope opens in the window's layer is drawn in it too.
+
+import "comma_tokens"
+import "signals"
+import "ui"
+
+///|
+/// Which of light and dark a scope is drawn in. `ScopeAuto` follows the system's appearance, never the app's Dark mode.
+#derive(Eq)
+pub enum ScopeMode {
+  ScopeLight
+  ScopeDark
+  ScopeAuto
+}
+
+///|
+/// A theme scope: its light or dark and its theme sample, each read where it is drawn, so a change follows without
+/// anything made again. Make one for as long as what is drawn in it lasts.
+pub struct ThemeScope {
+  priv mode : () -> ScopeMode
+  priv hue : () -> Option[comma_tokens::Theme]
+  // Whether it is the shell's chrome: what stands on its ground is ink at some share of it (`chrome_inks`).
+  priv chrome : () -> Bool
+  // (a chrome scope's own light, dark and hue without its ink: what floats over it is a surface of its own)
+  priv mut plain : Option[ThemeScope]
+  // (one `enter` for the scope's life: Invar tells contexts apart by it, and reuses what it combined of it)
+  priv mut enter : () -> (() -> Unit)
+}
+
+// (the scope being made or run in now; None outside any: the app's own theme)
+let scope_now : signals::Ref[Option[ThemeScope]] = signals::ref_new(None)
+
+fn same_scope(a : Option[ThemeScope], b : Option[ThemeScope]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => physical_equal(x, y)
+    _ => false
+  }
+}
+
+fn enter_scope(to : Option[ThemeScope]) -> () -> Unit {
+  let before = scope_now.v
+  if same_scope(before, to) {
+    return signals::reactive_context_noop_leave
+  }
+  scope_now.v = to
+  fn() -> Unit { scope_now.v = before }
+}
+
+// (what is made outside every scope runs outside every scope, also where a part of one reads it)
+let enter_no_scope : () -> (() -> Unit) = fn() -> (() -> Unit) { enter_scope(None) }
+
+fn register_theme_scope() -> Bool {
+  signals::register_reactive_context(fn() -> (() -> (() -> Unit)) {
+    match scope_now.v {
+      Some(s) => s.enter
+      None => enter_no_scope
+    }
+  })
+  true
+}
+
+let _theme_scope_registered : Bool = register_theme_scope()
+
+///|
+/// A scope drawn as `mode` says, its neutrals on `hue` (None: on Comma's default greys, never the app's sample). `chrome`: the
+/// shell's chrome, whose words, icons, lines and lit rows are ink over the ground whatever that is (shell.css
+/// `.comma-chrome`).
+pub fn ThemeScope::new(mode : () -> ScopeMode, hue~ : () -> Option[comma_tokens::Theme] = fn() { None }, chrome~ : Bool = false) -> ThemeScope {
+  let s = ThemeScope::{ mode, hue, chrome: fn() { chrome }, plain: None, enter: enter_no_scope }
+  s.enter = fn() -> (() -> Unit) { enter_scope(Some(s)) }
+  if chrome {
+    s.plain = Some(ThemeScope::new(mode, hue~))
+  }
+  s
+}
+
+///|
+/// The shell's chrome, or the app's own theme while `over` holds: a part of the chrome that a surface of the app's comes
+/// under and goes from (the window's right sidebar button), which stays the one it is as its ground changes.
+pub fn ThemeScope::chrome_unless(over : () -> Bool) -> ThemeScope {
+  let mode = fn() { if over() { if in_app_theme(is_dark) { ScopeMode::ScopeDark } else { ScopeMode::ScopeLight } } else { (shell_chrome.mode)() } }
+  let hue = fn() { if over() { in_app_theme(theme_sample) } else { (shell_chrome.hue)() } }
+  let s = ThemeScope::{ mode, hue, chrome: fn() { !over() }, plain: Some(ThemeScope::new(mode, hue~)), enter: enter_no_scope }
+  s.enter = fn() -> (() -> Unit) { enter_scope(Some(s)) }
+  s
+}
+
+///|
+/// Whether the scope is the shell's chrome.
+pub fn ThemeScope::is_chrome(self : ThemeScope) -> Bool {
+  (self.chrome)()
+}
+
+///|
+/// Whether the scope is drawn dark now.
+pub fn ThemeScope::is_dark(self : ThemeScope) -> Bool {
+  match (self.mode)() {
+    ScopeMode::ScopeLight => false
+    ScopeMode::ScopeDark => true
+    ScopeMode::ScopeAuto => ui::system_dark_now()
+  }
+}
+
+///|
+/// The scope's own theme sample now: None while it takes Comma's default greys.
+pub fn ThemeScope::sample(self : ThemeScope) -> Option[comma_tokens::Theme] {
+  (self.hue)()
+}
+
+///|
+/// What `make` makes and answers, made in the scope `within`: every colour it reads, now and as it changes, is the scope's.
+pub fn theme_scope[T](within : ThemeScope, make : () -> T) -> T {
+  let leave = enter_scope(Some(within))
+  let made = make()
+  leave()
+  made
+}
+
+///|
+/// What `make` makes and answers, made in the app's own theme, whatever scope it is asked in (the main surface's parts
+/// where the chrome holds them).
+pub fn in_app_theme[T](make : () -> T) -> T {
+  let leave = enter_scope(None)
+  let made = make()
+  leave()
+  made
+}
+
+///|
+/// The scope being made or run in now: None in the app's own theme.
+pub fn theme_scope_now() -> Option[ThemeScope] {
+  scope_now.v
+}
+
+// (enters the scope without its chrome's ink, and answers how to leave it: around what floats over the chrome)
+fn leave_chrome() -> () -> Unit {
+  match scope_now.v {
+    Some(s) if s.plain is Some(_) => enter_scope(s.plain)
+    _ => signals::reactive_context_noop_leave
+  }
+}
+
+// (enters the app's own theme, and answers how to leave it: around what is over the whole window)
+fn enter_app_theme() -> () -> Unit {
+  enter_scope(None)
+}
+
+///|
+/// What `make` makes and answers, made as light or dark as the scope it is asked in, and off the chrome's ink: a surface
+/// that floats over the chrome (a menu, a popup, a tooltip) has a ground of its own. Outside the chrome, as `make` alone.
+pub fn off_chrome[T](make : () -> T) -> T {
+  let leave = leave_chrome()
+  let made = make()
+  leave()
+  made
+}
+
+// (how the Space the window is in draws the chrome: as the system until it says)
+let chrome_mode_said : signals::Signal[ScopeMode] = signals::signal(ScopeMode::ScopeAuto)
+
+let chrome_hue_said : signals::Signal[Option[comma_tokens::Theme]] = signals::signal(None)
+
+///|
+/// The shell's chrome: the one ground the window bar, the icon rail and the pages' sidebars stand on. Its light or dark
+/// and its hue are the Space's (`set_chrome_mode`, `set_chrome_hue`), never the app's.
+pub let shell_chrome : ThemeScope = ThemeScope::new(fn() { chrome_mode_said.get() }, hue=fn() { chrome_hue_said.get() }, chrome=true)
+
+///|
+/// The chrome light, dark, or as the system is (the default), from now on.
+pub fn set_chrome_mode(mode : ScopeMode) -> Unit {
+  chrome_mode_said.set(mode)
+}
+
+///|
+/// The hue the chrome's neutrals take from now on (None: Comma's default greys).
+pub fn set_chrome_hue(hue : Option[comma_tokens::Theme]) -> Unit {
+  chrome_hue_said.set(hue)
+}
+
+///|
+/// What `make` makes and answers, made on the shell's chrome.
+pub fn in_chrome[T](make : () -> T) -> T {
+  theme_scope(shell_chrome, make)
+}

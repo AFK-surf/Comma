@@ -1,0 +1,184 @@
+// A generated UI whose version changes while it is shown (DynamicUiWidget.tsx, whose component stays as its payload
+// changes). The view's nodes are made again from the new version, at once; what the person has in hand is carried over:
+// their answers, what they folded and how far a table is scrolled (`DuvKept`), and the keyboard's focus.
+
+import "comma_app_state"
+import "json"
+import "signals"
+import "view"
+
+// (what one widget's view keeps from a version to the next: its state as the person left it, the last saved text it
+// has seen and the saves on their way (`declarative_ui_view_node`), which tabs and sections with no key in the state
+// are open, and each table's scroll across)
+struct DuvKept {
+  mut state : Option[Array[(String, DuvVal)]]
+  mut saved : Option[String]
+  sent : signals::Ref[Array[String]]
+  mut folds : Array[(String, String)]
+  mut across : Array[(String, view::Scroll)]
+}
+
+fn DuvKept::new() -> DuvKept {
+  DuvKept::{ state: None, saved: None, sent: signals::ref_new([]), folds: [], across: [] }
+}
+
+fn DuvKept::fold(self : DuvKept, key : String) -> Option[String] {
+  for f in self.folds { if f.0 == key { return Some(f.1) } }
+  None
+}
+
+fn DuvKept::set_fold(self : DuvKept, key : String, value : String) -> Unit {
+  let out : Array[(String, String)] = [(key, value)]
+  for f in self.folds { if f.0 != key { out.push(f) } }
+  self.folds = out
+}
+
+fn DuvKept::across_of(self : DuvKept, key : String) -> view::Scroll {
+  for s in self.across { if s.0 == key { return s.1 } }
+  let s = view::Scroll::across()
+  self.across.push((key, s))
+  s
+}
+
+// (what a view calls each of its tabs, sections and tables in `DuvKept`: its kind and the tabs' id or the section's title,
+// and which of those alike it is, so a version that moves one or puts another before it still finds it)
+fn duv_places(view_root : json::Json) -> (json::Json) -> String {
+  let named : Array[(json::Json, String)] = []
+  duv_places_in(view_root, named, [])
+  fn(node : json::Json) -> String {
+    for e in named { if physical_equal(e.0, node) { return e.1 } }
+    ""
+  }
+}
+
+fn duv_places_in(j : json::Json, named : Array[(json::Json, String)], bases : Array[String]) -> Unit {
+  match j {
+    json::Json::Array(xs) => { for x in xs { duv_places_in(x, named, bases) } }
+    _ => match j.as_obj() {
+      Some(o) => {
+        let kind = j.get_str("type").unwrap_or("")
+        if kind == "tabs" || kind == "collapse" || kind == "table" {
+          let base = kind + " " + j.get_str(if kind == "collapse" { "title" } else { "id" }).unwrap_or("")
+          let mut nth = 0
+          for b in bases { if b == base { nth += 1 } }
+          bases.push(base)
+          named.push((j, base + " " + nth.to_string()))
+        }
+        // (a table holds words alone)
+        if kind != "table" {
+          for e in o.entries() { duv_places_in(e.1, named, bases) }
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+// (a control as the person knows it: what it is and is called, which of those alike, and its place among all of its
+// role; `shown`: whether its focus ring was)
+struct DuvFocus {
+  role : view::Role
+  label : String
+  nth : Int
+  at : Int
+  of : Int
+  shown : Bool
+}
+
+// (the controls of `role` in `at`, in Tab's order, each with what it is called)
+fn duv_stops(at : view::View, role : view::Role) -> Array[(view::NodeId, String)] {
+  let out : Array[(view::NodeId, String)] = []
+  for stop in at.tree.focus_order(within=at.id()) {
+    match at.tree.said_of(stop.id) {
+      Some(s) if s.role == role => out.push((stop.id, s.label))
+      _ => ()
+    }
+  }
+  out
+}
+
+// (the control in `at` with the keyboard's focus)
+fn duv_focus_in(at : view::View) -> Option[DuvFocus] {
+  if !at.has_focus_within() { return None }
+  match at.tree.focused_now() {
+    (Some(id), shown) =>
+      match at.tree.said_of(id) {
+        Some(s) => {
+          let stops = duv_stops(at, s.role)
+          let mut nth = 0
+          for i, stop in stops {
+            if stop.0 == id { return Some(DuvFocus::{ role: s.role, label: s.label, nth, at: i, of: stops.length(), shown }) }
+            if stop.1 == s.label { nth += 1 }
+          }
+          None
+        }
+        None => None
+      }
+    _ => None
+  }
+}
+
+// (the focus back on that control as `at` holds it now: the one called the same, else, where there are as many of its
+// role, the one in its place, called otherwise now. Where neither is there, or the focus went elsewhere, it stays)
+fn duv_focus_back(at : view::View, f : DuvFocus) -> Unit {
+  if at.tree.focused_now().0 is Some(_) { return }
+  let stops = duv_stops(at, f.role)
+  let mut to : Option[view::NodeId] = None
+  let mut nth = 0
+  for stop in stops {
+    if stop.1 == f.label {
+      if nth == f.nth { to = Some(stop.0) }
+      nth += 1
+    }
+  }
+  if to is None && stops.length() == f.of && f.at < stops.length() { to = Some(stops[f.at].0) }
+  if to is Some(_) {
+    let _ = at.tree.focus_to(to, visible=f.shown, show_in_sight=false)
+  }
+}
+
+// (`make` in `at` for each value of `which`, as View::switch_by, the keyboard's focus kept on the same control)
+fn duv_remade[K : Eq](at : view::View, which : () -> K, make : (view::View, K) -> Unit, contents~ : Bool = false) -> Unit {
+  let drawn = signals::signal(signals::untracked(which))
+  let had : signals::Ref[Option[DuvFocus]] = signals::ref_new(None)
+  at.reacts(which, fn(k : K) {
+    if k != signals::untracked(fn() { drawn.get() }) {
+      had.v = duv_focus_in(at)
+      drawn.set(k)
+    }
+  })
+  at.switch_by(fn() { drawn.get() }, make, contents~)
+  // (said after the switch: run once it has made what `at` holds now)
+  at.reacts(fn() { drawn.get() }, fn(_k : K) {
+    match had.v {
+      Some(f) => {
+        had.v = None
+        duv_focus_back(at, f)
+      }
+      None => ()
+    }
+  })
+}
+
+///|
+/// The generated UI `w` says, in `parent`, as `ui_widget_node`, for a host that shows it as it goes on changing: a new
+/// version, another `size` or another say of `themed` is drawn at once, and the person keeps their answers, the control with the keyboard's
+/// focus and what they folded or scrolled in it. While a press is held in it the change waits for its end. `parent`
+/// is the host's box alone. A widget of another `state_key` starts afresh.
+pub fn ui_widget_live_node(parent : view::View, m : comma_app_state::AppModel, w : () -> comma_app_state::UiWidget, size~ : () -> ViewSize = fn() { ViewSize::Chat }, themed~ : () -> Bool = fn() { false }, expand? : () -> Unit) -> Unit {
+  let kept = signals::ref_new(("", DuvKept::new()))
+  let shown = signals::signal(signals::untracked(fn() { (w(), size(), themed()) }))
+  duv_remade(
+    parent,
+    fn() {
+      let now = (w(), size(), themed())
+      if parent.pressed_in() { signals::untracked(fn() { shown.get() }) } else { now }
+    },
+    fn(slot : view::View, k : (comma_app_state::UiWidget, ViewSize, Bool)) -> Unit {
+      if kept.v.0 != k.0.state_key { kept.v = (k.0.state_key, DuvKept::new()) }
+      shown.set(k)
+      let _ = ui_widget_kept_node(slot, m, k.0, k.1, k.2, expand, kept.v.1)
+    },
+    contents=true,
+  )
+}

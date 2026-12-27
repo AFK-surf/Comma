@@ -8,10 +8,14 @@ defmodule SalixMediaTest do
 
   alias SalixMedia.{ImageGen, VideoGen, Vision}
 
-  test "subscription image edits send reference bytes and honor the returned format" do
+  test "subscription image edits on gpt-image-2 omit input_fidelity while keeping images, background, output_format, and size" do
     transport = fn url, opts ->
       assert url == "subscription://worker/v1/images/edits"
       assert opts[:json]["images"] == [%{"image_url" => "data:image/png;base64,aW1hZ2U="}]
+      assert opts[:json]["background"] == "transparent"
+      assert opts[:json]["output_format"] == "png"
+      assert opts[:json]["size"] == "1024x1536"
+      refute Map.has_key?(opts[:json], "input_fidelity")
 
       {:ok,
        Req.Response.new(
@@ -36,9 +40,76 @@ defmodule SalixMediaTest do
              ImageGen.generate("edit",
                config: cfg,
                transport: transport,
-               format: "jpeg",
+               format: "png",
+               size: "1024x1536",
+               background: "transparent",
+               input_fidelity: "high",
                input_images: [%{mime_type: "image/png", data: "image"}]
              )
+  end
+
+  test "subscription image edits send input_fidelity only for gpt-image-1 and gpt-image-1.5" do
+    for model <- ["gpt-image-1", "gpt-image-1.5", "gpt-image-1.5-2025-12-16"] do
+      transport = fn url, opts ->
+        assert url == "subscription://worker/v1/images/edits"
+        assert opts[:json]["model"] == model
+        assert opts[:json]["input_fidelity"] == "high"
+        assert opts[:json]["background"] == "transparent"
+        assert opts[:json]["output_format"] == "png"
+
+        {:ok,
+         Req.Response.new(
+           status: 200,
+           body:
+             Jason.encode!(%{
+               "data" => [%{"b64_json" => "ZWRpdGVk"}],
+               "output_format" => "png"
+             })
+         )}
+      end
+
+      cfg = %{
+        "provider" => "openai",
+        "model" => model,
+        "provider_config" => %{
+          "base_url" => "subscription://worker/v1",
+          "account_pool" => "codex"
+        }
+      }
+
+      assert {:ok, %{b64: "ZWRpdGVk", mime_type: "image/png"}} =
+               ImageGen.generate("edit",
+                 config: cfg,
+                 transport: transport,
+                 format: "png",
+                 background: "transparent",
+                 input_fidelity: "high",
+                 input_images: [%{mime_type: "image/png", data: "image"}]
+               )
+    end
+  end
+
+  test "OpenAI model capability predicates are safe-by-default" do
+    for model <- [
+          "gpt-image-1",
+          " GPT-Image-1 ",
+          "gpt-image-1-2025-04-15",
+          "gpt-image-1.5",
+          "gpt-image-1.5-2025-12-16"
+        ] do
+      assert ImageGen.supports_input_fidelity?(model)
+      assert ImageGen.gpt_image_model?(model)
+    end
+
+    for model <- ["gpt-image-2", "gpt-image-1-mini", "gpt-image-1-mini-2025-10-06", "gpt-image-3"] do
+      refute ImageGen.supports_input_fidelity?(model)
+      assert ImageGen.gpt_image_model?(model)
+    end
+
+    for model <- ["dall-e-2", "dall-e-3", "", nil, :gpt_image_1] do
+      refute ImageGen.supports_input_fidelity?(model)
+      refute ImageGen.gpt_image_model?(model)
+    end
   end
 
   describe "OpenAICompat.put_chat_max_tokens/3" do
@@ -86,6 +157,234 @@ defmodule SalixMediaTest do
       assert req["prompt"] == "a red fox"
       assert req["size"] == "1024x1024"
       assert req["n"] == 1
+    end
+
+    test "legacy ImageGen channel fails closed when input_images are provided" do
+      assert {:error, :image_edit_unsupported} =
+               ImageGen.generate("edit this photo",
+                 input_images: [%{mime_type: "image/png", data: "raw-bytes"}]
+               )
+
+      assert SalixMedia.MockMedia.last_path() == nil
+    end
+
+    test "OpenAI API-key channel with input_images posts multipart/form-data to /images/edits" do
+      SalixMedia.MockMedia.set("/v1/images/edits", %{
+        "data" => [%{"b64_json" => Base.encode64("edited-png-bytes")}],
+        "output_format" => "png"
+      })
+
+      cfg = %{
+        "provider" => "openai",
+        "model" => "gpt-image-1",
+        "provider_config" => %{
+          "base_url" => SystemsRuntime.get_env(:salix_media, :base_url) <> "/v1",
+          "api_key" => "sk-test-key"
+        }
+      }
+
+      raw_png = <<137, 80, 78, 71, 13, 10, 26, 10, "FAKE_PNG_PAYLOAD">>
+
+      assert {:ok, %{b64: b64, mime_type: "image/png"}} =
+               ImageGen.generate("remove background",
+                 config: cfg,
+                 format: "png",
+                 size: "1024x1536",
+                 background: "transparent",
+                 input_fidelity: "high",
+                 input_images: [
+                   %{mime_type: "image/png", filename: "portrait.png", data: raw_png}
+                 ]
+               )
+
+      assert Base.decode64!(b64) == "edited-png-bytes"
+      assert SalixMedia.MockMedia.last_path() == "/v1/images/edits"
+      assert SalixMedia.MockMedia.last_content_type() =~ "multipart/form-data; boundary="
+
+      raw_body = SalixMedia.MockMedia.last_raw_body()
+      assert raw_body =~ ~s(name="model"\r\n\r\ngpt-image-1\r\n)
+      assert raw_body =~ ~s(name="prompt"\r\n\r\nremove background\r\n)
+      assert raw_body =~ ~s(name="output_format"\r\n\r\npng\r\n)
+      assert raw_body =~ ~s(name="size"\r\n\r\n1024x1536\r\n)
+      assert raw_body =~ ~s(name="background"\r\n\r\ntransparent\r\n)
+      assert raw_body =~ ~s(name="input_fidelity"\r\n\r\nhigh\r\n)
+
+      assert raw_body =~
+               ~s(name="image"; filename="portrait.png"\r\nContent-Type: image/png\r\n\r\n)
+
+      assert :binary.match(raw_body, raw_png) != :nomatch
+
+      # Multiple input images use image[] field names
+      assert {:ok, _} =
+               ImageGen.generate("combine images",
+                 config: cfg,
+                 format: "png",
+                 input_images: [
+                   %{mime_type: "image/png", filename: "a.png", data: "img-a"},
+                   %{mime_type: "image/jpeg", filename: "b.jpg", data: "img-b"}
+                 ]
+               )
+
+      multi_body = SalixMedia.MockMedia.last_raw_body()
+      assert SalixMedia.MockMedia.last_path() == "/v1/images/edits"
+
+      assert multi_body =~
+               ~s(name="image[]"; filename="a.png"\r\nContent-Type: image/png\r\n\r\nimg-a\r\n)
+
+      assert multi_body =~
+               ~s(name="image[]"; filename="b.jpg"\r\nContent-Type: image/jpeg\r\n\r\nimg-b\r\n)
+    end
+
+    test "OpenAI API-key edits and generations filter input_fidelity, background, and output_format by model" do
+      SalixMedia.MockMedia.set("/v1/images/edits", %{
+        "data" => [%{"b64_json" => Base.encode64("edited-bytes")}],
+        "output_format" => "png"
+      })
+
+      SalixMedia.MockMedia.set("/v1/images/generations", %{
+        "data" => [%{"b64_json" => Base.encode64("generated-bytes")}]
+      })
+
+      base_provider = %{
+        "base_url" => SystemsRuntime.get_env(:salix_media, :base_url) <> "/v1",
+        "api_key" => "sk-test-key"
+      }
+
+      edit_opts = [
+        format: "png",
+        size: "1024x1536",
+        background: "transparent",
+        input_fidelity: "high",
+        input_images: [%{mime_type: "image/png", filename: "in.png", data: "raw"}]
+      ]
+
+      # gpt-image-1.5 sends input_fidelity, background, and output_format
+      assert {:ok, _} =
+               ImageGen.generate(
+                 "edit",
+                 Keyword.put(edit_opts, :config, %{
+                   "provider" => "openai",
+                   "model" => "gpt-image-1.5",
+                   "provider_config" => base_provider
+                 })
+               )
+
+      body_15 = SalixMedia.MockMedia.last_raw_body()
+      assert body_15 =~ ~s(name="input_fidelity"\r\n\r\nhigh\r\n)
+      assert body_15 =~ ~s(name="background"\r\n\r\ntransparent\r\n)
+      assert body_15 =~ ~s(name="output_format"\r\n\r\npng\r\n)
+
+      # gpt-image-1-mini omits input_fidelity while keeping background and output_format
+      assert {:ok, _} =
+               ImageGen.generate(
+                 "edit",
+                 Keyword.put(edit_opts, :config, %{
+                   "provider" => "openai",
+                   "model" => "gpt-image-1-mini",
+                   "provider_config" => base_provider
+                 })
+               )
+
+      body_mini = SalixMedia.MockMedia.last_raw_body()
+      refute body_mini =~ ~s(name="input_fidelity")
+      assert body_mini =~ ~s(name="background"\r\n\r\ntransparent\r\n)
+      assert body_mini =~ ~s(name="output_format"\r\n\r\npng\r\n)
+
+      # dall-e-2 omits input_fidelity, background, and output_format on both edits and generations
+      dalle_cfg = %{
+        "provider" => "openai",
+        "model" => "dall-e-2",
+        "provider_config" => base_provider
+      }
+
+      assert {:ok, _} = ImageGen.generate("edit", Keyword.put(edit_opts, :config, dalle_cfg))
+      body_dalle_edit = SalixMedia.MockMedia.last_raw_body()
+      refute body_dalle_edit =~ ~s(name="input_fidelity")
+      refute body_dalle_edit =~ ~s(name="background")
+      refute body_dalle_edit =~ ~s(name="output_format")
+      assert body_dalle_edit =~ ~s(name="size"\r\n\r\n1024x1536\r\n)
+
+      assert {:ok, _} =
+               ImageGen.generate("generate",
+                 config: dalle_cfg,
+                 format: "png",
+                 size: "1024x1024",
+                 background: "transparent"
+               )
+
+      req_dalle_gen = SalixMedia.MockMedia.last_request()
+      assert req_dalle_gen["model"] == "dall-e-2"
+      assert req_dalle_gen["size"] == "1024x1024"
+      refute Map.has_key?(req_dalle_gen, "background")
+      refute Map.has_key?(req_dalle_gen, "output_format")
+    end
+
+    test "Gemini image editing places inlineData parts before text prompt and preserves base64 and mimeType" do
+      SalixMedia.MockMedia.set(
+        "/v1beta/models/gemini-2.5-flash-image-preview:generateContent",
+        %{
+          "candidates" => [
+            %{
+              "content" => %{
+                "parts" => [
+                  %{
+                    "inlineData" => %{
+                      "mimeType" => "image/png",
+                      "data" => Base.encode64("gemini-edited-png")
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      )
+
+      cfg = %{
+        "provider" => "gemini",
+        "model" => "gemini-2.5-flash-image-preview",
+        "provider_config" => %{
+          "base_url" => SystemsRuntime.get_env(:salix_media, :base_url) <> "/v1beta",
+          "api_key" => "gem-test-key"
+        }
+      }
+
+      raw_jpeg = <<0xFF, 0xD8, 0xFF, 0xE0, "FAKE_JPEG_DATA">>
+
+      assert {:ok, %{b64: b64, mime_type: "image/png"}} =
+               ImageGen.generate("make the sky golden",
+                 config: cfg,
+                 input_images: [%{mime_type: "image/jpeg", data: raw_jpeg}]
+               )
+
+      assert Base.decode64!(b64) == "gemini-edited-png"
+
+      assert SalixMedia.MockMedia.last_path() ==
+               "/v1beta/models/gemini-2.5-flash-image-preview:generateContent"
+
+      req = SalixMedia.MockMedia.last_request()
+
+      assert [
+               %{
+                 "parts" => [
+                   %{
+                     "inlineData" => %{
+                       "mimeType" => "image/jpeg",
+                       "data" => encoded_jpeg
+                     }
+                   },
+                   %{"text" => "make the sky golden"}
+                 ]
+               }
+             ] = req["contents"]
+
+      assert encoded_jpeg == Base.encode64(raw_jpeg)
+
+      # Text-to-image without input_images sends only the text part
+      assert {:ok, _} = ImageGen.generate("a golden sky", config: cfg)
+
+      assert [%{"parts" => [%{"text" => "a golden sky"}]}] =
+               SalixMedia.MockMedia.last_request()["contents"]
     end
 
     test "VideoGen posts a well-formed request and parses a url response" do

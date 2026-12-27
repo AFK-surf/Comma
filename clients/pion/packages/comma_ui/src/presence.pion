@@ -43,7 +43,7 @@ pub let side_panel_max_width : Double = 720.0
 /// route's, `--comma-split-panel-gap` (space-md) after it while open (`margin-inline-start`), sliding out past the
 /// window's edge (`translateX(calc(100% + var(--comma-window-gutter) + 4px))`), its divider's line in the middle of
 /// that gap (`.comma-chat-sidebar-resize-handle::after { left: 50% }`). `whole`: the panel is all of the row for now, its
-/// room no more than itself and no divider to drag.
+/// room no more than itself and no divider to drag. `way`: how far in it is (`side_panel_way`), where what stands beside it goes with it.
 pub fn side_panel_node(
   row : view::View,
   open : () -> Bool,
@@ -53,6 +53,7 @@ pub fn side_panel_node(
   tip? : (Layer, () -> String),
   split~ : Bool = false,
   whole~ : () -> Bool = fn() { false },
+  way? : motion::NodeWay,
 ) -> Unit {
   let ms = comma_tokens::ms_panel_enter
   let gap = if split { split_panel_gap } else { 0.0 }
@@ -69,7 +70,7 @@ pub fn side_panel_node(
     // (all of the row at once, or no longer: laid out anew in that frame)
     let _ = holder.over(view::Live::Is(true)).lays_anew(view::Live::By(fn() { if whole() { width() } else { 0.0 } }))
     holder.show(open, leave=ms, fn(s : view::View) -> Unit {
-      let e = turning(s, open, ms, comma_tokens::ease_surface_smooth_out)
+      let e = match way { Some(w) => w; None => side_panel_way(s, open) }
       let _ = s
       .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
       .width(view::Live::By(fn() { Some(width()) }))
@@ -82,6 +83,12 @@ pub fn side_panel_node(
       None => ()
     }
   })
+}
+
+///|
+/// How far in a side panel that is there while `open` is, 0 out and 1 there, on `n`.
+pub fn side_panel_way(n : view::View, open : () -> Bool) -> motion::NodeWay {
+  turning(n, open, comma_tokens::ms_panel_enter, comma_tokens::ease_surface_smooth_out)
 }
 
 // (how far in the panel is (0 out, 1 there): over `ms` on `ease` from rest; turned back on its way, on from the speed it

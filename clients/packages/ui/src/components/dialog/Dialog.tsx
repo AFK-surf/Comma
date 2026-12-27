@@ -16,6 +16,7 @@ import {
   type ModalOverlayProps,
 } from "react-aria-components";
 import { NativeSurfaceSuppressor } from "../native-surface/NativeSurfaceSuppressor";
+import { ThemeScopeAttributesProvider } from "../theme-scope";
 import { cx, definedProps, isImeKeyEvent } from "../utils";
 import { resolveShortcut } from "./DialogActions";
 import { DialogPanel, dialogPanelShellClass } from "./DialogPanel";
@@ -259,12 +260,16 @@ const DialogOverlay = ({
     >
       <NativeSurfaceSuppressor />
       <OpenerFocusReturn />
-      <DialogSurface
-        {...definedProps({ className })}
-        {...definedProps({ descriptionId })}
-        panelProps={panelProps}
-        titleId={titleId}
-      />
+      {/* A dialog stands over the whole window in the app's own scheme, and so
+          does what opens from it, whatever region its trigger is in. */}
+      <ThemeScopeAttributesProvider value={null}>
+        <DialogSurface
+          {...definedProps({ className })}
+          {...definedProps({ descriptionId })}
+          panelProps={panelProps}
+          titleId={titleId}
+        />
+      </ThemeScopeAttributesProvider>
     </Modal>
   </ModalOverlay>
 );

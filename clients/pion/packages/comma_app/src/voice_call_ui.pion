@@ -143,23 +143,16 @@ pub fn sidebar_call_item(r : view::View, f : Frame) -> Unit {
           let _ = icon_slot
           .width(view::Live::Is(Some(comma_ui::tw(7.0))))
           .height(view::Live::Is(Some(comma_ui::tw(7.0))))
-          .radius(view::Live::Is(comma_tokens::radius_sm))
+          .radius(view::Live::Is(comma_tokens::radius_md))
           .row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .lies_along(view::Live::Is(view::Lies::Middle))
-          .ground(view::Live::By(fn() {
-            let c = comma_ui::colors()
-            if m.more.desktop_call.get().active() {
-              c.sidebar_bg_item
-            } else {
-              comma_ui::alpha(c.sidebar_bg_item, hand.shown(b))
-            }
-          }))
+          .ground(view::Live::By(fn() { comma_ui::row_ground(m.more.desktop_call.get().active(), hand.shown(b)) }))
           icon_slot.switch_by(fn() { m.more.desktop_call.get().active() }, fn(v : view::View, active : Bool) -> Unit {
             let _ = comma_ui::icon_node(
               v,
               ic(if active { "CallFilledIcon" } else { "CallIcon" }),
-              comma_ui::tw(4.5),
+              comma_ui::tw(4.0),
               fn() {
                 let c = comma_ui::colors()
                 if active {

@@ -602,6 +602,11 @@ export function useCommaAppearance(): CommaAppearanceContextValue {
   return value;
 }
 
+/** The system's own scheme, whatever scheme the reader picked for the app. */
+export function useCommaSystemTheme(): CommaUiThemeName {
+  return useContext(CommaAppearanceContext)?.systemTheme ?? systemThemeName();
+}
+
 /** Stays the same for the provider's life, so a consumer renders only once for it. */
 export function useCommaWindowTransparencyTarget(): CommaWindowTransparencyTarget {
   const value = useContext(CommaWindowTransparencyTargetContext);

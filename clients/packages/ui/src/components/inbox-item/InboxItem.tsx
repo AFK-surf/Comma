@@ -11,16 +11,35 @@ export type InboxItemBadgeTone =
   | "success"
   | "warning"
   | "error"
-  | "orange";
+  | "orange"
+  | "purple"
+  | "pink";
 
-/** A badge's fill and glyph colour, from the utility scales. The glyph's own colour is overridden. */
+/**
+ * How a badge's glyph makes the badge, always one solid shape, never a round glyph in a second disc. `disc`: a glyph of
+ * any shape, small on a disc of the tone. `round`: a round filled glyph, the badge whole, its sign cut out of it. `bare`:
+ * a glyph with no ground at all, a loader's spokes.
+ */
+export type InboxItemBadgeShape = "disc" | "round" | "bare";
+
+const badgeShapeClasses: Record<InboxItemBadgeShape, string> = {
+  disc: "size-[10px] text-bg-primary",
+  // Its round fills 21 of its 24 box: 16px across. The sign shows the page's ground, whatever the row's is.
+  round:
+    "size-[18.286px] [background:radial-gradient(circle,var(--color-bg-primary)_6px,transparent_6.5px)]",
+  bare: "size-[14px]",
+};
+
+/** A badge's one solid colour. A glyph on a disc is in the page's ground on it. */
 const badgeToneClasses: Record<InboxItemBadgeTone, string> = {
-  gray: "bg-utility-gray-50 [&_svg]:!text-utility-gray-700",
-  brand: "bg-utility-brand-50 [&_svg]:!text-utility-brand-700",
-  success: "bg-utility-success-50 [&_svg]:!text-utility-success-700",
-  warning: "bg-utility-warning-50 [&_svg]:!text-utility-warning-700",
-  error: "bg-utility-error-50 [&_svg]:!text-utility-error-700",
-  orange: "bg-utility-orange-50 [&_svg]:!text-utility-orange-700",
+  gray: "text-utility-gray-700",
+  brand: "text-utility-brand-700",
+  success: "text-fg-success-primary",
+  warning: "text-fg-warning-primary",
+  error: "text-fg-error-primary",
+  orange: "text-utility-orange-700",
+  purple: "text-utility-purple-700",
+  pink: "text-utility-pink-700",
 };
 
 export interface InboxItemProps extends Omit<HTMLAttributes<HTMLDivElement>, "title"> {
@@ -32,6 +51,7 @@ export interface InboxItemProps extends Omit<HTMLAttributes<HTMLDivElement>, "ti
   badge?: ReactNode;
   /** The badge's colour: its fill and glyph. */
   badgeTone?: InboxItemBadgeTone;
+  badgeShape?: InboxItemBadgeShape;
   /** Unread: a dot before the title, and the title at full ink. Read rows go quiet. */
   unread?: boolean;
   title: ReactNode;
@@ -67,6 +87,7 @@ export const InboxItem = ({
   avatarLabel,
   badge,
   badgeTone = "gray",
+  badgeShape = "disc",
   unread = false,
   title,
   titleIdentity,
@@ -118,9 +139,11 @@ export const InboxItem = ({
   return (
     <div
       className={cx(
-        "comma-inbox-item flex w-full gap-lg overflow-hidden rounded-xl px-lg text-sm leading-5 tracking-[-0.14px] outline-none",
+        "comma-inbox-item flex w-full gap-lg overflow-hidden rounded-[var(--comma-inbox-item-radius,var(--radius-xl))] px-lg text-sm leading-5 tracking-[-0.14px] outline-none",
         // A row of three lines takes a little more room above and below.
-        layered ? "py-[10px]" : "py-md",
+        layered
+          ? "py-[10px]"
+          : "py-[var(--comma-inbox-item-padding,var(--spacing-md))]",
         // Lines over or under the title hang from the top, the avatar level with the first; two sit centred.
         layered ? "items-start" : "items-center",
         // Unread, it sits on a soft ground of its own, between the panel's and a hovered or selected row's (dark has no
@@ -162,12 +185,18 @@ export const InboxItem = ({
           <span
             className={cx(
               "absolute -right-[5px] -bottom-[5px] inline-flex size-[16px] items-center justify-center rounded-full",
-              badgeToneClasses[badgeTone]
+              badgeToneClasses[badgeTone],
+              badgeShape === "disc" && "bg-current"
             )}
             data-slot="inbox-item-badge"
             data-tone={badgeTone}
           >
-            <span className="comma-icon-slot inline-flex size-[14px] [&_svg]:size-full">
+            <span
+              className={cx(
+                "comma-icon-slot inline-flex shrink-0 [&_svg]:size-full [&_svg]:!text-current",
+                badgeShapeClasses[badgeShape]
+              )}
+            >
               {badge}
             </span>
           </span>

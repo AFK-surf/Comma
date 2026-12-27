@@ -906,6 +906,7 @@ fn Core::on_task_list(self : Core, ws : String, req_gen : Int, v : json::Json) -
     Err(e) => self.tasks.error = Some("bad_response: " + e.to_string())
   }
   self.ver_tasks = self.ver_tasks + 1
+  self.drain_held_board_cmds()
   self.recheck_active_preview(only_on_change=true)
   if self.tasks.list_dirty {
     self.tasks.list_dirty = false
@@ -1027,6 +1028,7 @@ fn Core::on_task_list_error(self : Core, ws : String, req_gen : Int, e : comma_p
   self.stop_ahead()
   self.tasks.error = Some(task_list_error_code(e))
   self.ver_tasks = self.ver_tasks + 1
+  self.drain_held_board_cmds()
   if self.tasks.list_dirty && self.lease().is_some() {
     self.tasks.list_dirty = false
     self.fetch_task_list()

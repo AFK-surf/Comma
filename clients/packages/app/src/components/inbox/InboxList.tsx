@@ -6,6 +6,7 @@ import {
   type Rect,
 } from "@tanstack/react-virtual";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
+import { cx } from "@comma/ui/components/utils";
 import {
   useCallback,
   useMemo,
@@ -16,6 +17,7 @@ import {
 } from "react";
 import type { ChatThreadSummary } from "@comma/chat-contract";
 import type { ProductInboxItem } from "@comma/core-client";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
 import type { TaskReviewSeenMarks } from "../tasks/taskReviewAttention";
 import { InboxRow, type InboxGroupModel } from "./InboxGroup";
 import {
@@ -117,6 +119,9 @@ export function InboxList({
   const [footerHeight, setFooterHeight] = useState(20);
   const [layeredPadding, setLayeredPadding] = useState(4);
   const [focusedId, setFocusedId] = useState<string | null>(null);
+  // On the window's chrome a plain row is 4px lower, and the sidebar insets the rows itself.
+  const homeSpaces = useHomeSpacesEnabled();
+  const headingInset = homeSpaces ? 4 : 8;
   const rows = useMemo(
     () =>
       groups.flatMap((group) =>
@@ -165,7 +170,7 @@ export function InboxList({
       (rows[index]!.shape.eyebrow ? smallLineHeight : 0) +
       (rows[index]!.shape.footer ? footerHeight : 0) +
       (rows[index]!.shape.eyebrow || rows[index]!.shape.footer ? layeredPadding : 0) +
-      (rows[index]!.heading ? rowHeight - 8 : 0) +
+      (rows[index]!.heading ? rowHeight - headingInset : 0) +
       (index === rows.length - 1 ? 0 : rows[index]!.last ? 12 : 2),
     overscan: 5,
     paddingStart: 12,
@@ -225,7 +230,10 @@ export function InboxList({
       ref={viewport}
       className="min-h-0 flex-1"
       // Rows run 4px from the rail's edges, their content 16px in from there (InboxItem's own padding).
-      contentClassName="flex min-h-full flex-col gap-lg px-xs pb-md"
+      contentClassName={cx(
+        "flex min-h-full flex-col gap-lg pb-md",
+        !homeSpaces && "px-xs"
+      )}
       edgeEffect="mask"
       edgeMask={{ endSize: 24, startSize: 16 }}
       orientation="vertical"
@@ -241,7 +249,8 @@ export function InboxList({
           position: "absolute",
           visibility: "hidden",
           pointerEvents: "none",
-          height: "calc(var(--text-sm--line-height) + var(--spacing-md) * 2)",
+          height:
+            "calc(var(--text-sm--line-height) + var(--comma-inbox-item-padding, var(--spacing-md)) * 2)",
           width: 1,
         }}
       >
@@ -260,7 +269,7 @@ export function InboxList({
           &nbsp;
         </div>
         <div className="py-[10px]" />
-        <div className="py-md" />
+        <div className="py-[var(--comma-inbox-item-padding,var(--spacing-md))]" />
       </div>
       <ul
         className="m-0 list-none p-0"

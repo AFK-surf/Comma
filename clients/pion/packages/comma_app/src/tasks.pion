@@ -1551,6 +1551,7 @@ pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
       // (TaskWorkspaceToolbarActions `gap-md`: Filter tasks, then the view)
       let _ = bar.box(fn(acts : view::View) -> Unit {
         let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+        goes_with_edge(acts)
         // (Filter tasks: a menu of sections, each opening its choices beside it (TaskStatusFilter))
         tasks_filter_menu(acts, f, now, fn() { seen.get().1 })
         // (the view: a panel of three tiles, Board, List and Feed (TaskViewPicker))
@@ -1564,6 +1565,7 @@ pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
         v == comma_app_state::TasksView::Feed || m.tasks.get().length() > 0 || m.more.tasks_load.get().loading || m.more.tasks_load.get().error != ""
       }, fn(slot : view::View) -> Unit {
         let _ = slot.shrink(view::Live::Is(0.0))
+        goes_with_edge(slot)
         let _ = plain_button(slot, fn() { msg("tasks_create_new") }, fn() {
           m.act(comma_app_state::AppAction::OpenNewTask)
         }, fn(b : view::View) {
@@ -2681,9 +2683,10 @@ fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Ar
       task_find_node(head, m, id)
       // ("3 / 16" and its arrows: ConversationRoute.tsx's header, after the find)
       task_sequence_node(head, f, id, sequence=sequence, on_select=on_select_seq)
-      let _ = task_details_toggle_in(head, f, id, wide, sw)
+      goes_with_edge(task_details_toggle_in(head, f, id, wide, sw))
       let _ = head.box(fn(rule : view::View) -> Unit {
         let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+        reaches_edge(rule)
       })
     })
     let _ = page.box(fn(th : view::View) -> Unit {
@@ -2729,13 +2732,16 @@ fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Ar
 // (a message's first words for the outline: its first heading or line; not `screens`: each screen link as its words,
 // screenLinks.ts `withoutScreenLinks`)
 pub fn outline_words(msg_ : comma_app_state::Message, screens~ : Bool = true) -> String {
-  for p in msg_.parts {
+  for i, p in msg_.parts {
     let (t, is_md) = match p {
       comma_app_state::Part::Said(w) => (w, false)
       comma_app_state::Part::Quote(q) => (q, false)
       comma_app_state::Part::AttachedText(_, txt) => (txt, false)
       comma_app_state::Part::Markdown(src) => (src, true)
-      comma_app_state::Part::TaskMention(b, _, a) => (b + a, false)
+      comma_app_state::Part::TaskMention(_, _, _) => {
+        if i > 0 && msg_.parts[i - 1] is comma_app_state::Part::TaskMention(_, _, _) { continue }
+        task_sentence(msg_, i)
+      }
       _ => ("", false)
     }
     for line in (if screens { t } else { without_screen_links(t) }).split("\n") {
@@ -3566,6 +3572,48 @@ fn activity_section(p : view::View, m : comma_app_state::AppModel, id : String, 
   })
 }
 
+fn whiteboard_section(p : view::View, m : comma_app_state::AppModel, id : String) -> Unit {
+  p.switch_by(
+    fn() {
+      let enabled = m.whiteboard_enabled()
+      if !enabled {
+        return (false, 0, 0, false, false, false, locale())
+      }
+      let total = m.task_generated_media(id).length()
+      let unapplied = m.task_unapplied_media(id).length()
+      let has_nodes = m.task_board_has_nodes(id)
+      let ro = m.is_task_board_read_only(id)
+      let applying = m.is_board_batch_applying(id)
+      (true, total, unapplied, has_nodes, ro, applying, locale())
+    },
+    fn(v : view::View, k : (Bool, Int, Int, Bool, Bool, Bool, comma_i18n::Locale)) -> Unit {
+      let (enabled, total, unapplied, has_nodes, ro, applying, _) = k
+      if !enabled || (total == 0 && !has_nodes) {
+        return
+      }
+      if ro && !has_nodes {
+        return
+      }
+      panel_section(v, fn() { msg("whiteboard_default_title") }, fn(sec : view::View) {
+        let lead = fn(g : view::View) { pill_glyph(g, "LayoutGridIcon") }
+        if !ro && applying {
+          let _ = panel_pill(sec, lead, fn() { msg("whiteboard_applying") }, press=fn() { () }, disabled=fn() { true })
+        } else if !ro && unapplied > 0 {
+          let count_s = unapplied.to_string()
+          let _ = panel_pill(sec, lead, fn() { msg("whiteboard_apply_count", args=[("count", count_s)]) }, press=fn() {
+            let now = signals::untracked(fn() { m.ask_now() })
+            let _ = m.apply_task_media_to_whiteboard(id, now, default_title=msg("whiteboard_default_title"))
+          })
+        } else {
+          let _ = panel_pill(sec, lead, fn() { msg("whiteboard_open") }, press=fn() {
+            m.open_default_board(id, msg("whiteboard_default_title"))
+          })
+        }
+      })
+    },
+  )
+}
+
 ///|
 /// A Task's details in `p` (TaskDetailsPanel.tsx, `.comma-task-panel-inner`: its sections `gap-4xl` apart): Properties,
 /// Request, Label, Files, its Worker sessions, Environment, its Loop and Activity, each where the Task has it. `ground`:
@@ -3582,6 +3630,7 @@ pub fn task_details_sections(p : view::View, f : Frame, id : String, switching :
   request_section(p, m, id)
   p.show(fn() { part() == "" && !m.is_together(id) }, at_once=true, fn(v : view::View) -> Unit { labels_section(v, f, id) })
   task_files_section(p, f, id)
+  whiteboard_section(p, m, id)
   workers_section(p, f, id, ground)
   environment_section(p, f, id, switching, sidebar, gives_way~)
   loop_section(p, m, id)
@@ -5949,6 +5998,7 @@ fn task_sequence_node(head : view::View, f : Frame, id : String, sequence~ : Opt
   })
   let _ = head.box(fn(slot : view::View) -> Unit {
     let _ = slot.shrink(view::Live::Is(0.0))
+    goes_with_edge(slot)
     // (while the Task's find is on (`Q 6714 3 / 3 ↓ ↑ ×`, task_find_node) its arrows are the only ones in the header:
     // a Task opened at a search hit has no sequence (AppCommandPalette.tsx:675-686 passes none;
     // taskSequence.tsx:108-133, TaskSequenceNavigator.tsx:25-33))

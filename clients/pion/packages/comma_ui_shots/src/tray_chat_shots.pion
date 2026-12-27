@@ -1,0 +1,1350 @@
+// macOS menu bar chat panel (M2 / R4 / PR2 M1) offscreen shots & real-speed films (solid fallback, fake placement & menu bar strip, fictional data):
+//   tray-chat-compact-{light,dark}.png
+//   tray-chat-peek-{light,dark}.png
+//   tray-chat-expanded-{light,dark}.png
+//   tray-chat-dock-compact-{light,dark}.png
+//   tray-chat-dock-peek-{light,dark}.png
+//   tray-chat-dock-expanded-{light,dark}.png
+//   tray-chat-dock-{expand,fold}-{000,033,067,100,150,200,300,500}ms-light.png
+//   tray-chat-m2-light.mp4 (when COMMA_SHOTS_FILM=1)
+//   tray-chat-call-compact-{light,dark}.png
+//   tray-chat-call-calling-{light,dark}.png
+//   tray-chat-call-timer-{light,dark}.png
+//   tray-chat-call-glass-{light,dark}.png
+//   tray-chat-call-muted-{light,dark}.png
+//   tray-chat-call-mini-calling-{light,dark}.png
+//   tray-chat-call-mini-timer-{light,dark}.png
+//   tray-chat-call-m1-light.mp4 (when COMMA_SHOTS_FILM=1)
+
+import "comma_app"
+import "comma_app_state"
+import "comma_liquid"
+import "comma_tokens"
+import "comma_ui"
+import "film"
+import "signals"
+import "ui"
+import "view"
+
+fn tray_chat_shot_model() -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Home,
+    w=comma_app::TRAY_CHAT_WIDTH,
+    h=comma_app::TRAY_CHAT_EXPANDED_HEIGHT,
+    platform=comma_app_state::Platform::MacOS,
+    tasks=[],
+  )
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{
+      id: "m-shot-p0",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms - 600000L,
+      parts: [comma_app_state::Part::Said("Morning — can we review the Q4 timeline before lunch?")],
+    },
+    comma_app_state::Message::{
+      id: "m-shot-p1",
+      from: "Comma",
+      at_ms: comma_app_state::fixture_now_ms - 540000L,
+      parts: [comma_app_state::Part::Markdown("Sure. Design sign-off is green and QA starts staging verification at 2pm.")],
+    },
+    comma_app_state::Message::{
+      id: "m-shot-p2",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms - 480000L,
+      parts: [comma_app_state::Part::Said("Did the localization bundle for Japanese and German land in staging?")],
+    },
+    comma_app_state::Message::{
+      id: "m-shot-p3",
+      from: "Comma",
+      at_ms: comma_app_state::fixture_now_ms - 420000L,
+      parts: [comma_app_state::Part::Markdown("Yes, both locales are included in build 412 with zero missing keys.")],
+    },
+    comma_app_state::Message::{
+      id: "m-shot-p4",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms - 360000L,
+      parts: [comma_app_state::Part::Said("Also check if the changelog draft mentions the faster cold start.")],
+    },
+    comma_app_state::Message::{
+      id: "m-shot-p5",
+      from: "Comma",
+      at_ms: comma_app_state::fixture_now_ms - 300000L,
+      parts: [comma_app_state::Part::Markdown("Added a short bullet under Performance covering the 35% startup reduction.")],
+    },
+    comma_app_state::Message::{
+      id: "m-shot-0",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms - 180000L,
+      parts: [comma_app_state::Part::Said("Can you pull together the Q4 launch checklist before tomorrow's sync?")],
+    },
+    comma_app_state::Message::{
+      id: "m-shot-1",
+      from: "Comma",
+      at_ms: comma_app_state::fixture_now_ms - 120000L,
+      parts: [comma_app_state::Part::Markdown("I drafted the Q4 checklist with 3 open items:\n\n- Release notes review\n- Staging smoke pass\n- Pricing copy sign-off")],
+    },
+    comma_app_state::Message::{
+      id: "m-shot-2",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms - 90000L,
+      parts: [comma_app_state::Part::Said("Great — keep the staging smoke pass at the top and flag any blockers.")],
+    },
+    comma_app_state::Message::{
+      id: "m-shot-3",
+      from: "Comma",
+      at_ms: comma_app_state::fixture_now_ms - 60000L,
+      parts: [comma_app_state::Part::Markdown("Done. Ready whenever you want to pick up the Q4 notes.")],
+    },
+  ]))
+  m
+}
+
+fn tray_chat_dock_shot_model() -> comma_app_state::AppModel {
+  let m = tray_chat_shot_model()
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    comma_app_state::TaskItem::{
+      id: "t-dock-1",
+      title: "Review Q4 launch checklist",
+      state: comma_app_state::TaskState::NeedsReview,
+      assignee: "p-lin",
+      priority: 3,
+      updated_ms: comma_app_state::fixture_now_ms - 45000L,
+      report: "",
+    },
+    comma_app_state::TaskItem::{
+      id: "t-dock-2",
+      title: "Verify staging localization bundle",
+      state: comma_app_state::TaskState::NeedsReview,
+      assignee: "p-lin",
+      priority: 2,
+      updated_ms: comma_app_state::fixture_now_ms - 90000L,
+      report: "",
+    },
+    comma_app_state::TaskItem::{
+      id: "t-dock-3",
+      title: "Approve release notes draft",
+      state: comma_app_state::TaskState::NeedsReview,
+      assignee: "p-lin",
+      priority: 1,
+      updated_ms: comma_app_state::fixture_now_ms - 120000L,
+      report: "",
+    },
+  ]))
+  m
+}
+
+fn tray_chat_shot_canvas(dark : Bool, expanded_h~ : Double = comma_app::TRAY_CHAT_EXPANDED_HEIGHT, open_at_ms~ : Double = -1.0, close_at_ms~ : Double = -1.0, with_doorway~ : Bool = false, with_dock_tasks~ : Bool = false) -> (view::View) -> Unit {
+  fn(root : view::View) {
+    let m = if with_dock_tasks { tray_chat_dock_shot_model() } else { tray_chat_shot_model() }
+    if with_doorway {
+      let mut msgs = signals::untracked(fn() { m.chat.get() }).copy()
+      msgs.push(comma_app_state::Message::{
+        id: "m-shot-doorway",
+        from: "Comma",
+        at_ms: comma_app_state::fixture_now_ms - 30000L,
+        parts: [
+          comma_app_state::Part::Markdown("I built a quick tracker you can review in the main window:"),
+          comma_app_state::Part::Card(comma_app_state::Card::MiniApp(comma_app_state::MiniAppCard::{
+            id: "mc-shot-1",
+            app_id: "a-q4-tracker",
+            version: 2L,
+            name: "Q4 Launch Tracker",
+            summary: "Staging sign-off checklist",
+            conversation_id: "c_shot",
+            group_id: "g_shot",
+            review_version: 0L,
+            collab_group: "",
+            collab_task: "",
+            gone: "",
+          })),
+        ],
+      })
+      m.act(comma_app_state::AppAction::ChatLoaded("home", msgs))
+    }
+    let open_sig = signals::signal(open_at_ms < 0.0)
+    open_sig.set_broadcast(true)
+    let rev_sig = signals::signal(if open_at_ms < 0.0 { 1 } else { 0 })
+    rev_sig.set_broadcast(true)
+    let p = comma_app::TrayChatPlacement::{
+      ..comma_app::tray_chat_placement_default,
+      expanded_h: expanded_h,
+      win_h: expanded_h + comma_app::tray_chat_placement_default.panel_y + comma_app::TRAY_CHAT_SHADOW_PAD,
+      dark_menubar: dark,
+    }
+    let place_sig = signals::signal(p)
+    place_sig.set_broadcast(true)
+    if open_at_ms >= 0.0 {
+      let _ = ui::after(root, open_at_ms, fn() {
+        comma_ui::cause(fn() {
+          rev_sig.set(1)
+          open_sig.set(true)
+        })
+      })
+    }
+    if close_at_ms >= 0.0 {
+      let _ = ui::after(root, close_at_ms, fn() {
+        comma_ui::cause(fn() { open_sig.set(false) })
+      })
+    }
+
+    let desk_bg = if dark { 0x1E222AFFL } else { 0xDCE3EEFFL }
+    let bar_bg = if dark { 0x161920E6L } else { 0xF5F7FAE6L }
+    let bar_edge = if dark { 0xFFFFFF1AL } else { 0x00000014L }
+    let pill_bg = if dark { 0xFFFFFF26L } else { 0x00000018L }
+
+    let _ = root.fill().ground(view::Live::Is(desk_bg))
+    // Fake macOS menu bar strip (30 pt tall) with subtle status-item highlight pill so icon position is legible.
+    let _ = root.box(fn(bar : view::View) -> Unit {
+      let _ = bar
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        .height(view::Live::Is(Some(30.0)))
+        .ground(view::Live::Is(bar_bg))
+        .edge(view::Live::Is((0.5, bar_edge)))
+        .points(view::Live::Is(false))
+      let _ = bar.box(fn(hi : view::View) -> Unit {
+        let _ = hi
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .size(30.0, 24.0)
+          .offset(view::Live::Is((p.icon_cx - 15.0, p.icon_cy - 12.0)))
+          .radius(view::Live::Is(6.0))
+          .ground(view::Live::Is(pill_bg))
+          .points(view::Live::Is(false))
+      })
+    })
+    let cbs = comma_app::TrayChatCallbacks::{
+      on_tray_update: fn(_u) { () },
+      on_hit_rects: fn(_r) { () },
+      on_close_finished: fn() { () },
+      on_dismiss: fn() { comma_ui::cause(fn() { open_sig.set(false) }) },
+      on_to_main: fn() { () },
+      call_ran_ms: fn() { 0L },
+      call_mini: fn() { None },
+      on_call_landed: fn() { () },
+    }
+    let _ = root.box(fn(host : view::View) -> Unit {
+      let _ = host.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      comma_ui::backdrop_liquid.provide_is(host, Some(comma_liquid::backdrop_liquid()))
+      comma_app::tray_chat_tree(
+        host,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { true },
+        cbs,
+      )
+    })
+  }
+}
+
+fn tray_chat_any_wanted(wanted : (String) -> Bool) -> Bool {
+  for mode in ["light", "dark"] {
+    for name in [
+      "tray-chat-compact-\{mode}",
+      "tray-chat-peek-\{mode}",
+      "tray-chat-expanded-\{mode}",
+      "tray-chat-expanded-doorway-\{mode}",
+      "tray-chat-dock-compact-\{mode}",
+      "tray-chat-dock-peek-\{mode}",
+      "tray-chat-dock-expanded-\{mode}",
+      "tray-chat-call-compact-\{mode}",
+      "tray-chat-call-calling-\{mode}",
+      "tray-chat-call-timer-\{mode}",
+      "tray-chat-call-glass-\{mode}",
+      "tray-chat-call-muted-\{mode}",
+      "tray-chat-call-mini-calling-\{mode}",
+      "tray-chat-call-mini-timer-\{mode}",
+      "tray-chat-call-fly-close-landed-\{mode}",
+      "tray-chat-call-fly-close-handoff-prev-\{mode}",
+      "tray-chat-call-fly-close-handoff-next-\{mode}",
+      "tray-chat-call-fly-open-settled-\{mode}",
+      "tray-chat-call-fly-close-glass-50ms-\{mode}",
+      "tray-chat-call-fly-close-glass-100ms-\{mode}",
+      "tray-chat-call-fly-close-glass-150ms-\{mode}",
+      "tray-chat-call-fly-close-glass-250ms-\{mode}",
+      "tray-chat-call-fly-close-glass-\{mode}",
+    ] {
+      if wanted(name) {
+        return true
+      }
+    }
+  }
+  for tag in ["000", "033", "067", "100", "150", "200", "300", "500"] {
+    if wanted("tray-chat-dock-expand-\{tag}ms-light") || wanted("tray-chat-dock-fold-\{tag}ms-light") {
+      return true
+    }
+  }
+  for tag in ["50ms", "100ms", "150ms", "250ms", "400ms"] {
+    if wanted("tray-chat-call-fly-close-\{tag}-light") {
+      return true
+    }
+  }
+  for tag in ["0ms", "50ms", "100ms", "150ms", "250ms"] {
+    if wanted("tray-chat-call-fly-open-\{tag}-light") {
+      return true
+    }
+  }
+  for name in [
+    "tray-chat-m2-light",
+    "tray-chat-call-m1-light",
+    "tray-chat-call-fly-tsv",
+    "tray-chat-call-fly-close-light",
+    "tray-chat-call-fly-open-light",
+  ] {
+    if wanted(name) {
+      return true
+    }
+  }
+  false
+}
+
+fn tray_chat_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  if !tray_chat_any_wanted(wanted) {
+    return 0
+  }
+  let prev_dark = comma_ui::dark_override()
+  let prev_theme = signals::untracked(fn() { comma_ui::theme_sample() })
+  let mut failed = 0
+  let w = comma_app::TRAY_CHAT_WIDTH + comma_app::TRAY_CHAT_SHADOW_PAD * 2.0
+  let h_compact = 230.0
+  let h_expanded = comma_app::TRAY_CHAT_EXPANDED_HEIGHT + comma_app::tray_chat_placement_default.panel_y + comma_app::TRAY_CHAT_SHADOW_PAD
+  let p0 = comma_app::tray_chat_placement_default
+  let body_x = (p0.panel_x + 40.0).to_int()
+  let body_y = (p0.panel_y + 40.0).to_int()
+  let pill_cx = (p0.panel_x + comma_app::TRAY_CHAT_WIDTH * 0.5).to_int()
+  let pill_cy = (p0.panel_y + comma_app::TRAY_CHAT_AVATAR_TOP + comma_app::TRAY_CHAT_AVATAR_SIZE - comma_app::TRAY_CHAT_PILL_OVERLAP + comma_app::TRAY_CHAT_PILL_HEIGHT * 0.5).to_int()
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    let compact_name = "tray-chat-compact-\{mode}"
+    if wanted(compact_name) {
+      let path = "\{dir}/\{compact_name}.png"
+      let ok = film::picture(tray_chat_shot_canvas(dark), path=path, w=w, h=h_compact, scale=2.0, dark=dark, at=600.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    let peek_name = "tray-chat-peek-\{mode}"
+    if wanted(peek_name) {
+      let path = "\{dir}/\{peek_name}.png"
+      let script = "wait 550\nmove \{body_x} \{body_y}\nwait 350"
+      let ok = film::picture(tray_chat_shot_canvas(dark), path=path, w=w, h=h_compact, scale=2.0, dark=dark, script=script, at=950.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    let expanded_name = "tray-chat-expanded-\{mode}"
+    if wanted(expanded_name) {
+      let path = "\{dir}/\{expanded_name}.png"
+      let script = "wait 550\ntap " + comma_app::msg("router_chat_expand") + "\nwait 600"
+      let ok = film::picture(tray_chat_shot_canvas(dark), path=path, w=w, h=h_expanded, scale=2.0, dark=dark, script=script, at=1200.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    let doorway_name = "tray-chat-expanded-doorway-\{mode}"
+    if wanted(doorway_name) {
+      let path = "\{dir}/\{doorway_name}.png"
+      let script = "wait 550\ntap " + comma_app::msg("router_chat_expand") + "\nwait 600"
+      let ok = film::picture(tray_chat_shot_canvas(dark, with_doorway=true), path=path, w=w, h=h_expanded, scale=2.0, dark=dark, script=script, at=1200.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    let dock_compact_name = "tray-chat-dock-compact-\{mode}"
+    if wanted(dock_compact_name) {
+      let path = "\{dir}/\{dock_compact_name}.png"
+      let ok = film::picture(tray_chat_shot_canvas(dark, with_dock_tasks=true), path=path, w=w, h=h_compact, scale=2.0, dark=dark, at=600.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    let dock_peek_name = "tray-chat-dock-peek-\{mode}"
+    if wanted(dock_peek_name) {
+      let path = "\{dir}/\{dock_peek_name}.png"
+      let script = "wait 550\nmove \{body_x} \{body_y}\nwait 350"
+      let ok = film::picture(tray_chat_shot_canvas(dark, with_dock_tasks=true), path=path, w=w, h=h_compact, scale=2.0, dark=dark, script=script, at=950.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    let dock_expanded_name = "tray-chat-dock-expanded-\{mode}"
+    if wanted(dock_expanded_name) {
+      let path = "\{dir}/\{dock_expanded_name}.png"
+      let script = "wait 550\ntap " + comma_app::msg("router_chat_expand") + "\nwait 600"
+      let ok = film::picture(tray_chat_shot_canvas(dark, with_dock_tasks=true), path=path, w=w, h=h_expanded, scale=2.0, dark=dark, script=script, at=1200.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+  }
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+  let dock_strip_times : Array[(Int, String)] = [
+    (0, "000"), (33, "033"), (67, "067"), (100, "100"),
+    (150, "150"), (200, "200"), (300, "300"), (500, "500"),
+  ]
+  let dock_expand_script = "tap " + comma_app::msg("router_chat_expand")
+  let dock_fold_prepare = "wait 550\ntap " + comma_app::msg("router_chat_expand") + "\nwait 600"
+  let dock_fold_script = "tap " + comma_app::msg("router_chat_restore")
+  for pair in dock_strip_times {
+    let (ms, tag) = pair
+    let expand_name = "tray-chat-dock-expand-\{tag}ms-light"
+    if wanted(expand_name) {
+      let path = "\{dir}/\{expand_name}.png"
+      let ok = film::picture(tray_chat_shot_canvas(false, with_dock_tasks=true), path=path, w=w, h=h_expanded, scale=2.0, dark=false, prepare="wait 550", script=dock_expand_script, at=ms.to_double(), theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    let fold_name = "tray-chat-dock-fold-\{tag}ms-light"
+    if wanted(fold_name) {
+      let path = "\{dir}/\{fold_name}.png"
+      let ok = film::picture(tray_chat_shot_canvas(false, with_dock_tasks=true), path=path, w=w, h=h_expanded, scale=2.0, dark=false, prepare=dock_fold_prepare, script=dock_fold_script, at=ms.to_double(), theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+  }
+  let film_name = "tray-chat-m2-light"
+  if comma_ui_shots_film() && wanted(film_name) {
+    comma_ui::set_dark(Some(false))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    let out = "\{dir}/\{film_name}.mp4"
+    let expand_tap = "tap " + comma_app::msg("router_chat_expand")
+    let restore_tap = "tap " + comma_app::msg("router_chat_restore")
+    let script = [
+      "wait 750",
+      "move \{body_x} \{body_y}",
+      "wait 450",
+      "move \{pill_cx} \{pill_cy}",
+      "wait 350",
+      expand_tap,
+      "wait 700",
+      restore_tap,
+      "wait 700",
+      "move 5 5",
+      "wait 350",
+      "wait 700",
+    ].join("\n")
+    let ok = film::film(
+      tray_chat_shot_canvas(false, open_at_ms=150.0, close_at_ms=3400.0),
+      script=script,
+      out=out,
+      w=w,
+      h=h_expanded,
+      scale=2.0,
+      dark=false,
+      theme=comma_ui::ui_theme,
+    )
+    film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+
+  // PR2 M1 voice call shots (fictional data, light & dark) + real-speed film (light).
+  failed += tray_chat_call_shots(dir, wanted)
+  comma_ui::set_dark(prev_dark)
+  comma_ui::set_theme(prev_theme)
+  failed
+}
+
+fn tray_chat_call_shot_model(
+  phase~ : comma_app_state::DesktopCallPhase = comma_app_state::DesktopCallPhase::CallIdle,
+  muted~ : Bool = false,
+  connected_at_ms~ : Int64 = 0L,
+) -> comma_app_state::AppModel {
+  let m = tray_chat_shot_model()
+  let ws = [
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws, "ws-personal")))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCallReady(true),
+  )))
+  let sid = if phase == comma_app_state::DesktopCallPhase::CallIdle { "" } else { "sess-shot-1" }
+  let wsid = if phase == comma_app_state::DesktopCallPhase::CallIdle { "" } else { "ws-personal" }
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, phase, wsid, sid, "", "", muted, connected_at_ms, [], []),
+  )))
+  m
+}
+
+fn tray_chat_call_shot_canvas(
+  dark : Bool,
+  phase~ : comma_app_state::DesktopCallPhase = comma_app_state::DesktopCallPhase::CallIdle,
+  muted~ : Bool = false,
+  connected_at_ms~ : Int64 = 0L,
+  ran_ms_fixed~ : Int64 = 0L,
+  film_timeline~ : Bool = false,
+) -> (view::View) -> Unit {
+  fn(root : view::View) {
+    let m = tray_chat_call_shot_model(phase~, muted~, connected_at_ms~)
+    let open_sig = signals::signal(true)
+    open_sig.set_broadcast(true)
+    let rev_sig = signals::signal(1)
+    rev_sig.set_broadcast(true)
+    let ran_ref = signals::ref_new(ran_ms_fixed)
+    let p = comma_app::TrayChatPlacement::{
+      ..comma_app::tray_chat_placement_default,
+      dark_menubar: dark,
+    }
+    let place_sig = signals::signal(p)
+    place_sig.set_broadcast(true)
+
+    if film_timeline {
+      // Drive the call lifecycle directly from the panel's emitted effects (StartCall -> T6 -> T7 3s -> HangUpCall -> T10).
+      m.on_effect(fn(e : comma_app_state::Effect) {
+        match e {
+          comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(comma_app_state::DesktopCallCmd::StartCall(_))) => {
+            let _ = ui::after(root, 16.0, fn() {
+              let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+                comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallCalling, "ws-personal", "sess-film", "", "", false, 0L, [], []),
+              )))
+            })
+            let _ = ui::after(root, 800.0, fn() {
+              ran_ref.v = 0L
+              let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+                comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-film", "", "", false, 1000L, [], []),
+              )))
+            })
+            let _ = ui::after(root, 1800.0, fn() { ran_ref.v = 1000L })
+            let _ = ui::after(root, 2800.0, fn() { ran_ref.v = 2000L })
+            let _ = ui::after(root, 3800.0, fn() { ran_ref.v = 3000L })
+            let _ = ui::after(root, 4800.0, fn() { ran_ref.v = 4000L })
+          }
+          comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(comma_app_state::DesktopCallCmd::HangUpCall)) => {
+            let _ = ui::after(root, 16.0, fn() {
+              let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+                comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+              )))
+            })
+          }
+          _ => ()
+        }
+      })
+    }
+
+    let desk_bg = if dark { 0x1E222AFFL } else { 0xDCE3EEFFL }
+    let bar_bg = if dark { 0x161920E6L } else { 0xF5F7FAE6L }
+    let bar_edge = if dark { 0xFFFFFF1AL } else { 0x00000014L }
+    let pill_bg = if dark { 0xFFFFFF26L } else { 0x00000018L }
+
+    let _ = root.fill().ground(view::Live::Is(desk_bg))
+    let _ = root.box(fn(bar : view::View) -> Unit {
+      let _ = bar
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        .height(view::Live::Is(Some(30.0)))
+        .ground(view::Live::Is(bar_bg))
+        .edge(view::Live::Is((0.5, bar_edge)))
+        .points(view::Live::Is(false))
+      let _ = bar.box(fn(hi : view::View) -> Unit {
+        let _ = hi
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .size(30.0, 24.0)
+          .offset(view::Live::Is((p.icon_cx - 15.0, p.icon_cy - 12.0)))
+          .radius(view::Live::Is(6.0))
+          .ground(view::Live::Is(pill_bg))
+          .points(view::Live::Is(false))
+      })
+    })
+    let cbs = comma_app::TrayChatCallbacks::{
+      on_tray_update: fn(_u) { () },
+      on_hit_rects: fn(_r) { () },
+      on_close_finished: fn() { () },
+      on_dismiss: fn() { comma_ui::cause(fn() { open_sig.set(false) }) },
+      on_to_main: fn() { () },
+      call_ran_ms: fn() { ran_ref.v },
+      call_mini: fn() { None },
+      on_call_landed: fn() { () },
+    }
+    let _ = root.box(fn(host : view::View) -> Unit {
+      let _ = host.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      comma_ui::backdrop_liquid.provide_is(host, Some(comma_liquid::backdrop_liquid()))
+      comma_app::tray_chat_tree(
+        host,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { true },
+        cbs,
+      )
+    })
+  }
+}
+
+extern "C" fn fopen(path : Ptr, mode : Ptr) -> Ptr
+extern "C" fn fwrite(buf : Ptr, size : Int64, count : Int64, stream : Ptr) -> Int64
+extern "C" fn fclose(stream : Ptr) -> Int
+
+fn tray_chat_write_bytes(path : String, bs : Bytes) -> Bool {
+  let mode = "wb"
+  // Safety: `path` and `mode` remain live across `fopen` via the length reads below; buffer allocation/write/free are bounded by `bs.length()`.
+  unsafe {
+    let f = fopen(path.as_cstr(), mode.as_cstr())
+    let _ = path.length()
+    let _ = mode.length()
+    if ptr_is_null(f) {
+      return false
+    }
+    let n = bs.length()
+    let mut wrote : Int64 = 0L
+    if n > 0 {
+      let buf = ptr_alloc(n.to_int64())
+      for i in 0..<n {
+        ptr_write_u8(buf, i.to_int64(), bs[i].to_int())
+      }
+      wrote = fwrite(buf, 1L, n.to_int64(), f)
+      ptr_free(buf)
+    }
+    let rc = fclose(f)
+    rc == 0 && wrote == n.to_int64()
+  }
+}
+
+fn tray_chat_call_mini_capture(dir : String, name : String, label : String, dark : Bool) -> Bool {
+  let path = "\{dir}/\{name}.png"
+  let saved = signals::ref_new(false)
+  let _ = film::picture(
+    fn(root : view::View) {
+      // Render inside a live offscreen frame so Metal/SVG decode runs identically to the desktop app.
+      let _ = root.fill().ground(view::Live::Is(0L))
+      let _ = ui::after(root, 16.0, fn() {
+        match comma_app::tray_call_mini_png(label) {
+          Some((bs, w, whole)) => {
+            film::say("shots: mini \{name} label='\{label}' try=1 w=\{w} bytes=\{bs.length()} whole=\{whole}")
+            if whole {
+              saved.v = tray_chat_write_bytes(path, bs)
+            } else {
+              let _ = ui::after(root, 16.0, fn() {
+                match comma_app::tray_call_mini_png(label) {
+                  Some((bs2, w2, whole2)) => {
+                    film::say("shots: mini \{name} label='\{label}' try=2 w=\{w2} bytes=\{bs2.length()} whole=\{whole2}")
+                    saved.v = tray_chat_write_bytes(path, bs2)
+                  }
+                  None => film::say("shots: mini \{name} try=2 returned None")
+                }
+              })
+            }
+          }
+          None => film::say("shots: mini \{name} try=1 returned None")
+        }
+      })
+    },
+    path="\{dir}/._tmp_\{name}.png",
+    w=80.0,
+    h=30.0,
+    scale=2.0,
+    dark=dark,
+    at=80.0,
+    theme=comma_ui::ui_theme,
+  )
+  let _ = film::remove_file("\{dir}/._tmp_\{name}.png")
+  film::say("shots: \{path} \{if saved.v { "ok" } else { "failed" }}")
+  saved.v
+}
+
+fn tray_chat_call_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let w = comma_app::TRAY_CHAT_WIDTH + comma_app::TRAY_CHAT_SHADOW_PAD * 2.0
+  let h_compact = 230.0
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+
+    // 1. Compact with call button
+    let n1 = "tray-chat-call-compact-\{mode}"
+    if wanted(n1) {
+      let path = "\{dir}/\{n1}.png"
+      let ok = film::picture(tray_chat_call_shot_canvas(dark), path=path, w=w, h=h_compact, scale=2.0, dark=dark, at=600.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+
+    // 2. Call capsule: Calling...
+    let n2 = "tray-chat-call-calling-\{mode}"
+    if wanted(n2) {
+      let path = "\{dir}/\{n2}.png"
+      let ok = film::picture(tray_chat_call_shot_canvas(dark, phase=comma_app_state::DesktopCallPhase::CallCalling), path=path, w=w, h=h_compact, scale=2.0, dark=dark, at=600.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+
+    // 3. Call capsule: Connected 0:07
+    let n3 = "tray-chat-call-timer-\{mode}"
+    if wanted(n3) {
+      let path = "\{dir}/\{n3}.png"
+      let ok = film::picture(tray_chat_call_shot_canvas(dark, phase=comma_app_state::DesktopCallPhase::CallConnected, connected_at_ms=1000L, ran_ms_fixed=7000L), path=path, w=w, h=h_compact, scale=2.0, dark=dark, at=600.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+
+    // 4. Capsule + glass + composer
+    let n4 = "tray-chat-call-glass-\{mode}"
+    if wanted(n4) {
+      let path = "\{dir}/\{n4}.png"
+      let script = "wait 550\ntap " + comma_app::msg("voice_call_expand") + "\nwait 600"
+      let ok = film::picture(tray_chat_call_shot_canvas(dark, phase=comma_app_state::DesktopCallPhase::CallConnected, connected_at_ms=1000L, ran_ms_fixed=7000L), path=path, w=w, h=h_compact, scale=2.0, dark=dark, script=script, at=1200.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+
+    // 5. Muted capsule
+    let n5 = "tray-chat-call-muted-\{mode}"
+    if wanted(n5) {
+      let path = "\{dir}/\{n5}.png"
+      let ok = film::picture(tray_chat_call_shot_canvas(dark, phase=comma_app_state::DesktopCallPhase::CallConnected, muted=true, connected_at_ms=1000L, ran_ms_fixed=7000L), path=path, w=w, h=h_compact, scale=2.0, dark=dark, at=600.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+
+    // 6. Menu bar mini capsule PNG bytes directly from tray_call_mini_png("") and tray_call_mini_png("0:07")
+    let n6a = "tray-chat-call-mini-calling-\{mode}"
+    if wanted(n6a) {
+      if !tray_chat_call_mini_capture(dir, n6a, "", dark) { failed += 1 }
+    }
+    let n6b = "tray-chat-call-mini-timer-\{mode}"
+    if wanted(n6b) {
+      if !tray_chat_call_mini_capture(dir, n6b, "0:07", dark) { failed += 1 }
+    }
+  }
+
+  // Real-speed film (light): compact -> press call (T6) -> connected 3s (T7) -> expand (T8) -> collapse -> hangup (T10)
+  let film_name = "tray-chat-call-m1-light"
+  if comma_ui_shots_film() && wanted(film_name) {
+    comma_ui::set_dark(Some(false))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    let out = "\{dir}/\{film_name}.mp4"
+    let script = [
+      "wait 700",
+      "tap " + comma_app::msg("voice_call_start"),
+      "wait 4000",
+      "tap " + comma_app::msg("voice_call_expand"),
+      "wait 900",
+      "tap " + comma_app::msg("voice_call_collapse"),
+      "wait 700",
+      "tap " + comma_app::msg("voice_call_end"),
+      "wait 700",
+    ].join("\n")
+    let ok = film::film(
+      tray_chat_call_shot_canvas(false, film_timeline=true),
+      script=script,
+      out=out,
+      w=w,
+      h=h_compact,
+      scale=2.0,
+      dark=false,
+      theme=comma_ui::ui_theme,
+    )
+    film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+
+  // PR2 M2 (T9) flight stills, 3 films, and 60fps TSV traces.
+  failed += tray_chat_call_fly_shots(dir, wanted)
+  failed
+}
+
+fn tray_chat_write_text(path : String, text : String) -> Bool {
+  let mode = "wb"
+  // Safety: `path`, `mode`, and `text` remain live across the C stdio calls via the length reads below, and `fwrite` reads exactly `text.length()` bytes.
+  unsafe {
+    let f = fopen(path.as_cstr(), mode.as_cstr())
+    let _ = path.length()
+    let _ = mode.length()
+    if ptr_is_null(f) {
+      return false
+    }
+    let n = text.length()
+    let mut wrote : Int64 = 0L
+    if n > 0 {
+      wrote = fwrite(text.as_cstr(), 1L, n.to_int64(), f)
+      let _ = text.length()
+    }
+    let rc = fclose(f)
+    rc == 0 && wrote == n.to_int64()
+  }
+}
+
+fn tray_chat_call_fly_canvas(
+  dark : Bool,
+  start_open : Bool,
+  toggle_at_ms : Double,
+  keep_visible_after_land~ : Bool = false,
+  emit_rect~ : Bool = false,
+  on_toggle_hook~ : () -> Unit = fn() { () },
+  on_landed_hook~ : () -> Unit = fn() { () },
+) -> (view::View) -> Unit {
+  fn(root : view::View) {
+    let m = tray_chat_call_shot_model(
+      phase=comma_app_state::DesktopCallPhase::CallConnected,
+      connected_at_ms=1000L,
+    )
+    let open_sig = signals::signal(start_open)
+    open_sig.set_broadcast(true)
+    let rev_sig = signals::signal(if start_open { 1 } else { 0 })
+    rev_sig.set_broadcast(true)
+    let p = comma_app::TrayChatPlacement::{
+      ..comma_app::tray_chat_placement_default,
+      dark_menubar: dark,
+    }
+    let place_sig = signals::signal(p)
+    place_sig.set_broadcast(true)
+    let (mini_w, _) = comma_app::tray_call_mini_size("0:07")
+    let new_len = mini_w + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+    let right_edge = p.icon_cx + 14.0
+    // Align mini_left to a 2x device pixel so landed-frame pixel diff against tray_call_mini_png has no 0.5px raster phase offset.
+    let mini_left = ((right_edge - new_len * 0.5 - mini_w * 0.5) * 2.0).round() * 0.5
+    let mini = (mini_left + mini_w * 0.5, p.icon_cy, mini_w)
+    let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(Some(mini))
+    mini_sig.set_broadcast(true)
+    let show_bar_mini = signals::signal(!start_open)
+    let panel_visible = signals::signal(start_open)
+
+    if toggle_at_ms >= 0.0 {
+      let _ = ui::after(root, toggle_at_ms, fn() {
+        on_toggle_hook()
+        comma_ui::cause(fn() {
+          if start_open {
+            open_sig.set(false)
+          } else {
+            show_bar_mini.set(false)
+            panel_visible.set(true)
+            rev_sig.set(1)
+            open_sig.set(true)
+          }
+        })
+      })
+    }
+
+    let desk_bg = if dark { 0x1E222AFFL } else { 0xDCE3EEFFL }
+    let bar_bg = if dark { 0x161920E6L } else { 0xF5F7FAE6L }
+    let bar_edge = if dark { 0xFFFFFF1AL } else { 0x00000014L }
+    let pill_bg = if dark { 0xFFFFFF26L } else { 0x00000018L }
+
+    let _ = root.fill().ground(view::Live::Is(desk_bg))
+    let _ = root.box(fn(bar : view::View) -> Unit {
+      let _ = bar
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        .height(view::Live::Is(Some(30.0)))
+        .ground(view::Live::Is(bar_bg))
+        .edge(view::Live::Is((0.5, bar_edge)))
+        .points(view::Live::Is(false))
+      let _ = bar.box(fn(hi : view::View) -> Unit {
+        let _ = hi
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .size(30.0, 24.0)
+          .offset(view::Live::Is((p.icon_cx - 15.0, p.icon_cy - 12.0)))
+          .radius(view::Live::Is(6.0))
+          .ground(view::Live::Is(pill_bg))
+          .alpha(view::Live::By(fn() { if open_sig.get() { 1.0 } else { 0.0 } }))
+          .points(view::Live::Is(false))
+      })
+      // Menu bar mini capsule rendered in status item when panel is hidden (before open or after landed).
+      let _ = bar.box(fn(bm : view::View) -> Unit {
+        let _ = bm
+          .over(view::Live::Is(true), edges=(Some(mini.0 - mini_w * 0.5), Some(mini.1 - comma_app::TRAY_CALL_MINI_H * 0.5), None, None))
+          .alpha(view::Live::By(fn() { if show_bar_mini.get() { 1.0 } else { 0.0 } }))
+          .hides(view::Live::By(fn() { !show_bar_mini.get() }))
+          .points(view::Live::Is(false))
+        comma_app::tray_call_mini(bm, "0:07")
+      })
+    })
+    let cbs = comma_app::TrayChatCallbacks::{
+      on_tray_update: fn(_u) { () },
+      on_hit_rects: fn(_r) { () },
+      on_close_finished: fn() {
+        if !keep_visible_after_land {
+          panel_visible.set(false)
+        }
+      },
+      on_dismiss: fn() { comma_ui::cause(fn() { open_sig.set(false) }) },
+      on_to_main: fn() { () },
+      call_ran_ms: fn() { 7000L },
+      call_mini: fn() { mini_sig.get() },
+      on_call_landed: fn() {
+        on_landed_hook()
+        if keep_visible_after_land {
+          if emit_rect {
+            film::say("shots: fly-landed-rect mode=\{if dark { "dark" } else { "light" }} x=\{mini_left} y=\{mini.1 - comma_app::TRAY_CALL_MINI_H * 0.5} w=\{mini_w} h=\{comma_app::TRAY_CALL_MINI_H}")
+          }
+        } else {
+          show_bar_mini.set(true)
+        }
+      },
+    }
+    let _ = root.box(fn(host : view::View) -> Unit {
+      let _ = host
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .alpha(view::Live::By(fn() { if panel_visible.get() { 1.0 } else { 0.0 } }))
+        .hides(view::Live::By(fn() { !panel_visible.get() }))
+      comma_ui::backdrop_liquid.provide_is(host, Some(comma_liquid::backdrop_liquid()))
+      comma_app::tray_chat_tree(
+        host,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { true },
+        cbs,
+      )
+    })
+  }
+}
+
+fn tray_chat_fly_sample_row(
+  wid : Int,
+  t_ms : Double,
+  panel_y : Double,
+  mini_top : Double,
+  mini_w : Double,
+  name_text : String,
+) -> (String, Double) {
+  let mut cap_x = 0.0
+  let mut cap_y = 0.0
+  let mut cap_w = 0.0
+  let mut cap_h = 0.0
+  let mut av_cx = 0.0
+  let mut av_cy = 0.0
+  let mut av_side = 0.0
+  let mut status_x = 0.0
+  let mut status_ink = 0.0
+  let mut name_found = false
+  let mut name_scale = 0.0
+  let mut name_alpha = 0.0
+  let mut btn_d = 0.0
+  let mut btn_alpha = 0.0
+  let mut mute_cx = 0.0
+  let white = comma_ui::colors().text_white
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => {
+        tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+          if c.ground == comma_tokens::palette_base_black && c.w >= 18.0 && c.h >= 18.0 && a > 0.01 {
+            cap_x = x
+            cap_y = y
+            cap_w = c.w * s
+            cap_h = c.h * s
+          }
+          if (c.w - comma_app::TRAY_CHAT_MARK_BOX_SIZE).abs() <= 0.5 && (c.h - comma_app::TRAY_CHAT_MARK_BOX_SIZE).abs() <= 0.5 && c.tint != 0L && a > 0.01 {
+            let box_side = c.w * s
+            av_side = box_side * comma_app::TRAY_CHAT_ICON_DISC_SHARE
+            av_cx = x + box_side * 0.5
+            av_cy = y + box_side * 0.5
+          }
+          if c.words == "0:07" && a > 0.01 {
+            status_x = x
+            status_ink = (c.ink & 0xFFL).to_double() / 255.0
+          }
+          if c.words == name_text && cap_w > 0.0 && x >= cap_x - 1.0 && x <= cap_x + cap_w + 1.0 && y >= cap_y - 1.0 && y <= cap_y + cap_h + 1.0 {
+            if !name_found || a > name_alpha {
+              name_found = true
+              name_scale = s
+              name_alpha = a
+            }
+          }
+          if c.w == comma_app::TRAY_CALL_BTN && c.h == comma_app::TRAY_CALL_BTN && c.ground == white && x > 160.0 {
+            btn_d = c.w * s
+            btn_alpha = a
+            mute_cx = x + btn_d * 0.5
+          }
+        })
+      }
+      None => ()
+    }
+  })
+  let sz = if comma_app::TRAY_CALL_W > mini_w { (comma_app::TRAY_CALL_W - cap_w) / (comma_app::TRAY_CALL_W - mini_w) } else { 0.0 }
+  let vy = if panel_y > mini_top { (panel_y - cap_y) / (panel_y - mini_top) } else { 0.0 }
+  ("\{t_ms}\t\{sz}\t\{vy}\t\{cap_x}\t\{cap_y}\t\{cap_w}\t\{cap_h}\t\{av_cx}\t\{av_cy}\t\{av_side}\t\{status_x}\t\{status_ink}\t\{name_scale}\t\{name_alpha}\t\{btn_d}\t\{btn_alpha}\t\{mute_cx}", name_alpha)
+}
+
+fn tray_chat_fly_write_tsvs(dir : String) -> Bool {
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+  let hdr = "t_ms\tsz\tvy\tcap_x\tcap_y\tcap_w\tcap_h\tav_cx\tav_cy\tav_side\tstatus_x\tstatus_ink\tname_scale\tname_alpha\tbtn_d\tbtn_alpha\tmute_cx"
+  let p = comma_app::tray_chat_placement_default
+  let dt = 1000.0 / 60.0
+
+  // 1. Close TSV (60fps from t=0 to landed)
+  let mut close_ok = false
+  {
+    let m = tray_chat_call_shot_model(
+      phase=comma_app_state::DesktopCallPhase::CallConnected,
+      connected_at_ms=1000L,
+    )
+    let open_sig = signals::signal(false)
+    open_sig.set_broadcast(true)
+    let rev_sig = signals::signal(0)
+    rev_sig.set_broadcast(true)
+    let place_sig = signals::signal(p)
+    place_sig.set_broadcast(true)
+    let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(None)
+    mini_sig.set_broadcast(true)
+    let landed = signals::ref_new(false)
+    let cbs = comma_app::TrayChatCallbacks::{
+      ..comma_app::tray_chat_callbacks_noop,
+      call_ran_ms: fn() { 7000L },
+      call_mini: fn() { mini_sig.get() },
+      on_call_landed: fn() { landed.v = true },
+    }
+    let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+    let (mw, _) = comma_app::tray_call_mini_size("0:07")
+    let new_len = mw + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+    let mini = (p.icon_cx + 14.0 - new_len * 0.5, p.icon_cy, mw)
+    let mini_top = mini.1 - comma_app::TRAY_CALL_MINI_H * 0.5
+    mini_sig.set(Some(mini))
+    ui::set_window_tree(fn(_wid : Int, _what : String) {
+      fn(root : view::View) {
+        comma_ui::backdrop_liquid.provide_is(root, Some(comma_liquid::backdrop_liquid()))
+        comma_app::tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { true }, cbs)
+      }
+    })
+    let wid = ui::window_open_here("tray-chat")
+    t.frame(ms=16.0)
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+    t.run_for(700.0)
+    let name_text = signals::untracked(fn() { m.assistant_name.get() })
+    let rows : Array[String] = [hdr]
+    let (r0, a0) = tray_chat_fly_sample_row(wid, 0.0, p.panel_y, mini_top, mw, name_text)
+    rows.push(r0)
+    let t0 = t.time()
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+    for _step in 1..<45 {
+      t.frame(ms=dt)
+      let (rk, _) = tray_chat_fly_sample_row(wid, t.time() - t0, p.panel_y, mini_top, mw, name_text)
+      rows.push(rk)
+      if landed.v { break }
+    }
+    ui::window_close_here(wid)
+    t.dispose()
+    let path = "\{dir}/pr2-m2-fly-close.tsv"
+    if a0 <= 0.9 {
+      film::say("shots: \{path} failed (resting name_alpha=\{a0} <= 0.9)")
+      close_ok = false
+    } else {
+      close_ok = tray_chat_write_text(path, rows.join("\n") + "\n")
+      film::say("shots: \{path} rows=\{rows.length() - 1} name_a0=\{a0} \{if close_ok { "ok" } else { "failed" }}")
+    }
+  }
+
+  // 2. Open TSV (60fps from t=0 to settled)
+  let mut open_ok = false
+  {
+    let m = tray_chat_call_shot_model(
+      phase=comma_app_state::DesktopCallPhase::CallConnected,
+      connected_at_ms=1000L,
+    )
+    let open_sig = signals::signal(false)
+    open_sig.set_broadcast(true)
+    let rev_sig = signals::signal(0)
+    rev_sig.set_broadcast(true)
+    let place_sig = signals::signal(p)
+    place_sig.set_broadcast(true)
+    let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(None)
+    mini_sig.set_broadcast(true)
+    let cbs = comma_app::TrayChatCallbacks::{
+      ..comma_app::tray_chat_callbacks_noop,
+      call_ran_ms: fn() { 7000L },
+      call_mini: fn() { mini_sig.get() },
+    }
+    let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+    let (mw, _) = comma_app::tray_call_mini_size("0:07")
+    let new_len = mw + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+    let mini = (p.icon_cx + 14.0 - new_len * 0.5, p.icon_cy, mw)
+    let mini_top = mini.1 - comma_app::TRAY_CALL_MINI_H * 0.5
+    mini_sig.set(Some(mini))
+    ui::set_window_tree(fn(_wid : Int, _what : String) {
+      fn(root : view::View) {
+        comma_ui::backdrop_liquid.provide_is(root, Some(comma_liquid::backdrop_liquid()))
+        comma_app::tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { true }, cbs)
+      }
+    })
+    let wid = ui::window_open_here("tray-chat")
+    t.frame(ms=16.0)
+    let name_text = signals::untracked(fn() { m.assistant_name.get() })
+    let rows : Array[String] = [hdr]
+    let t0 = t.time()
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+    t.frame(ms=0.0)
+    let (r0, _) = tray_chat_fly_sample_row(wid, 0.0, p.panel_y, mini_top, mw, name_text)
+    rows.push(r0)
+    let mut last_name_a = 0.0
+    for _step in 1..<45 {
+      t.frame(ms=dt)
+      let (rk, ak) = tray_chat_fly_sample_row(wid, t.time() - t0, p.panel_y, mini_top, mw, name_text)
+      rows.push(rk)
+      last_name_a = ak
+    }
+    ui::window_close_here(wid)
+    t.dispose()
+    let path = "\{dir}/pr2-m2-fly-open.tsv"
+    if last_name_a <= 0.9 {
+      film::say("shots: \{path} failed (settled name_alpha=\{last_name_a} <= 0.9)")
+      open_ok = false
+    } else {
+      open_ok = tray_chat_write_text(path, rows.join("\n") + "\n")
+      film::say("shots: \{path} rows=\{rows.length() - 1} name_a_end=\{last_name_a} \{if open_ok { "ok" } else { "failed" }}")
+    }
+  }
+  close_ok && open_ok
+}
+
+fn tray_chat_fly_find_frames(
+  dark : Bool,
+  start_open : Bool,
+  toggle_at_ms : Double,
+  prep_steps : Int,
+) -> (Int, Int) {
+  let w = comma_app::TRAY_CHAT_WIDTH + comma_app::TRAY_CHAT_SHADOW_PAD * 2.0
+  let h = 230.0
+  let toggled = signals::ref_new(false)
+  let landed = signals::ref_new(false)
+  let t = ui::Tester::tree(
+    tray_chat_call_fly_canvas(
+      dark,
+      start_open,
+      toggle_at_ms,
+      keep_visible_after_land=true,
+      emit_rect=false,
+      on_toggle_hook=fn() { toggled.v = true },
+      on_landed_hook=fn() { landed.v = true },
+    ),
+    w=w,
+    h=h,
+    scale=2.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+    dark=dark,
+  )
+  let dt = 1000.0 / 60.0
+  for _ in 0..<prep_steps {
+    t.frame(ms=dt)
+  }
+  let mut t0_k = -1
+  let mut landed_k = -1
+  for k in 0..<66 {
+    t.frame(ms=dt)
+    if t0_k < 0 && toggled.v {
+      t0_k = k
+    }
+    if landed_k < 0 && landed.v {
+      landed_k = k
+      break
+    }
+    if !start_open && t0_k >= 0 {
+      break
+    }
+  }
+  t.dispose()
+  (t0_k, landed_k)
+}
+
+fn tray_chat_call_fly_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let w = comma_app::TRAY_CHAT_WIDTH + comma_app::TRAY_CHAT_SHADOW_PAD * 2.0
+  let h_compact = 230.0
+
+  // TSV traces
+  if wanted("tray-chat-call-fly-tsv") {
+    if !tray_chat_fly_write_tsvs(dir) { failed += 1 }
+  }
+
+  // Close stills (light): exact frame offsets from t0_k (3=50ms, 6=100ms, 9=150ms, 15=250ms, 24=400ms) on the film timeline.
+  let close_stills : Array[(Int, String)] = [(3, "50ms"), (6, "100ms"), (9, "150ms"), (15, "250ms"), (24, "400ms")]
+  let mut want_close_still = false
+  for pair in close_stills {
+    if wanted("tray-chat-call-fly-close-\{pair.1}-light") {
+      want_close_still = true
+    }
+  }
+  if want_close_still {
+    comma_ui::set_dark(Some(false))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    let (close_t0_k, _) = tray_chat_fly_find_frames(false, true, 950.0, 45)
+    for pair in close_stills {
+      let (df, tag) = pair
+      let name = "tray-chat-call-fly-close-\{tag}-light"
+      if wanted(name) {
+        let path = "\{dir}/\{name}.png"
+        let ok = film::picture(
+          tray_chat_call_fly_canvas(false, true, 950.0),
+          path=path, w=w, h=h_compact, scale=2.0, dark=false,
+          prepare="wait 750", script="wait 1100", frame=close_t0_k + df, theme=comma_ui::ui_theme,
+        )
+        film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok { failed += 1 }
+      }
+    }
+  }
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    let name = "tray-chat-call-fly-close-landed-\{mode}"
+    let name_prev = "tray-chat-call-fly-close-handoff-prev-\{mode}"
+    let name_next = "tray-chat-call-fly-close-handoff-next-\{mode}"
+    if wanted(name) || wanted(name_prev) || wanted(name_next) {
+      let (_, landed_k) = tray_chat_fly_find_frames(dark, true, 950.0, 45)
+      film::say("shots: fly-landed-frame mode=\{mode} L=\{landed_k}")
+      if landed_k <= 0 {
+        film::say("shots: \{name} failed (could not find landed frame L=\{landed_k})")
+        failed += 1
+      } else {
+        if wanted(name_prev) {
+          let path = "\{dir}/\{name_prev}.png"
+          let ok = film::picture(
+            tray_chat_call_fly_canvas(dark, true, 950.0),
+            path=path, w=w, h=h_compact, scale=2.0, dark=dark,
+            prepare="wait 750", script="wait 1100", frame=landed_k - 1, theme=comma_ui::ui_theme,
+          )
+          film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+          if !ok { failed += 1 }
+        }
+        if wanted(name) {
+          let path = "\{dir}/\{name}.png"
+          let ok = film::picture(
+            tray_chat_call_fly_canvas(dark, true, 950.0, keep_visible_after_land=true, emit_rect=true),
+            path=path, w=w, h=h_compact, scale=2.0, dark=dark,
+            prepare="wait 750", script="wait 1100", frame=landed_k, theme=comma_ui::ui_theme,
+          )
+          film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+          if !ok { failed += 1 }
+        }
+        if wanted(name_next) {
+          let path = "\{dir}/\{name_next}.png"
+          let ok = film::picture(
+            tray_chat_call_fly_canvas(dark, true, 950.0),
+            path=path, w=w, h=h_compact, scale=2.0, dark=dark,
+            prepare="wait 750", script="wait 1100", frame=landed_k + 1, theme=comma_ui::ui_theme,
+          )
+          film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+          if !ok { failed += 1 }
+        }
+      }
+    }
+  }
+
+  // Open stills (light): without `prepare`, film::picture paints frame 0 before stepping `script`, so
+  // open_t0_k (0-indexed post-step) maps to film frame open_t0_frame = open_t0_k + 1.
+  // Exact frame offsets from open_t0_frame (0=0ms, 3=50ms, 6=100ms, 9=150ms, 15=250ms) + settled (light & dark).
+  let open_stills : Array[(Int, String)] = [(0, "0ms"), (3, "50ms"), (6, "100ms"), (9, "150ms"), (15, "250ms")]
+  let mut want_open_still = wanted("tray-chat-call-fly-open-settled-light") || wanted("tray-chat-call-fly-open-settled-dark")
+  for pair in open_stills {
+    if wanted("tray-chat-call-fly-open-\{pair.1}-light") {
+      want_open_still = true
+    }
+  }
+  if want_open_still {
+    comma_ui::set_dark(Some(false))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    let (open_t0_k, _) = tray_chat_fly_find_frames(false, false, 200.0, 0)
+    let open_t0_frame = open_t0_k + 1
+    for pair in open_stills {
+      let (df, tag) = pair
+      let name = "tray-chat-call-fly-open-\{tag}-light"
+      if wanted(name) {
+        let path = "\{dir}/\{name}.png"
+        let ok = film::picture(
+          tray_chat_call_fly_canvas(false, false, 200.0),
+          path=path, w=w, h=h_compact, scale=2.0, dark=false,
+          script="wait 1100", frame=open_t0_frame + df, theme=comma_ui::ui_theme,
+        )
+        film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok { failed += 1 }
+      }
+    }
+    for dark in [false, true] {
+      let mode = if dark { "dark" } else { "light" }
+      comma_ui::set_dark(Some(dark))
+      comma_ui::set_theme(Some(comma_tokens::default_theme))
+      let name = "tray-chat-call-fly-open-settled-\{mode}"
+      if wanted(name) {
+        let path = "\{dir}/\{name}.png"
+        let ok = film::picture(
+          tray_chat_call_fly_canvas(dark, false, 200.0),
+          path=path, w=w, h=h_compact, scale=2.0, dark=dark,
+          script="wait 1100", frame=open_t0_frame + 45, theme=comma_ui::ui_theme,
+        )
+        film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok { failed += 1 }
+      }
+    }
+  }
+
+  // Glass + composer close stills (light & dark): expand glass via tap, settle 600ms (total prep 1350ms),
+  // close fires at toggle_at_ms=1550ms -> frame 12 into script (200ms @ 60fps); sample +50/100/150/250ms.
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    let prep = [
+      "wait 750",
+      "tap " + comma_app::msg("voice_call_expand"),
+      "wait 600",
+    ].join("\n")
+    for pair in [(3, "50ms"), (6, "100ms"), (9, "150ms"), (15, "250ms")] {
+      let (df, tag) = pair
+      let name = "tray-chat-call-fly-close-glass-\{tag}-\{mode}"
+      if wanted(name) {
+        let path = "\{dir}/\{name}.png"
+        let ok = film::picture(
+          tray_chat_call_fly_canvas(dark, true, 1550.0),
+          path=path, w=w, h=h_compact, scale=2.0, dark=dark,
+          prepare=prep, script="wait 1100", frame=12 + df, theme=comma_ui::ui_theme,
+        )
+        film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok { failed += 1 }
+      }
+    }
+  }
+
+  // Three 60fps real-speed films (light) + dark glass close film: close, open, and close with glass + composer
+  if comma_ui_shots_film() {
+    comma_ui::set_dark(Some(false))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+
+    let f_close = "tray-chat-call-fly-close-light"
+    if wanted(f_close) {
+      let out = "\{dir}/\{f_close}.mp4"
+      let ok = film::film(
+        tray_chat_call_fly_canvas(false, true, 950.0),
+        prepare="wait 750",
+        script="wait 1100",
+        out=out, w=w, h=h_compact, scale=2.0, dark=false, theme=comma_ui::ui_theme,
+      )
+      film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+
+    let f_open = "tray-chat-call-fly-open-light"
+    if wanted(f_open) {
+      let out = "\{dir}/\{f_open}.mp4"
+      let ok = film::film(
+        tray_chat_call_fly_canvas(false, false, 200.0),
+        script="wait 1100",
+        out=out, w=w, h=h_compact, scale=2.0, dark=false, theme=comma_ui::ui_theme,
+      )
+      film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+
+    for dark in [false, true] {
+      let mode = if dark { "dark" } else { "light" }
+      comma_ui::set_dark(Some(dark))
+      comma_ui::set_theme(Some(comma_tokens::default_theme))
+      let f_glass = "tray-chat-call-fly-close-glass-\{mode}"
+      if wanted(f_glass) {
+        let out = "\{dir}/\{f_glass}.mp4"
+        let prep = [
+          "wait 750",
+          "tap " + comma_app::msg("voice_call_expand"),
+          "wait 600",
+        ].join("\n")
+        let ok = film::film(
+          tray_chat_call_fly_canvas(dark, true, 1550.0),
+          prepare=prep,
+          script="wait 1100",
+          out=out, w=w, h=h_compact, scale=2.0, dark=dark, theme=comma_ui::ui_theme,
+        )
+        film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+        if !ok { failed += 1 }
+      }
+    }
+  }
+  failed
+}

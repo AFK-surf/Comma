@@ -352,10 +352,14 @@ fn after_closed[T](kept : Array[T], at : Int) -> Option[T] {
 pub fn AppModel::sidebar_items(self : AppModel) -> Array[SidebarItem] {
   let all : Array[SidebarItem] = []
   let more = self.sidebar.tabs.get()
+  let wb_on = self.whiteboard_enabled()
   let of_kinds = fn(from : Int, to : Int) {
     for k in from..<(to + 1) {
       for t in more {
         if t.kind() == k {
+          if !wb_on && (t is SideTab::Board(_)) {
+            continue
+          }
           all.push(SidebarItem::SideMore(t))
         }
       }

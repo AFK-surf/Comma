@@ -1,5 +1,6 @@
 /* eslint-disable unicorn/require-post-message-target-origin -- MessagePort and the opaque-origin frame have no target origin. */
 import { cardIconDefaults } from "./cardIconDefaults.ts";
+import { viewLogos } from "./viewLogos.ts";
 import { dynamicUiCsp, dynamicUiDocument } from "./runtime.ts";
 
 /** The runtime messages a phone app may act on; the frame's other messages stay in the page. */
@@ -123,7 +124,12 @@ export function installDynamicUiHost(native: (wire: string) => void) {
       // draw the glyphs this page carries, under any the app does pass.
       const passed = init.icons && typeof init.icons === "object" ? init.icons : {};
       frame.contentWindow?.postMessage(
-        { ...init, icons: { ...cardIconDefaults, ...passed }, type: "comma-ui:init" },
+        {
+          ...init,
+          icons: { ...cardIconDefaults, ...passed },
+          logos: viewLogos,
+          type: "comma-ui:init",
+        },
         "*",
         [channel.port2]
       );

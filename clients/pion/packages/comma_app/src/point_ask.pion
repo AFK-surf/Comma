@@ -61,7 +61,7 @@ pub fn PointAskUiState::asks(self : PointAskUiState, text : String) -> PointAskU
 /// The question under way answered by the Router's message `id`.
 pub fn PointAskUiState::answered(self : PointAskUiState, id : String, text : String) -> PointAskUiState {
   PointAskUiState::{ ..self, messages: self.with_said(PointSaid::{ id, mine: false, text }), awaiting: false, mixed_pending: false,
-    failed: false, draft_text: "", activity_summary: None }
+    failed: false, draft_text: "", activity_summary: None, notice: None }
 }
 
 ///|

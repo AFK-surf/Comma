@@ -27,6 +27,7 @@ import {
   menuPopoverStaticClasses,
 } from "../menu/styles";
 import { ScrollArea } from "../scroll-area";
+import { themeScopedProps, useThemeScopeAttributes } from "../theme-scope";
 import { cx, definedProps } from "../utils";
 
 export type SelectItemType = {
@@ -874,6 +875,7 @@ export const SelectPopover = ({
     }
     popover.inert = !isOpen;
   }, [isOpen, triggerRef]);
+  const themeScope = useThemeScopeAttributes();
   const selectedIndex =
     selectState?.selectedKey != null
       ? items.findIndex((item) => item.id === String(selectState.selectedKey))
@@ -895,6 +897,7 @@ export const SelectPopover = ({
   return (
     <AriaPopover
       {...props}
+      {...themeScopedProps(themeScope, props.style)}
       {...definedProps({ triggerRef })}
       {...aligned.popoverDataProps}
       data-animation="in-place"

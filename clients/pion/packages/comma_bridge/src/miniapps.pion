@@ -781,8 +781,8 @@ fn Bridge::mini_publish_version(
     group_id
   } else {
     match self.ports.core.chat_view(conversation_id) {
-      Some(v) => v.group_id
-      None => ""
+      Some(v) if v.group_id != "" => v.group_id
+      _ => self.task_ref_group(conversation_id)
     }
   }
   let vis_ok = visibility == "private" || visibility == "workspace" || visibility == "link"

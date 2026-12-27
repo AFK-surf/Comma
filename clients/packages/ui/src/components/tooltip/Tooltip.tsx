@@ -14,6 +14,7 @@ import {
   Tooltip as AriaTooltip,
   TooltipTrigger as AriaTooltipTrigger,
 } from "react-aria-components";
+import { themeScopedProps, useThemeScopeAttributes } from "../theme-scope";
 import { cx } from "../utils";
 import { motionDuration } from "../../tokens/motion";
 import { spacing } from "../../tokens/spacing";
@@ -111,6 +112,7 @@ export const Tooltip = ({
   const [isInstant, setIsInstant] = useState(
     defaultOpen || isOpen === true || delay === 0
   );
+  const themeScope = useThemeScopeAttributes();
   const tooltipId = useRef(Symbol("comma-tooltip"));
   const opensWithoutMotion = useRef(false);
   const id = tooltipId.current;
@@ -158,6 +160,7 @@ export const Tooltip = ({
     >
       {wrapTrigger(children, className, handleTriggerFocus)}
       <AriaTooltip
+        {...themeScopedProps(themeScope, undefined)}
         data-instant={isInstant ? "true" : undefined}
         data-side={resolvedPlacement}
         placement={resolvedPlacement}

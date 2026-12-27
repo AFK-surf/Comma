@@ -186,6 +186,194 @@ defmodule SalixIM.Provider.Slack.ViewTest do
     assert Enum.map(metric_blocks, &length(&1["fields"])) == [10, 6]
   end
 
+  test "draws a Home widget as a chat message shows it, its rows as lines and nothing to expand" do
+    view = %{
+      "type" => "surface",
+      "title" => "Invar",
+      "children" => [
+        %{"type" => "metric", "label" => "Tile only", "value" => 1, "when" => "$size=regular"},
+        %{"type" => "text", "text" => "Everywhere else", "when" => "$size!=regular"},
+        %{
+          "type" => "inset",
+          "children" => [
+            %{
+              "type" => "list",
+              "items" => [
+                %{
+                  "title" => "icons-v0.1.4",
+                  "subtitle" => "Release",
+                  "badge" => "New",
+                  "action" => %{"openUrl" => "https://example.com/releases"}
+                },
+                %{"title" => "Plain <row>", "meta" => "2 left"},
+                %{"title" => "Large tile row", "when" => "$size=large"}
+              ]
+            }
+          ]
+        },
+        %{"type" => "button", "label" => "Open", "action" => %{"expand" => true}}
+      ]
+    }
+
+    assert {:ok, %{text: fallback, blocks: blocks}} = SlackView.render(view)
+    assert_classic_noninteractive(blocks)
+    shown = Jason.encode!(blocks)
+
+    assert shown =~ "Everywhere else"
+    assert shown =~ "https://example.com/releases|icons-v0.1.4"
+    assert shown =~ "Release"
+    assert shown =~ "Plain &lt;row&gt;"
+    assert shown =~ "2 left"
+    for hidden <- ["Tile only", "Large tile row", "Open"], do: refute(shown =~ hidden)
+    assert fallback =~ "icons-v0.1.4"
+
+    proposal =
+      put_in(view, ["children"], [
+        %{"type" => "list", "items" => [%{"title" => "Row", "action" => %{"request" => "Go"}}]}
+      ])
+
+    assert {:error, _} = SlackView.render(proposal)
+  end
+
+  test "says in words what a widget draws: a scale, shares, a day and steps" do
+    view = %{
+      "type" => "surface",
+      "title" => "Today",
+      "children" => [
+        %{"type" => "gauge", "value" => 11, "min" => 4, "max" => 12, "valueText" => "11°"},
+        %{"type" => "metric", "value" => 7500, "unit" => "$"},
+        %{
+          "type" => "progress",
+          "label" => "Release",
+          "segments" => [
+            %{"label" => "Done", "value" => 5, "tone" => "success"},
+            %{"label" => "Doing", "value" => 2, "valueText" => "two"}
+          ],
+          "max" => 8
+        },
+        %{
+          "type" => "list",
+          "marker" => "bar",
+          "items" => [%{"lead" => "10:00", "title" => "Stand-up", "subtitle" => "Room 2"}]
+        },
+        %{
+          "type" => "list",
+          "marker" => "number",
+          "items" => [
+            %{"title" => "Whisk"},
+            %{"title" => "Never shown", "when" => "$size=large"},
+            %{"title" => "Fry"}
+          ]
+        },
+        %{"type" => "tabs", "items" => [%{"label" => "Notes", "body" => []}]}
+      ]
+    }
+
+    assert {:ok, %{text: fallback, blocks: blocks}} = SlackView.render(view)
+    assert_classic_noninteractive(blocks)
+    shown = Jason.encode!(blocks)
+
+    for said <- ["11°", "$7,500", "Release", "Done 5", "Doing two", "10:00", "Room 2", "Notes"] do
+      assert shown =~ said
+      assert fallback =~ said
+    end
+
+    # 7 of the scale's 8 degrees, and the steps counted over the ones that show.
+    assert shown =~ String.duplicate("█", 9) <> "░"
+    assert fallback =~ "1. Whisk"
+    assert fallback =~ "2. Fry"
+    refute fallback =~ "Never shown"
+  end
+
+  test "sets a figure as the clients do: thousands apart, one sign, none on words" do
+    for {value, unit, said} <- [
+          {1_234_567, "", "1,234,567"},
+          {2026, "", "2026"},
+          {2026, "年", "2026 年"},
+          {7500, "步", "7,500 步"},
+          {-1200.5, "$", "-$1,200.5"},
+          {"1,200", "$", "$1,200"},
+          {"$1,200", "$", "$1,200"},
+          {"~12k", "US$", "~US$12k"},
+          {"N/A", "$", "N/A"},
+          {"—", "¥", "—"},
+          {"82%", "%", "82%"},
+          {82, "%", "82%"},
+          {"—", "%", "—"}
+        ] do
+      assert {:ok, %{text: ^said}} =
+               SlackView.render(%{"type" => "metric", "value" => value, "unit" => unit})
+    end
+
+    assert {:ok, %{text: "Used 12,000  ·  Free 400"}} =
+             SlackView.render(%{
+               "type" => "progress",
+               "segments" => [
+                 %{"label" => "Used", "value" => 12_000},
+                 %{"label" => "Free", "value" => 400}
+               ]
+             })
+  end
+
+  test "sets a chart's and a slider's figures the same way" do
+    chart = %{
+      "type" => "chart",
+      "chart" => "bar",
+      "title" => "Sales",
+      "unit" => "¥",
+      "labels" => ["Mon", "Tue"],
+      "values" => [12_000, 900]
+    }
+
+    assert {:ok, %{text: fallback, blocks: blocks}} = SlackView.render(chart)
+
+    for said <- ["¥12,000", "¥900"], text <- [Jason.encode!(blocks), fallback] do
+      assert text =~ said
+    end
+
+    slider = %{
+      "type" => "slider",
+      "bind" => "b",
+      "label" => "Budget",
+      "min" => 0,
+      "max" => 500,
+      "unit" => "$"
+    }
+
+    assert {:ok, %{text: "Budget ($0–500)"}} = SlackView.render(slider)
+    assert {:ok, %{text: "Budget: $1,500"}} = SlackView.render(slider, %{"b" => 1500})
+  end
+
+  test "marks where a thing stands and names its people" do
+    view = %{
+      "type" => "surface",
+      "title" => "Release",
+      "status" => "active",
+      "people" => ["Lin", "Mei"],
+      "children" => [
+        %{"type" => "badge", "label" => "Signed", "status" => "done"},
+        %{
+          "type" => "list",
+          "items" => [
+            %{"title" => "Store shots", "status" => "waiting", "people" => ["Sam"]},
+            %{"title" => "Icons", "status" => "failed"},
+            %{"title" => "Notes", "status" => "todo"}
+          ]
+        }
+      ]
+    }
+
+    assert {:ok, %{text: fallback, blocks: blocks}} = SlackView.render(view)
+    assert_classic_noninteractive(blocks)
+    shown = Jason.encode!(blocks)
+
+    for said <- ["🔄 · Lin, Mei", "✅ Signed", "Sam"],
+        text <- [shown, fallback],
+        do: assert(text =~ said)
+
+    for said <- ["⏳ Store shots", "❌ Icons", "⚪ Notes"], do: assert(fallback =~ said)
+  end
+
   test "chunks kv fields at 10, limits native table to 1 per message, and renders diff rich_text" do
     view = %{
       "type" => "stack",
@@ -536,7 +724,7 @@ defmodule SalixIM.Provider.Slack.ViewTest do
     assert num_fb =~ "HugeFrac: 1.5e+260"
     assert num_fb =~ "NegZero: 0"
     assert num_fb =~ "Sum: 0.3"
-    assert num_fb =~ "E20: 100000000000000000000"
+    assert num_fb =~ "E20: 100,000,000,000,000,000,000"
     assert num_fb =~ "E21: 1e+21"
 
     state = %{"rate" => 0.00001, "tiny" => 1.0e-7, "huge" => 1.0e260, "sum" => 0.1 + 0.2}

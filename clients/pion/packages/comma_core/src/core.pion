@@ -578,6 +578,7 @@ pub struct Core {
   mut workspaces_answered : Int
   mut point_to_ask_enabled : Bool
   mut proactivity_enabled : Bool
+  mut home_spaces_enabled : Bool
   mut desktop_flags_request : Int
   mut desktop_request : Option[Int]
   desktop_writes : Array[(String, Bool)]
@@ -856,6 +857,7 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     workspaces_answered: -1,
     point_to_ask_enabled: false,
     proactivity_enabled: false,
+    home_spaces_enabled: false,
     desktop_flags_request: -1,
     desktop_request: None,
     desktop_writes: [],

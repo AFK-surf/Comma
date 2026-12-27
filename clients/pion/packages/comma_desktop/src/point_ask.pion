@@ -932,14 +932,17 @@ fn PointAskHost::sync_selection(self : PointAskHost) -> Unit {
   let st = self.state.untracked()
   if self.fill.should_auto_close(st.awaiting, (self.now_ms)()) { self.cancel(); return }
   if self.home == "" { self.home = self.core.point_home() }
-  if !st.awaiting || self.picking || self.region_preparing { return }
+  if (!st.awaiting && self.turn.is_none()) || self.picking || self.region_preparing { return }
   let c = self.core
   let rev = (c.version_home(), c.version_chats() + c.version_router_threads(), c.version_quick_chat())
   if self.seen == rev { return }
   self.seen = rev
   if (self.locked)() { self.cancel(); return }
   let h = c.home_chat()
-  if c.point_home_failed() || h.status == "failed" || h.status == "idle" { self.fail(); return }
+  if c.point_home_failed() || h.status == "failed" || h.status == "idle" {
+    if st.awaiting { self.fail() }
+    return
+  }
   let cv = match h.chat { Some(chat) => chat; None => return }
   if cv.error.is_some() && self.turn.is_none() { self.fail(); return }
   let turn = match self.turn {
@@ -994,11 +997,10 @@ fn PointAskHost::sync_selection(self : PointAskHost) -> Unit {
     comma_core::PointAnswer::Waiting => comma_app::PointAskUiState::{ ..st, mixed_pending: false, draft_text: "", activity_summary: None }
     comma_core::PointAnswer::MixedPending => comma_app::PointAskUiState::{ ..st, mixed_pending: true, draft_text: "", activity_summary: None }
     comma_core::PointAnswer::Streaming(draft, act) => comma_app::PointAskUiState::{ ..st, mixed_pending: false, draft_text: draft, activity_summary: act }
-    comma_core::PointAnswer::Answer(id, s) => { self.parent = Some(id); st.answered(id, s) }
+    comma_core::PointAnswer::Answer(id, s) => { self.parent = Some(id); self.turn = None; st.answered(id, s) }
     comma_core::PointAnswer::Mixed => comma_app::PointAskUiState::{ ..st, awaiting: false, mixed_pending: false, draft_text: "", activity_summary: None, notice: Some(true) }
     comma_core::PointAnswer::Unknown => comma_app::PointAskUiState::{ ..st, awaiting: false, mixed_pending: false, draft_text: "", activity_summary: None, notice: Some(false) }
   }
-  if !next.awaiting { self.turn = None }
   if next != st { self.state.set(next) }
 }
 

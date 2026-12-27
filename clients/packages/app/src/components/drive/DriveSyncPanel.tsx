@@ -8,6 +8,10 @@ import {
 } from "@comma/ui/components/icons";
 import { cx } from "@comma/ui/components/utils";
 import { menuSurfaceClasses } from "@comma/ui/components/menu";
+import {
+  themeScopedProps,
+  useThemeScopeAttributes,
+} from "@comma/ui/components/theme-scope";
 import { Toggle } from "@comma/ui/components/toggle";
 import { useState } from "react";
 import {
@@ -43,6 +47,8 @@ export function DriveSyncPanel({
 }) {
   const messages = useCommaMessages();
   const [open, setOpen] = useState(false);
+  // On the window's chrome it has no ground, border or tone of its own.
+  const themeScope = useThemeScopeAttributes();
 
   return (
     <DialogTrigger isOpen={open} onOpenChange={setOpen}>
@@ -50,11 +56,11 @@ export function DriveSyncPanel({
           success tone, label included, so the pill reads as "this is fine"
           at a glance rather than as something in progress. */}
       <AriaButton
-        className={cx(
-          driveSecondaryButton,
-          "text-xs",
-          enabled && "text-fg-success-primary"
-        )}
+        className={
+          themeScope
+            ? "inline-flex h-6 min-w-0 shrink-0 items-center gap-xs rounded-sm border-0 bg-transparent px-xs text-xs font-medium text-secondary outline-none hover:bg-sidebar-bg-item aria-expanded:bg-sidebar-bg-item focus-visible:shadow-focus-gray"
+            : cx(driveSecondaryButton, "text-xs", enabled && "text-fg-success-primary")
+        }
         data-sync-enabled={enabled ? "true" : "false"}
         data-testid="drive-sync-trigger"
       >
@@ -68,6 +74,7 @@ export function DriveSyncPanel({
         </span>
       </AriaButton>
       <AriaPopover
+        {...themeScopedProps(themeScope, undefined)}
         className="motion-reduce:animate-none"
         offset={4}
         placement="bottom start"

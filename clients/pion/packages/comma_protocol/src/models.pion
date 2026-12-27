@@ -506,6 +506,8 @@ pub struct TaskConversation {
   // The Monoid (`still.fail`) station's workspace a Comma-initiated Task runs on (`taskRunsOnSchema`,
   // comma/schemas.ts:327): Some("") where the station is not named, None where it runs on none.
   pub runs_on : Option[String]
+  // The Comma Mini App this Task builds (`mini_app: { app_id, name?, latest_version? }`), when present.
+  pub mini_app : Option[TaskMiniApp]
   // Station-hosted Task metadata (`station-tasks.ts:270-276`): present only for rows from `/station-tasks`
   // whose conversation lives on a user computer Station rather than in Salix.
   pub station_host : Option[StationTaskHost]
@@ -515,6 +517,14 @@ pub struct TaskConversation {
   // When its latest run started (`run_started_at`, Unix ms or s as the server said it): what the chat Task panel's
   // dismissal acknowledges; none not known.
   pub run_started_at : Option[Double]
+}
+
+// The Comma Mini App a build Task creates or updates (`taskMiniAppSchema`, comma/schemas.ts).
+#derive(Eq)
+pub struct TaskMiniApp {
+  pub app_id : String
+  pub name : String
+  pub latest_version : Int64
 }
 
 // Host metadata for a Station-hosted Task (`station-tasks.ts:270-276`).
@@ -695,6 +705,22 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     Some(r) if r.get_str("kind") == Some("stillfail") => Some(r.get_str("workspace").unwrap_or(""))
     _ => None
   }
+  let mini_app = match v.get("mini_app") {
+    Some(a) =>
+      match a.get_str("app_id") {
+        Some(id) if id.length() >= 1 && id.length() <= 256 =>
+          Some(TaskMiniApp::{
+            app_id: id,
+            name: a.get_str("name").unwrap_or(""),
+            latest_version: match a.get_i64("latest_version") {
+              Some(n) if n > 0L => n
+              _ => 0L
+            },
+          })
+        _ => None
+      }
+    None => None
+  }
   let together_count = match v.get_i64("together_count") {
     Some(n) if n >= 0L => Some(n.to_int())
     _ => None
@@ -754,6 +780,7 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     model,
     pull_request,
     runs_on,
+    mini_app,
     station_host: None,
     archive_availability: match v.get("archive_availability") {
       Some(a) => match a.get_bool("allowed") { Some(ok) => Some((ok, a.get_str("reason").unwrap_or(""))); None => None }
@@ -1022,6 +1049,7 @@ pub fn station_task_to_conversation(group_id : String, row : StationTaskRow) -> 
     model: None,
     pull_request: None,
     runs_on: Some(row.station_id),
+    mini_app: None,
     station_host: Some(StationTaskHost::{
       station_id: row.station_id,
       device_id: row.device_id,

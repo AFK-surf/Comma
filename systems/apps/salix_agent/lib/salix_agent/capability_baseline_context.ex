@@ -8,6 +8,10 @@ defmodule SalixAgent.CapabilityBaselineContext do
   connects, and MCP servers intersected with the round's final `tool_disclosure`
   and policies, using honest readiness states:
 
+  CMFT also renders this bounded baseline into `system_instructions` via
+  `cmft_section/1`, so rendered output must remain strictly bounded and free of
+  untrusted third-party text.
+
     * `ready` — discovery succeeded and at least one capability is enabled and callable;
     * `configured` — discovery succeeded and bindings exist, but none currently have callable tools;
     * `empty` — discovery succeeded and none are configured/enabled;
@@ -132,6 +136,28 @@ defmodule SalixAgent.CapabilityBaselineContext do
   end
 
   def prepare(_session, _session_config, _known), do: {[], %{}}
+
+  @doc """
+  Renders the capability baseline section for CMFT `system_instructions`,
+  or `nil` when `session_config` does not supply capability baseline signals.
+  """
+  def cmft_section(session_config) when is_map(session_config) do
+    case value(session_config, :capability_baseline) do
+      %{} = raw_signals ->
+        case raw_signals |> normalize_signals() |> render_content() do
+          content when is_binary(content) and content != "" ->
+            "## Capability Baseline\n\n" <> content
+
+          _ ->
+            nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  def cmft_section(_session_config), do: nil
 
   @doc false
   def render_content(signals) when is_map(signals) do

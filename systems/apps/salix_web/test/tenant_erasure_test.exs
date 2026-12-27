@@ -786,4 +786,35 @@ defmodule SalixWeb.TenantErasureTest do
                [other_tid]
              )
   end
+
+  test "erases home_widget_records, home_widgets, and home_spaces for tenant groups only" do
+    tid = SalixStore.Ids.new_tenant_id()
+    gid = SalixStore.Ids.new_group_id(tid)
+    other_tid = SalixStore.Ids.new_tenant_id()
+    other_gid = SalixStore.Ids.new_group_id(other_tid)
+
+    {:ok, _} = SalixStore.HomeSpaces.list(gid)
+    {:ok, w} = SalixStore.HomeWidgets.create(gid, %{"kind" => "custom_ui", "title" => "Mine"})
+    {:ok, _} = SalixStore.HomeWidgets.upsert_records(gid, w["id"], %{"k" => "v"}, "usr_1")
+
+    {:ok, _} = SalixStore.HomeSpaces.list(other_gid)
+
+    {:ok, other_w} =
+      SalixStore.HomeWidgets.create(other_gid, %{"kind" => "custom_ui", "title" => "Other"})
+
+    {:ok, _} =
+      SalixStore.HomeWidgets.upsert_records(other_gid, other_w["id"], %{"k" => "v2"}, "usr_2")
+
+    drain_erasure!(tid, group_ids: [gid])
+
+    for table <- ["home_widget_records", "home_widgets", "home_spaces"] do
+      assert %{rows: [[0]]} =
+               Repo.query!("SELECT count(*) FROM #{table} WHERE workspace_id = $1", [gid])
+
+      assert %{rows: [[count]]} =
+               Repo.query!("SELECT count(*) FROM #{table} WHERE workspace_id = $1", [other_gid])
+
+      assert count >= 1
+    end
+  end
 end

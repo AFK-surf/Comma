@@ -1065,6 +1065,7 @@ export const commaClientAppShortcutIds = [
   "new-task",
   "history-back",
   "history-forward",
+  "toggle-page-sidebar",
   "toggle-right-sidebar",
   "toggle-comma-chat",
 ] as const;
@@ -1168,6 +1169,7 @@ export const commaClientAppShortcutOverridesSchema = z
     "new-task": commaClientAppKeybindingSchema.nullable().optional(),
     "history-back": commaClientAppKeybindingSchema.nullable().optional(),
     "history-forward": commaClientAppKeybindingSchema.nullable().optional(),
+    "toggle-page-sidebar": commaClientAppKeybindingSchema.nullable().optional(),
     "toggle-right-sidebar": commaClientAppKeybindingSchema.nullable().optional(),
     "toggle-comma-chat": commaClientAppKeybindingSchema.nullable().optional(),
   })
@@ -9468,6 +9470,7 @@ export const applicationMenuCommandSchema = z.enum([
   "new-task",
   "history-back",
   "history-forward",
+  "toggle-page-sidebar",
   "toggle-right-sidebar",
   "toggle-comma-chat",
   "record-start",

@@ -473,6 +473,18 @@ fn task_create_card(q : view::View, phone : Phone, a : comma_app_state::AgentAsk
   })
 }
 
+fn mini_app_building_card(v : view::View, title : String, on_open : () -> Unit, status~ : () -> String = fn() { "" }) -> Unit {
+  let name = if title != "" { title } else { "Comma App" }
+  let _ = mobile_ui::PageInset(v, side=mobile_ui::InsetSide::Flush, above=mobile_tokens::sp_4, below=mobile_tokens::sp_4, children=fn(p : view::View) -> Unit {
+    let _ = mobile_ui::WellGroup(p, label=fn() { name }, children=fn(w) {
+      let _ = mobile_ui::ListRow(w, title=fn() { name }, icon=invar_icons::layout_grid(), subtitle=fn() {
+        let s = status()
+        if s != "" { s } else { comma_app::msg("mini_app_building_status") }
+      }, on_press=on_open)
+    })
+  })
+}
+
 fn mini_app_card(v : view::View, m : comma_app_state::AppModel, app : comma_app_state::MiniAppCard) -> Unit {
   let name = if app.name != "" { app.name } else { app.app_id }
   let _ = v.when_active(fn() {

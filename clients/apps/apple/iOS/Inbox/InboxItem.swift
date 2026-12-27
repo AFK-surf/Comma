@@ -36,60 +36,62 @@ enum InboxAvatar: Equatable {
     case origin(String?)
 }
 
-/// The colour of an Inbox badge, its fill and its glyph, from the desktop's utility scales.
+/// The one solid colour of an Inbox badge, the desktop's.
 enum InboxBadgeTone: Equatable {
-    case gray, brand, success, warning, error, orange
+    case gray, brand, success, warning, error, orange, purple, pink
 
-    var fill: Color {
-        switch self {
-        case .gray: CommaTheme.dynamic(light: 0xFAFAFA, dark: 0x18191B)
-        case .brand: CommaTheme.dynamic(light: 0xB8DDFF, dark: 0x00010B)
-        case .success: CommaTheme.dynamic(light: 0xECFDF3, dark: 0x053321)
-        case .warning: CommaTheme.dynamic(light: 0xFFFAEB, dark: 0x4E1D09)
-        case .error: CommaTheme.dynamic(light: 0xFEF3F2, dark: 0x55160C)
-        case .orange: CommaTheme.dynamic(light: 0xFEF6EE, dark: 0x511C10)
-        }
-    }
-
-    var ink: Color {
+    var color: Color {
         switch self {
         case .gray: CommaTheme.dynamic(light: 0x4A4C50, dark: 0xD1D1D1)
         case .brand: CommaTheme.dynamic(light: 0x062389, dark: 0x3B7CFF)
-        case .success: CommaTheme.dynamic(light: 0x067647, dark: 0x75E0A7)
-        case .warning: CommaTheme.dynamic(light: 0xB54708, dark: 0xFEC84B)
-        case .error: CommaTheme.dynamic(light: 0xB42318, dark: 0xFDA29B)
+        case .success: CommaTheme.dynamic(light: 0x079455, dark: 0x17B26A)
+        case .warning: CommaTheme.dynamic(light: 0xDC6803, dark: 0xF79009)
+        case .error: CommaTheme.dynamic(light: 0xD92D20, dark: 0xF04438)
         case .orange: CommaTheme.dynamic(light: 0xB93815, dark: 0xF7B27A)
+        case .purple: CommaTheme.dynamic(light: 0x5925DC, dark: 0xBDB4FE)
+        case .pink: CommaTheme.dynamic(light: 0xC11574, dark: 0xFAA7E0)
         }
     }
+}
+
+/// How a badge's glyph makes the badge: always one solid shape, never a round glyph in a second disc.
+enum InboxBadgeShape: Equatable {
+    /// A glyph of any shape, small on a disc of the tone.
+    case disc
+    /// A round filled glyph, the badge whole, its sign cut out of it.
+    case round
+    /// A glyph with no ground at all: a loader's spokes.
+    case bare
 }
 
 /// What happened, as a filled glyph on the avatar's corner.
 struct InboxBadge: Equatable {
     let icon: String
     let tone: InboxBadgeTone
+    var shape = InboxBadgeShape.disc
     /// An in-progress Task's glyph turns.
     var spins = false
 
     /// A Task's status.
     static func status(_ bucket: TaskBucket, spins: Bool = true) -> InboxBadge {
         switch bucket {
-        case .inProgress: InboxBadge(icon: "central-loader-fill", tone: .gray, spins: spins)
-        case .needsReview: InboxBadge(icon: "central-bubble-alert-fill", tone: .warning)
-        case .done: InboxBadge(icon: "central-circle-check-fill", tone: .success)
-        case .cancelled: InboxBadge(icon: "central-circle-x-fill", tone: .error)
+        case .inProgress: InboxBadge(icon: "central-loader-fill", tone: .gray, shape: .bare, spins: spins)
+        case .needsReview: InboxBadge(icon: "central-exclamation-circle-fill", tone: .warning, shape: .round)
+        case .done: InboxBadge(icon: "central-circle-check-fill", tone: .success, shape: .round)
+        case .cancelled: InboxBadge(icon: "central-circle-x-fill", tone: .error, shape: .round)
         case .loops: InboxBadge(icon: "central-infinity-fill", tone: .brand)
         case .archived: InboxBadge(icon: "central-archive-fill", tone: .gray)
         }
     }
 
     /// Someone spoke in a Task together, or asked the member into one.
-    static let together = InboxBadge(icon: "central-people-group-2-fill", tone: .brand)
+    static let together = InboxBadge(icon: "central-people-group-2-fill", tone: .purple)
     /// A Task request: waiting, or settled.
     static func request(settled: Bool) -> InboxBadge {
         InboxBadge(icon: "central-note-text-fill", tone: settled ? .gray : .orange)
     }
     /// Someone joined the member's People.
-    static let joined = InboxBadge(icon: "central-people-circle-fill", tone: .success)
+    static let joined = InboxBadge(icon: "central-people-circle-fill", tone: .pink)
 }
 
 extension InboxItem {
@@ -136,8 +138,16 @@ extension InboxRowMetrics {
     static let avatar: CGFloat = 32
     /// The badge, on the avatar's corner and 5pt past it.
     static let badge: CGFloat = 16
-    /// The badge glyph inside it.
-    static let badgeGlyph: CGFloat = 14
+    /// The badge glyph's box. A round glyph fills 20 of its 24 box, so its round is the badge.
+    static func badgeGlyph(_ shape: InboxBadgeShape) -> CGFloat {
+        switch shape {
+        case .disc: 10
+        case .round: badge * 24 / 20
+        case .bare: 14
+        }
+    }
+    /// The page's colour under a round glyph, which its sign shows whatever the row's ground is.
+    static let badgeSign: CGFloat = 12
     /// The hole cut around the badge, so whatever is behind the row shows between them.
     static let badgeHole: CGFloat = 20
     /// The badge's centre, from the avatar's top left.
@@ -359,16 +369,27 @@ struct InboxBadgeView: View {
     var body: some View {
         Group {
             if badge.spins {
-                SpinningStatusGlyph(name: badge.icon, tint: badge.tone.ink)
+                SpinningStatusGlyph(name: badge.icon, tint: ink)
             } else {
                 Image(badge.icon).renderingMode(.template).resizable().interpolation(.high)
-                    .foregroundStyle(badge.tone.ink)
+                    .foregroundStyle(ink)
             }
         }
-        .frame(width: InboxRowMetrics.badgeGlyph, height: InboxRowMetrics.badgeGlyph)
+        .frame(width: glyph, height: glyph)
         .frame(width: InboxRowMetrics.badge, height: InboxRowMetrics.badge)
-        .background(badge.tone.fill, in: Circle())
+        .background { ground }
         .accessibilityHidden(true)
+    }
+
+    private var glyph: CGFloat { InboxRowMetrics.badgeGlyph(badge.shape) }
+    private var ink: Color { badge.shape == .disc ? CommaTheme.bgPrimary : badge.tone.color }
+
+    @ViewBuilder private var ground: some View {
+        switch badge.shape {
+        case .disc: Circle().fill(badge.tone.color)
+        case .round: Circle().fill(CommaTheme.bgPrimary).frame(width: InboxRowMetrics.badgeSign, height: InboxRowMetrics.badgeSign)
+        case .bare: EmptyView()
+        }
     }
 }
 

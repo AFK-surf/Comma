@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, render, renderHook } from "@testing-library/react";
 import {
   chordKeybinding,
   sequenceKeybinding,
@@ -9,6 +9,7 @@ import {
   type AppShortcutPlatform,
 } from "../appShortcutRegistry";
 import { CommaAppShortcutsProvider, useCommaAppShortcuts } from "../commaAppShortcuts";
+import { HomeSpacesScope } from "../../homeSpacesFlag";
 import {
   CommaWebClientSettingsProvider,
   commaClientSettingsStorageKey,
@@ -67,6 +68,24 @@ describe("commaAppShortcuts", () => {
     expect(result.current.bindings["go-settings"]).toEqual(
       chordKeybinding("Comma", { meta: true })
     );
+  });
+
+  it("leaves the page sidebar's chord to others until Home Spaces shows", () => {
+    const { result } = renderHook(() => useCommaAppShortcuts(), {
+      wrapper: wrapperFor("macos"),
+    });
+    expect(result.current.bindings["toggle-page-sidebar"]).toBeNull();
+
+    const shell = render(<HomeSpacesScope enabled>{null}</HomeSpacesScope>);
+    expect(result.current.bindings["toggle-page-sidebar"]).toEqual(
+      chordKeybinding("KeyB", { meta: true })
+    );
+    shell.unmount();
+    act(() => {
+      expect(
+        result.current.setBinding("go-inbox", chordKeybinding("KeyB", { meta: true }))
+      ).toBe(true);
+    });
   });
 
   it("clears one binding without restoring its default and reloads the null", () => {

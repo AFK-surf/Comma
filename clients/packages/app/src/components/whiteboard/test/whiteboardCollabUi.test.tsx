@@ -12,6 +12,8 @@
 import { installUiClock } from "@comma/ui/clock";
 import { createVirtualUiClock } from "@comma/ui/clock/virtual";
 import { CommaI18nProvider } from "@comma/i18n/react";
+import { CoreProvider } from "@comma/core-client";
+import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { ChatPanelImageGroup } from "@comma/ui/components/chat-panel/ChatPanelImageGroup";
 import { ChatPanelVideo } from "@comma/ui/components/chat-panel/ChatPanelMedia";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -45,6 +47,7 @@ import {
   parseWhiteboardAvatarFileSource,
   WhiteboardPanel,
 } from "../WhiteboardPanel";
+import { FloatingToolbar } from "../FloatingToolbar";
 import { VideoToolbar } from "../VideoToolbar";
 import type { WhiteboardClient } from "../whiteboardApi";
 
@@ -482,7 +485,7 @@ describe("Hardening Regressions (P1-4, P1-6, P1-7, P2-3)", () => {
     );
 
     await screen.findByTestId("whiteboard-skeleton-status-n_peer_running");
-    expect(screen.queryByTestId("whiteboard-task-failed-n_peer_running")).toBeNull();
+    expect(screen.queryByTestId("whiteboard-failed-toast")).toBeNull();
     expect(putWhiteboard).not.toHaveBeenCalled();
   });
 
@@ -693,13 +696,13 @@ describe("Hardening Regressions (P1-4, P1-6, P1-7, P2-3)", () => {
 
       // Initially still inside grace window -> stays running, NOT failed
       await screen.findByTestId("whiteboard-skeleton-status-n_grace_1");
-      expect(screen.queryByTestId("whiteboard-task-failed-n_grace_1")).toBeNull();
+      expect(screen.queryByTestId("whiteboard-failed-toast")).toBeNull();
 
       // Advance virtual clock past remaining 200ms grace window + 50ms -> single-shot timer reconciles to failed
       act(() => {
         clock.advance(300);
       });
-      await screen.findByTestId("whiteboard-task-failed-n_grace_1");
+      await screen.findByTestId("whiteboard-failed-toast");
       ctrl.disconnect();
     } finally {
       uninstall();
@@ -1018,21 +1021,66 @@ describe("Hardening Regressions (P1-4, P1-6, P1-7, P2-3)", () => {
     }
   });
 
-  it("enforces Guest BoardCapabilities: hides VideoToolbar AI & extract-frame actions and blocks drop/paste uploads", async () => {
+  it("enforces Guest BoardCapabilities: hides VideoToolbar/FloatingToolbar dead actions, downloads original video without export error, and blocks drop/paste uploads", async () => {
     expect(
       computeBoardCapabilities({
         effectiveReadOnly: false,
         isGuest: true,
         hideAiActions: false,
+        hasStageSelection: true,
       })
     ).toEqual({
       canWriteDoc: true,
       canUploadMedia: false,
       canRunAiOps: false,
       canPinAttachment: false,
+      canSendToChat: false,
+      canExportVideo: false,
+    });
+    expect(
+      computeBoardCapabilities({
+        effectiveReadOnly: false,
+        isGuest: false,
+        hideAiActions: false,
+        hasStageSelection: true,
+      })
+    ).toEqual({
+      canWriteDoc: true,
+      canUploadMedia: true,
+      canRunAiOps: true,
+      canPinAttachment: true,
+      canSendToChat: true,
+      canExportVideo: true,
     });
 
-    // VideoToolbar hides Quick Edit and Extract Frame when capabilities disallow them
+    // FloatingToolbar hides Send to Chat when canSendToChat is false
+    const { unmount: unmountFloat } = render(
+      wrap(
+        <FloatingToolbar
+          anchor={{
+            x: 200,
+            y: 160,
+            w: 320,
+            h: 180,
+            viewportW: 1024,
+            viewportH: 768,
+          }}
+          selectedCount={1}
+          canCrop
+          hideAiActions
+          canSendToChat={false}
+          onEditAction={vi.fn()}
+          onStartCrop={vi.fn()}
+          onDownload={vi.fn()}
+          onSendToChat={vi.fn()}
+        />
+      )
+    );
+    expect(screen.queryByTestId("whiteboard-action-send-to-chat")).toBeNull();
+    expect(screen.getByTestId("whiteboard-action-download")).toBeInTheDocument();
+    unmountFloat();
+
+    // VideoToolbar hides Quick Edit, Extract Frame, and Send to Chat when capabilities disallow them
     const { unmount: unmountToolbar } = render(
       wrap(
         <VideoToolbar
@@ -1046,9 +1094,11 @@ describe("Hardening Regressions (P1-4, P1-6, P1-7, P2-3)", () => {
           }}
           isPlaying={false}
           isEditorOpen={false}
-          isTrimmed={false}
+          isTrimmed={true}
           hideAiActions
           canExtractFrame={false}
+          canSendToChat={false}
+          canEditVideo={false}
           onQuickEdit={vi.fn()}
           onToggleEditor={vi.fn()}
           onTogglePlay={vi.fn()}
@@ -1063,6 +1113,7 @@ describe("Hardening Regressions (P1-4, P1-6, P1-7, P2-3)", () => {
     );
     expect(screen.queryByTestId("whiteboard-action-quick-edit")).toBeNull();
     expect(screen.queryByTestId("whiteboard-video-extract-frame")).toBeNull();
+    expect(screen.queryByTestId("whiteboard-action-send-to-chat")).toBeNull();
     expect(screen.getByTestId("whiteboard-video-editor-toggle")).toBeInTheDocument();
     unmountToolbar();
 
@@ -1142,6 +1193,106 @@ describe("Hardening Regressions (P1-4, P1-6, P1-7, P2-3)", () => {
 
     expect(uploadGroupFile).not.toHaveBeenCalled();
     expect(putWhiteboard).not.toHaveBeenCalled();
+  });
+
+  it("P1-1: suspends GET/PUT/WS while collaborator membership is resolving and refuses unauthorized foreign groups without hitting host routes", async () => {
+    const calls: Array<{ method: string; params: unknown }> = [];
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "workspace") {
+          return {
+            status: "ready",
+            workspace: { id: "ws_mine", groupId: "g_mine", name: "Mine" },
+            selected: true,
+          };
+        }
+        if (topic.topic === "collaborations") {
+          // Cold start: collaborations still loading
+          return { items: null, error: false };
+        }
+        return undefined;
+      },
+      calls: (method, params) => {
+        calls.push({ method, params });
+        if (method === "whiteboard.get") {
+          return {
+            kind: "ok",
+            revision: "rev_1",
+            board: createEmptyBoard({
+              id: "wb_t_shared",
+              title: "Shared",
+              conversationId: "t_shared",
+              nowMs: 1000,
+            }),
+          };
+        }
+        if (method === "whiteboard.realtimeTicket") {
+          return { kind: "error", message: "offline" };
+        }
+        return null;
+      },
+    });
+
+    const { unmount } = render(
+      wrap(
+        <CoreProvider client={core.client}>
+          <CommaAuthContext.Provider value={createPanelFakeAuth()}>
+            <DraftSelectionsProvider>
+              <WhiteboardPanel
+                workspaceId="ws_host"
+                groupId="g_host"
+                conversationId="t_shared"
+                boardId="wb_t_shared"
+              />
+            </DraftSelectionsProvider>
+          </CommaAuthContext.Provider>
+        </CoreProvider>
+      )
+    );
+
+    // While membership is resolving, zero whiteboard calls are made and no error banner flashes
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(calls).toEqual([]);
+    expect(screen.queryByTestId("whiteboard-load-retry")).toBeNull();
+
+    // Resolve collaborations WITHOUT membership for t_shared -> enters error state without GET or PUT
+    act(() => {
+      core.emit("collaborations", { items: [], error: false });
+    });
+    await screen.findByTestId("whiteboard-load-retry");
+    expect(calls).toEqual([]);
+
+    // Now resolve collaborations WITH active membership for t_shared -> calls whiteboards.get with collaboratorTaskId
+    act(() => {
+      core.emit("collaborations", {
+        items: [
+          {
+            id: "col_1",
+            status: "active",
+            title: "Shared Task",
+            task: { id: "t_shared", group_id: "g_host", workspace_id: "ws_host" },
+            host: { id: "u_host", name: "Host", email: null },
+            members: [],
+            invited_at: 1,
+          },
+        ],
+        error: false,
+      });
+    });
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        method: "whiteboard.get",
+        params: {
+          groupId: "g_host",
+          boardId: "wb_t_shared",
+          scope: "collaborator",
+          taskId: "t_shared",
+        },
+      })
+    );
+    unmount();
   });
 });
 

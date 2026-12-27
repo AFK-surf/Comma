@@ -1,14 +1,18 @@
 ---
 name: website-manager
-description: Create, publish, inspect, modify, or roll back websites, webpages, HTML pages, web demos, and multi-file sites in the agent VFS. Also use for `/.salix/websites`, `_api.json`, `/_api/` endpoints, or when telling the user about a published website.
+description: Create, publish, inspect, modify, or roll back public websites, webpages, HTML pages, web demos, and multi-file sites in the agent VFS when the user explicitly asks for a website or webpage (for apps, use mini-app-builder instead). Also use for `/.salix/websites`, `_api.json`, `/_api/` endpoints, or when telling the user about a published website.
 metadata:
   displayName: Website Manager
-prompt_summary: "Publish, update, or tell the user about published websites, webpages, HTML pages, and web demos (preserving canonical site_name and publisher URL)."
+prompt_summary: "Publish, update, or inspect public websites, webpages, HTML pages, and web demos when the user asks for a website or webpage (not for apps—use mini-app-builder for apps)."
 ---
 
 # Websites
 
-Manage public sites from `/.salix/websites/{site-name}/`.
+Manage public sites from `/.salix/websites/{site-name}/`. Use this skill only
+when the user explicitly wants a public website, webpage, or static HTML page.
+When the user asks to build any app ("app", "应用", interactive tool, game,
+tracker, whiteboard, dashboard), build a Comma app with the `mini-app-builder`
+skill instead.
 
 Each subdirectory under `/.salix/websites/` is a separate website:
 

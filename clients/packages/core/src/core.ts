@@ -74,6 +74,7 @@ import { PersonalMeetings } from "./meeting/personal-meetings.ts";
 import { UpcomingMeetings } from "./meeting/upcoming-meetings.ts";
 import { registerNoVoiceCall, VoiceCall } from "./voice-call.ts";
 import { Recommendations } from "./recommendations.ts";
+import { HomeLayout } from "./home-layout.ts";
 import { Recordings } from "./recordings.ts";
 import { registerScreenDebug } from "./screen-debug.ts";
 import { registerScreenLogs } from "./screen-logs.ts";
@@ -193,6 +194,7 @@ export class Core {
   readonly search: Search;
   readonly skills: Skills;
   readonly recommendations: Recommendations;
+  readonly homeLayout: HomeLayout;
   readonly linkPreviews: LinkPreviews;
   readonly appStoreConnect: AppStoreConnect;
   readonly taskPreviews: TaskPreviews;
@@ -416,6 +418,7 @@ export class Core {
     this.search = new Search(ctx, this.workspaces);
     this.skills = new Skills(ctx);
     this.recommendations = new Recommendations(ctx, this.workspaces);
+    this.homeLayout = new HomeLayout(ctx, this.workspaces);
     this.linkPreviews = new LinkPreviews(ctx);
     this.appStoreConnect = new AppStoreConnect(ctx);
     this.taskPreviews = new TaskPreviews(ctx);

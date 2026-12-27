@@ -44,6 +44,8 @@ export { DropboxProviderLogo } from "./DropboxProviderLogo";
 export { HubSpotProviderLogo } from "./HubSpotProviderLogo";
 export { PostHogProviderLogo } from "./PostHogProviderLogo";
 export { StillfailProviderLogo } from "./StillfailProviderLogo";
+export { FigmaProviderLogo } from "./FigmaProviderLogo";
+export { viewBrandLogos } from "./viewBrandLogos";
 export { StripeProviderLogo } from "./StripeProviderLogo";
 export { WeChatProviderLogo } from "./WeChatProviderLogo";
 export { WeComProviderLogo } from "./WeComProviderLogo";

@@ -685,6 +685,7 @@ fn debug_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
   }
   if m.user_id.get() != "" && !m.more.guest_session.get() {
     l.add(msg("settings_debug_proactivity_title"), msg("settings_debug_proactivity"), msg("settings_debug_proactivity_description"))
+    l.add(msg("settings_debug_home_spaces_title"), msg("settings_debug_home_spaces"), msg("settings_debug_home_spaces_description"))
   }
   if m.can(comma_app_state::app_menu) {
     l.add(msg("settings_debug_computer_mesh_title"), msg("settings_debug_computer_mesh"), msg("settings_debug_computer_mesh_description"))

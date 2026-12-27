@@ -35,6 +35,22 @@ extension ConversationPane {
         mentionLinks(in: text).map(\.range)
             + AgentCommand.links(in: text, commands: draftCommands)
             + Skill.mentions(in: text, catalog: store?.skills.catalog ?? []).map(\.range)
+            + Self.builtInToolRanges(in: text)
+    }
+
+    private static func builtInToolRanges(in text: String) -> [Range<String.Index>] {
+        let token = "/mini-app-builder"
+        var ranges: [Range<String.Index>] = []
+        var cursor = text.startIndex
+        while let found = text.range(of: token, range: cursor..<text.endIndex) {
+            let startOK = found.lowerBound == text.startIndex || text[text.index(before: found.lowerBound)].isWhitespace
+            let endOK = found.upperBound == text.endIndex || text[found.upperBound].isWhitespace
+            if startOK && endOK {
+                ranges.append(found)
+            }
+            cursor = found.upperBound
+        }
+        return ranges
     }
 
     /// Notes a Task picked at `start` in `text`, the draft as it read before the pick. Equal titles link in ledger

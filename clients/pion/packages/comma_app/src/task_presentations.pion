@@ -1,0 +1,180 @@
+// Task outputs and the prose that names them (taskPresentations.ts, MessageInlineElements.tsx).
+import "comma_app_state"
+import "comma_protocol"
+import "comma_ui"
+import "markdown"
+import "text"
+import "ui"
+import "view"
+
+///|
+/// At this many distinct inline Tasks, include even the Tasks seen earlier. The same threshold turns
+/// the resulting set of outputs (including explicit block references) into a compact list.
+pub let chat_task_list_threshold : Int = 3
+
+// Keep the typed elements outside the Markdown. The parser sees just their ordinal between reserved
+// characters (markdown/parts.ts). A title, id or ordinary Markdown link can never introduce a chip.
+let task_marker : String = "\u{FDD0}"
+
+struct TaskProse {
+  keys : Map[String, String]
+  items : Array[(Bool, comma_protocol::ChatBlock)]
+  listed : Array[String]
+}
+
+fn task_separators(s : String) -> Bool {
+  let n = u_len(s)
+  for i in 0..<n {
+    if !is_js_whitespace(u_at(s, i)) && !".,;:!?·•-–—()[]【】、，。；：".contains(u_slice(s, i, i + 1)) { return false }
+  }
+  true
+}
+
+// Read a parsed text span the same way for presentation and drawing, even inside inline code.
+fn task_spans(s : String, keys : Map[String, String], words : (String) -> Unit, chip : (String) -> Unit) -> Unit {
+  if !s.contains(task_marker) { words(s); return }
+  for i, span in s.split(task_marker) {
+    if i % 2 == 0 {
+      if span != "" { words(span) }
+    } else {
+      match keys.get(span) { Some(id) => chip(id); None => words(span) }
+    }
+  }
+}
+
+// Collect occurrences, not distinct ids: even two chips of the same Task can make a bare paragraph.
+// Reject the entire block on the first bit of prose, code, unrelated link or unavailable Task.
+fn bare_task_words(xs : Array[markdown::Inline], keys : Map[String, String], ids : Array[String]) -> Bool {
+  for x in xs {
+    match x {
+      markdown::Inline::Text(s) => {
+        let mut pure = true
+        task_spans(s, keys, fn(w) { if !task_separators(w) { pure = false } }, fn(id) { if id == "" { pure = false } else { ids.push(id) } })
+        if !pure { return false }
+      }
+      markdown::Inline::HardBreak | markdown::Inline::SoftBreak => ()
+      markdown::Inline::Emphasis(children) | markdown::Inline::Strong(children) | markdown::Inline::Strikethrough(children) =>
+        if !bare_task_words(children, keys, ids) { return false }
+      _ => return false
+    }
+  }
+  true
+}
+
+// static_md_blocks splits a list into rows. Inspect all joined rows together before dropping any.
+fn bare_task_ids(items : Array[(Bool, comma_protocol::ChatBlock)], start : Int, end : Int, keys : Map[String, String]) -> Array[String] {
+  let ids : Array[String] = []
+  for i in start..<end {
+    match items[i].1 {
+      comma_protocol::ChatBlock::Plain(markdown::Block::Paragraph(xs)) =>
+        if !bare_task_words(xs, keys, ids) || ids.length() < 2 { return [] }
+      comma_protocol::ChatBlock::Plain(markdown::Block::List(_, _, rows)) => {
+        for row in rows {
+          let before = ids.length()
+          for b in row.blocks {
+            match b {
+              markdown::Block::Paragraph(xs) => if !bare_task_words(xs, keys, ids) { return [] }
+              _ => return []
+            }
+          }
+          if ids.length() == before { return [] }
+        }
+      }
+      _ => return []
+    }
+  }
+  ids
+}
+
+fn task_prose(parts : Array[comma_app_state::Part], at : Int, cards : Array[String]) -> TaskProse {
+  let outputs : Map[String, Bool] = Map::new()
+  for id in cards { outputs.set(id, true) }
+  let src = StringBuilder::new()
+  let keys : Map[String, String] = Map::new()
+  for i in at..<parts.length() {
+    match parts[i] {
+      comma_app_state::Part::TaskMention(before, id, after) => {
+        let key = i.to_string()
+        keys.set(key, id)
+        src.write_string(before.replace(task_marker, "\u{FFFD}"))
+        src.write_string(task_marker + key + task_marker)
+        src.write_string(after.replace(task_marker, "\u{FFFD}"))
+      }
+      _ => break
+    }
+  }
+  let parsed = static_md_blocks(src.to_string())
+  let items : Array[(Bool, comma_protocol::ChatBlock)] = []
+  let listed : Array[String] = []
+  let mut i = 0
+  while i < parsed.length() {
+    let mut end = i + 1
+    while end < parsed.length() && parsed[end].0 { end += 1 }
+    let ids = bare_task_ids(parsed, i, end, keys)
+    listed.extend(ids)
+    let mut covered = !ids.is_empty()
+    for id in ids {
+      if !outputs.contains(id) { covered = false; break }
+    }
+    if !covered {
+      for j in i..<end {
+        // A fenced code block cannot draw a button. Lift the element between the two pieces of code.
+        match parsed[j].1 {
+          comma_protocol::ChatBlock::Plain(markdown::Block::CodeBlock(kind, info, code)) if code.contains(task_marker) => {
+            for k, piece in code.split(task_marker) {
+              if k % 2 == 0 {
+                if piece != "" { items.push((false, comma_protocol::ChatBlock::Plain(markdown::Block::CodeBlock(kind, info, piece)))) }
+              } else {
+                let marker = markdown::Inline::Text(task_marker + piece + task_marker)
+                items.push((false, comma_protocol::ChatBlock::Plain(markdown::Block::Paragraph([marker]))))
+              }
+            }
+          }
+          _ => items.push(parsed[j])
+        }
+      }
+    }
+    i = end
+  }
+  TaskProse::{ keys, items, listed }
+}
+
+///|
+/// Tasks in top-level bare Markdown lists and multi-chip paragraphs, including previously seen ones.
+/// The bridge asks this before adding the outputs. Rendering drops a block only if they are all shown.
+pub fn listed_task_ids(parts : Array[comma_app_state::Part]) -> Array[String] {
+  for i, p in parts {
+    if p is comma_app_state::Part::TaskMention(_, _, _) { return task_prose(parts, i, []).listed }
+  }
+  []
+}
+
+struct TaskScope {
+  keys : Map[String, String]
+  tasks : Array[comma_app_state::TaskItem]
+}
+
+let task_scope : ui::Context[Option[TaskScope]] = ui::Context::new(fn() { None })
+
+// Keep the Markdown on both sides (its links, emphasis, etc.) and use the regular inline button, including
+// its status glyph, hover card, keyboard focus, archive state and menu, at each element.
+fn task_runs_node(parent : view::View, refs : TaskScope, runs : Array[text::Run], look : view::WordsLook, ink : () -> Int64, code_ground : () -> Int64, model : Option[comma_app_state::AppModel]) -> view::View {
+  parent.box(fn(row : view::View) {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).wraps(view::Live::Is(Some(0.0)))
+    let mut words : Array[text::Run] = []
+    let flush = fn() {
+      if words.is_empty() { return }
+      let _ = runs_box(row, words, look, ink~, code_ground~, model?=model).min_width(view::Live::Is(Some(0.0)))
+      words = []
+    }
+    let chip = fn(id : String) {
+      flush()
+      let t = if model is Some(_) { mention_unsaid(id) } else { comma_app_state::resolve_task_ref(refs.tasks, [], id, msg("chat_ref_task")) }
+      let _ = inline_task_node(row, t, model?=model)
+    }
+    for r in runs {
+      task_spans(r.text, refs.keys, fn(s) { words.push(text::Run::{ ..r, text: s }) }, chip)
+    }
+    flush()
+  })
+}

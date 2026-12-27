@@ -1,0 +1,453 @@
+/* The grain over the chrome's ground (`shell.css`), and the panel that picks a
+ * Space's theme. The panel's colors are the Space's, never the app's. */
+.comma-space-grain {
+  position: absolute;
+  inset: 0;
+  background-size: 256px 256px;
+  opacity: var(--comma-chrome-grain, 0);
+  will-change: opacity;
+}
+
+.comma-space-theme-picker {
+  position: relative;
+  width: 304px;
+  height: 406px;
+  padding: var(--spacing-md);
+  border-radius: var(--radius-3xl);
+  background: var(--color-bg-popup-primary);
+  box-shadow: var(--shadow-lg);
+  font-size: var(--text-sm);
+  letter-spacing: var(--text-sm--letter-spacing);
+  line-height: 20px;
+  user-select: none;
+  -webkit-app-region: no-drag;
+}
+
+.comma-space-theme-picker::after,
+.comma-space-theme-picker__count::after,
+.comma-space-theme-picker__swatch > span::after {
+  position: absolute;
+  inset: 0;
+  border: 0.5px solid var(--color-border-primary);
+  border-radius: inherit;
+  pointer-events: none;
+  content: "";
+}
+
+.comma-space-theme-picker__swatch > span::after {
+  border-color: #0000001a;
+}
+
+.comma-space-theme-picker__head {
+  display: flex;
+  height: 32px;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  padding-left: var(--spacing-xs);
+}
+
+/* The preset's name, and what stands there once a drag has left it. */
+.comma-space-theme-picker__name {
+  position: relative;
+  min-width: 0;
+  flex: 1;
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+
+.comma-space-theme-picker__name > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.comma-space-theme-picker__name > :last-child {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+}
+
+.comma-space-theme-picker[data-custom="true"]
+  .comma-space-theme-picker__name
+  > :first-child {
+  opacity: 0;
+}
+
+.comma-space-theme-picker[data-custom="true"]
+  .comma-space-theme-picker__name
+  > :last-child {
+  opacity: 1;
+}
+
+.comma-space-theme-picker__canvas {
+  position: relative;
+  height: 232px;
+  margin-top: var(--spacing-md);
+  overflow: hidden;
+  border-radius: var(--radius-xl);
+  background: var(--color-bg-window);
+  touch-action: none;
+}
+
+.comma-space-theme-picker__canvas > canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.comma-space-theme-picker__point {
+  --space-point-edge: 2.5px;
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-full);
+  cursor: grab;
+  outline: none;
+  will-change: transform;
+}
+
+/* The first color is the largest and lies over the others. */
+.comma-space-theme-picker__point[data-first] {
+  --space-point-edge: 3px;
+  z-index: 1;
+  width: 28px;
+  height: 28px;
+}
+
+.comma-space-theme-picker__point::before {
+  position: absolute;
+  inset: 0;
+  border: var(--space-point-edge) solid #ffffff;
+  border-radius: inherit;
+  background: var(--space-point);
+  box-shadow:
+    0 0 0 0.5px #0000001f,
+    0 2px 6px #0000002e;
+  content: "";
+  transition: transform 150ms ease-out;
+}
+
+/* A color is small to press. */
+.comma-space-theme-picker__point::after {
+  position: absolute;
+  inset: -6px;
+  border-radius: inherit;
+  content: "";
+}
+
+.comma-space-theme-picker__point[data-held] {
+  cursor: grabbing;
+}
+
+.comma-space-theme-picker__point[data-held]::before {
+  transform: scale(1.12);
+}
+
+.comma-space-theme-picker:not([data-pressed])
+  .comma-space-theme-picker__point:focus-visible::before {
+  outline: 2px solid var(--color-text-primary);
+  outline-offset: 1px;
+}
+
+.comma-space-theme-picker__button[data-focus-visible] {
+  outline: 2px solid var(--color-text-primary);
+}
+
+.comma-space-theme-picker:not([data-pressed])
+  .comma-space-theme-picker__amount:focus-visible {
+  outline: 2px solid var(--color-text-primary);
+}
+
+.comma-space-theme-picker__count {
+  position: absolute;
+  z-index: 2;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-popup-primary);
+  box-shadow: var(--shadow-xs);
+}
+
+.comma-space-theme-picker__button {
+  display: grid;
+  width: 20px;
+  height: 24px;
+  place-items: center;
+  border-radius: var(--radius-full);
+  color: var(--color-text-secondary);
+  outline: none;
+  transition:
+    background-color 120ms,
+    opacity 120ms;
+}
+
+.comma-space-theme-picker__count > button {
+  width: 26px;
+}
+
+.comma-space-theme-picker__button svg {
+  width: 14px;
+  height: 14px;
+}
+
+.comma-space-theme-picker__button[data-hovered] {
+  background: color-mix(in srgb, var(--color-text-primary) 5%, transparent);
+}
+
+.comma-space-theme-picker__button[data-pressed] {
+  background: color-mix(in srgb, var(--color-text-primary) 10%, transparent);
+}
+
+.comma-space-theme-picker__button[data-disabled] {
+  opacity: 0.35;
+}
+
+.comma-space-theme-picker__presets {
+  display: flex;
+  height: 32px;
+  align-items: center;
+  justify-content: space-between;
+  margin: var(--spacing-md) var(--spacing-xs);
+}
+
+/* Clipped, not hidden: a focused preset would scroll it. */
+.comma-space-theme-picker__pages {
+  width: 240px;
+  overflow: clip;
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000000 2px,
+    #000000 calc(100% - 2px),
+    transparent
+  );
+}
+
+.comma-space-theme-picker__pages > div {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+}
+
+.comma-space-theme-picker__pages > div > div {
+  display: flex;
+  width: 240px;
+  padding: 0 3px;
+}
+
+/* No gap between them where a press does nothing. */
+.comma-space-theme-picker__swatch {
+  position: relative;
+  width: 26px;
+  height: 32px;
+  outline: none;
+}
+
+.comma-space-theme-picker__swatch > span {
+  position: absolute;
+  inset: 6px 3px;
+  border-radius: var(--radius-full);
+  /* Plain has no color to show. */
+  background: var(--color-bg-quaternary);
+  transition: transform 150ms;
+}
+
+/* Not an outline: a browser rounds its width down to whole pixels. */
+.comma-space-theme-picker__swatch > span::before {
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  box-shadow: 0 0 0 1.5px var(--color-text-primary);
+  opacity: 0;
+  content: "";
+  transition: opacity 150ms;
+}
+
+.comma-space-theme-picker__swatch[data-pressed] > span {
+  transform: scale(0.92);
+}
+
+.comma-space-theme-picker:not([data-custom="true"])
+  .comma-space-theme-picker__swatch[aria-pressed="true"]
+  > span::before {
+  opacity: 1;
+}
+
+.comma-space-theme-picker .comma-space-theme-picker__swatch[data-focus-visible] > span {
+  outline: 2px solid var(--color-text-primary);
+  outline-offset: 2px;
+}
+
+/* An amount is one row: its track, how far it is filled, and its words over that. */
+.comma-space-theme-picker__amount {
+  height: 32px;
+  border-radius: var(--radius-md);
+  cursor: ew-resize;
+  outline: none;
+  touch-action: none;
+  transition: opacity 150ms ease;
+}
+
+.comma-space-theme-picker__amount + .comma-space-theme-picker__amount {
+  margin-top: 6px;
+}
+
+/* Plain has no color for it to act on. */
+.comma-space-theme-picker[data-plain="true"] [data-amount="intensity"] {
+  cursor: default;
+  opacity: 0.35;
+}
+
+/* What is seen of it goes with a pull past its end; what is pressed stays. */
+.comma-space-theme-picker__row {
+  position: relative;
+  display: flex;
+  height: 100%;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  overflow: hidden;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--color-text-primary) 5.5%, transparent);
+  color: var(--color-text-secondary);
+  font-weight: var(--font-weight-medium);
+  will-change: transform;
+}
+
+.comma-space-theme-picker__row > [data-label],
+.comma-space-theme-picker__percent {
+  position: relative;
+}
+
+/* As long as the row, and moved along it: a new width would lay the page out. */
+.comma-space-theme-picker__fill {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--color-text-primary) 11%, transparent);
+  transition: background-color 150ms ease;
+  will-change: transform;
+}
+
+.comma-space-theme-picker__bar {
+  position: absolute;
+  top: 7px;
+  left: 0;
+  width: 3px;
+  height: 18px;
+  will-change: transform;
+}
+
+.comma-space-theme-picker__bar::before {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-text-primary);
+  opacity: 0;
+  transform: scaleX(0.25);
+  content: "";
+  transition:
+    opacity 150ms ease,
+    transform 150ms ease;
+}
+
+.comma-space-theme-picker__percent {
+  display: flex;
+  width: 38px;
+  height: 20px;
+  justify-content: flex-end;
+  font-variant-numeric: tabular-nums;
+  transition: color 150ms ease;
+}
+
+/* Those before the last are digits, each a roll that shows one of ten. */
+.comma-space-theme-picker__percent > :not(:last-child) {
+  width: 1ch;
+  overflow: hidden;
+}
+
+.comma-space-theme-picker__percent > * > span {
+  display: block;
+  text-align: center;
+  white-space: pre;
+}
+
+@media (hover: hover) {
+  .comma-space-theme-picker__amount:not([aria-disabled]):hover {
+    .comma-space-theme-picker__fill {
+      background: color-mix(in srgb, var(--color-text-primary) 15%, transparent);
+    }
+
+    .comma-space-theme-picker__percent {
+      color: var(--color-text-primary);
+    }
+
+    .comma-space-theme-picker__bar::before {
+      opacity: 0.5;
+      transform: none;
+    }
+
+    /* It gives way to a word it would touch. */
+    .comma-space-theme-picker__bar[data-faint="true"]::before {
+      opacity: 0.1;
+      transform: scaleY(0.75);
+    }
+  }
+}
+
+.comma-space-theme-picker__amount[data-held] {
+  .comma-space-theme-picker__fill {
+    background: color-mix(in srgb, var(--color-text-primary) 15%, transparent);
+  }
+
+  .comma-space-theme-picker__percent {
+    color: var(--color-text-primary);
+  }
+
+  .comma-space-theme-picker__bar::before {
+    opacity: 0.9;
+    transform: none;
+  }
+
+  /* It gives way to a word it would touch. */
+  .comma-space-theme-picker__bar[data-faint="true"]::before {
+    opacity: 0.1;
+    transform: scaleY(0.75);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-space-theme-picker__point::before,
+  .comma-space-theme-picker__button,
+  .comma-space-theme-picker__swatch > span,
+  .comma-space-theme-picker__swatch > span::before,
+  .comma-space-theme-picker__amount,
+  .comma-space-theme-picker__fill,
+  .comma-space-theme-picker__bar::before,
+  .comma-space-theme-picker__percent {
+    transition: none;
+  }
+}
+
+.comma-space-theme-popover-trigger {
+  position: fixed;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.comma-space-theme-popover {
+  z-index: 50;
+  -webkit-app-region: no-drag;
+}
+
+.comma-space-theme-popover__dialog {
+  border-radius: var(--radius-3xl);
+  outline: none;
+}

@@ -228,7 +228,7 @@ test "thread pane: Escape leaves the composer first, then closes the thread; the
   m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(rtu_pane("u-q4")))))
   t.run_shown(16.0)
   // (the drawer still sliding in: its Close is pressed, not the chat under it)
-  debug_assert(m.folds.get().tasks, "860: a drawer")
+  debug_assert(m.home_thread_over.get(), "860: a drawer")
   t.run_shown(600.0)
   debug_assert(!htr_tab_stop(bar), "Tab skips the reply bar wholly behind the drawer")
   t.click(view::Role::TextField, label=msg("router_thread_reply_placeholder"))

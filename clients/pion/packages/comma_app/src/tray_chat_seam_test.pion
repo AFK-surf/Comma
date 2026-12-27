@@ -1,0 +1,2621 @@
+// PR-A seam tests:
+// - (a) Non-panel tests for every seam function called unconditionally from hot files: zero extra signal
+//   nodes/links and exact identity (`physical_equal`) / base return value when no `chat_tray` provider exists.
+// - (b) Real-entry-point tests for every hook site in PR-A v2.1 (88 non-let mutants + Step 2 seam scenarios):
+//   mounts the real shared chat surface under a minimal `ChatTrayContext` provider and asserts panel behavior.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "pixels"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+struct SeamSpy {
+  to_main_n : signals::Ref[Int]
+  key_down_n : signals::Ref[Int]
+  on_send_n : signals::Ref[Int]
+  chip_calls : Array[(String, String)]
+  composer_hs : Array[Double]
+  open_sig : signals::Signal[Bool]
+  end_rev_sig : signals::Signal[Int]
+  voice_on_sig : signals::Signal[Bool]
+  cancel_dict_sig : signals::Signal[Int]
+  above_alpha_sig : signals::Signal[Double]
+  unfolded_sig : signals::Signal[Double]
+  reveal_sig : signals::Signal[(String, Int)]
+  reveal_takers : signals::Ref[Int]
+  reveal_done : signals::Ref[Int]
+}
+
+fn seam_make_ctx(
+  m : comma_app_state::AppModel,
+  layer~ : (TrayLayerUse) -> Option[comma_ui::Layer] = fn(_u : TrayLayerUse) { None },
+) -> (ChatTrayContext, SeamSpy) {
+  let to_main_n = signals::ref_new(0)
+  let key_down_n = signals::ref_new(0)
+  let on_send_n = signals::ref_new(0)
+  let chip_calls : Array[(String, String)] = []
+  let composer_hs : Array[Double] = []
+  let open_sig = signals::signal(true)
+  let end_rev_sig = signals::signal(0)
+  let voice_on_sig = signals::signal(true)
+  let cancel_dict_sig = signals::signal(0)
+  let above_alpha_sig = signals::signal(1.0)
+  let unfolded_sig = signals::signal(1.0)
+  let reveal_sig = signals::signal(("", 0))
+  let reveal_takers = signals::ref_new(0)
+  let reveal_done = signals::ref_new(0)
+  let ctx = ChatTrayContext::{
+    model: m,
+    above_alpha: fn() { above_alpha_sig.get() },
+    above_blur: fn() { 0.0 },
+    above_points: fn() { above_alpha_sig.get() > 0.5 },
+    unfolded: fn() { unfolded_sig.get() },
+    on_composer_height: fn(h : Double) { composer_hs.push(h) },
+    on_send: fn() { on_send_n.v = on_send_n.v + 1 },
+    open: fn() { open_sig.get() },
+    end_rev: fn() { end_rev_sig.get() },
+    to_main: fn() { to_main_n.v = to_main_n.v + 1 },
+    reveal: reveal_sig,
+    voice_on: fn() { voice_on_sig.get() },
+    cancel_dictation: fn() { cancel_dict_sig.get() },
+    chip: fn(th : String, s : comma_app_state::ChatSuggestion) { chip_calls.push((th, s.id)) },
+    reveal_takers,
+    reveal_done,
+    key_down: fn() { key_down_n.v = key_down_n.v + 1 },
+    layer,
+  }
+  let spy = SeamSpy::{
+    to_main_n,
+    key_down_n,
+    on_send_n,
+    chip_calls,
+    composer_hs,
+    open_sig,
+    end_rev_sig,
+    voice_on_sig,
+    cancel_dict_sig,
+    above_alpha_sig,
+    unfolded_sig,
+    reveal_sig,
+    reveal_takers,
+    reveal_done,
+  }
+  (ctx, spy)
+}
+
+fn seam_model(
+  chat~ : Array[comma_app_state::Message] = [],
+  tasks~ : Array[comma_app_state::TaskItem] = comma_app_state::fixture_tasks(),
+  route~ : comma_app_state::Route = comma_app_state::Route::Home,
+) -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(
+    route~,
+    tasks~,
+    chat~,
+    threads=comma_app_state::fixture_threads(),
+    platform=comma_app_state::Platform::MacOS,
+  )
+}
+
+fn seam_assert_zero_alloc(name : String, f : () -> Unit) -> Unit {
+  let n0 = signals::live_node_count()
+  let l0 = signals::live_link_count()
+  f()
+  let n1 = signals::live_node_count()
+  let l1 = signals::live_link_count()
+  debug_assert(n1 == n0, name + ": live_node_count changed " + n0.to_string() + " -> " + n1.to_string())
+  debug_assert(l1 == l0, name + ": live_link_count changed " + l0.to_string() + " -> " + l1.to_string())
+}
+
+fn seam_has_words(t : ui::Tester, needle : String) -> Bool {
+  for d in t.drawn() {
+    if d.words.contains(needle) && d.alpha > 0.05 {
+      return true
+    }
+  }
+  false
+}
+
+fn seam_find_words_y(t : ui::Tester, needle : String, why : String) -> Double {
+  for d in t.drawn() {
+    if d.words.contains(needle) && d.alpha > 0.05 && d.w > 0.0 && d.h > 0.0 {
+      return d.y
+    }
+  }
+  debug_assert(false, "seam_find_words_y missing (" + why + "): " + needle)
+  -1.0
+}
+
+fn seam_find_words_rect(t : ui::Tester, needle : String, why : String) -> (Double, Double, Double, Double) {
+  for d in t.drawn() {
+    if d.words.contains(needle) && d.alpha > 0.05 && d.w > 0.0 && d.h > 0.0 {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(false, "seam_find_words_rect missing (" + why + "): " + needle)
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn seam_tap_words(t : ui::Tester, needle : String, why : String) -> Unit {
+  for d in t.drawn() {
+    if d.words.contains(needle) && d.alpha > 0.5 && d.w > 0.0 && d.h > 0.0 {
+      t.tap(d.x + d.w / 2.0, d.y + d.h / 2.0)
+      t.run_for(300.0)
+      return
+    }
+  }
+  debug_assert(false, "seam_tap_words missing (" + why + "): " + needle)
+}
+
+fn seam_hover_words(t : ui::Tester, needle : String, why : String, ms~ : Double = 300.0) -> Unit {
+  for d in t.drawn() {
+    if d.words.contains(needle) && d.alpha > 0.05 && d.w > 0.0 && d.h > 0.0 {
+      t.move_to(d.x + d.w * 0.5, d.y + d.h * 0.5)
+      t.run_for(ms)
+      return
+    }
+  }
+  debug_assert(false, "seam_hover_words missing (" + why + "): " + needle)
+}
+
+fn seam_tap_button(t : ui::Tester, label : String, why : String) -> Unit {
+  match t.query(view::Role::Button, label~) {
+    Some(n) => {
+      t.tap(n.rect.0 + n.rect.2 / 2.0, n.rect.1 + n.rect.3 / 2.0)
+      t.run_for(300.0)
+    }
+    None => debug_assert(false, "seam_tap_button missing (" + why + "): " + label)
+  }
+}
+
+fn seam_hover_button(t : ui::Tester, label : String, why : String, ms~ : Double = 500.0) -> Unit {
+  match t.query(view::Role::Button, label~) {
+    Some(n) => {
+      t.move_to(n.rect.0 + n.rect.2 * 0.5, n.rect.1 + n.rect.3 * 0.5)
+      t.run_for(ms)
+    }
+    None => debug_assert(false, "seam_hover_button missing (" + why + "): " + label)
+  }
+}
+
+fn seam_saw_ground(root : view::View, ground : Int64) -> Bool {
+  let mut saw = false
+  root.tree.each_drawn(fn(c, _x, _y, a) {
+    if c.ground == ground && a > 0.5 { saw = true }
+  })
+  saw
+}
+
+fn seam_saw_tint(root : view::View, tint : Int64) -> Bool {
+  let mut saw = false
+  root.tree.each_drawn(fn(c, _x, _y, a) {
+    if c.tint == tint && a > 0.5 { saw = true }
+  })
+  saw
+}
+
+fn seam_saw_ink(root : view::View, ink : Int64) -> Bool {
+  let mut saw = false
+  root.tree.each_drawn(fn(c, _x, _y, a) {
+    if c.ink == ink && a > 0.5 { saw = true }
+  })
+  saw
+}
+
+fn seam_saw_shadow(t : ui::Tester, color : Int64) -> Bool {
+  for s in t.drawn_shadows() {
+    if s.6 == color { return true }
+  }
+  false
+}
+
+fn seam_count_visible_tails(root : view::View) -> Int {
+  let mut n = 0
+  root.tree.each_drawn(fn(c, _x, _y, a) {
+    if c.shapes.length() > 0 && a > 0.5 && c.w > 0.0 && c.h > 0.0 && c.w <= 20.0 && c.h <= 20.0 {
+      n = n + 1
+    }
+  })
+  n
+}
+
+fn seam_node_descendants(n : view::View) -> Int {
+  let ks = n.kids()
+  let mut sum = ks.length()
+  for k in ks {
+    sum = sum + seam_node_descendants(k)
+  }
+  sum
+}
+
+fn seam_layer_children(l : comma_ui::Layer) -> Int {
+  seam_node_descendants(l.node())
+}
+
+fn seam_tiny_png() -> Bytes {
+  pixels::png(2, 2, FixedArray::make(16, b'\xFF'))
+}
+
+// ============================================================================
+// (a) Non-panel identity & no-live-node/link-behind tests for every unconditionally-called seam function
+// ============================================================================
+
+test "tray_seam (a): non-panel unconditional seam functions preserve identity and leave no live node or link behind" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_tray_chat_on(false)
+  let m = seam_model()
+  let kd_hits = signals::ref_new(0)
+  let off_kd = m.on_key_down(fn() { kd_hits.v = kd_hits.v + 1 })
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let lyr = comma_ui::Layer::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root_ref.v = Some(root)
+    comma_ui::layer_node(root, lyr)
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(50.0)
+  let v = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); return } }
+  let lyr_opt : Option[comma_ui::Layer] = Some(lyr)
+  let ground_fn = fn() -> Int64 { 0x112233FFL }
+  let inks_fn = fn() -> (Int64, Int64, Int64) { (0x1L, 0x2L, 0x3L) }
+  let act_fn = fn() -> Unit { () }
+  let act1_fn = fn(_s : String) -> Unit { () }
+  let foi : Option[FileOpenIn] = Some(FileOpenIn::{ m, layer: lyr, key: "k", name: "a.txt" })
+  let shown_sig : signals::Signal[SlotLine] = signals::signal(SlotLine::SlotNone)
+  let sug = comma_app_state::ChatSuggestion::{ id: "s1", label: "Go", prompt: "Go" }
+  let card = AttentionCard::{ id: "c1", message: "m1", title: "Q", kind: "question", expires_at: None, priority: 0, in_folded_thread: false, dismissible: false, question_id: "" }
+  let field = ui::Field::new()
+
+  seam_assert_zero_alloc("in_tray_chat", fn() {
+    debug_assert(!in_tray_chat(v), "in_tray_chat must be false outside panel")
+  })
+  seam_assert_zero_alloc("tray_film_bubble", fn() { tray_film_bubble(v) })
+  seam_assert_zero_alloc("tray_tail", fn() {
+    let out = tray_tail(v, ground_fn)
+    debug_assert(physical_equal(out, ground_fn), "tray_tail must return input closure")
+  })
+  seam_assert_zero_alloc("tray_forward_held", fn() {
+    debug_assert(!tray_forward_held(v, m), "tray_forward_held must be false")
+  })
+  seam_assert_zero_alloc("shown_in_main_window", fn() { shown_in_main_window(v) })
+  seam_assert_zero_alloc("tray_layer", fn() {
+    for u in [TrayLayerUse::Tip, TrayLayerUse::Hover, TrayLayerUse::Viewer, TrayLayerUse::Video] {
+      let out = tray_layer(v, lyr_opt, u)
+      debug_assert(physical_equal(out, lyr_opt), "tray_layer must return told Option")
+    }
+  })
+  seam_assert_zero_alloc("tray_chip_row", fn() { tray_chip_row(v) })
+  seam_assert_zero_alloc("tray_chip_act", fn() {
+    let out = tray_chip_act(v, "home", sug, act_fn)
+    debug_assert(physical_equal(out, act_fn), "tray_chip_act must return input closure")
+  })
+  seam_assert_zero_alloc("tray_mention_route", fn() {
+    match tray_mention_route(v) {
+      Some(inner) => debug_assert(physical_equal(inner, v), "tray_mention_route inner must be parent")
+      None => debug_assert(false, "tray_mention_route must be Some(parent)")
+    }
+  })
+  seam_assert_zero_alloc("tray_proposals_pad", fn() {
+    let out = tray_proposals_pad(v, 2)
+    debug_assert(physical_equal(out, v), "tray_proposals_pad must return input view")
+  })
+  seam_assert_zero_alloc("tray_open_in", fn() {
+    let out = tray_open_in(v, foi)
+    debug_assert(physical_equal(out, foi), "tray_open_in must return input Option")
+  })
+  seam_assert_zero_alloc("tray_then_main", fn() {
+    let out = tray_then_main(v, act_fn)
+    debug_assert(physical_equal(out, act_fn), "tray_then_main must return input closure")
+  })
+  seam_assert_zero_alloc("tray_then_main1", fn() {
+    let out = tray_then_main1(v, act1_fn)
+    debug_assert(physical_equal(out, act1_fn), "tray_then_main1 must return input closure")
+  })
+  seam_assert_zero_alloc("tray_compared", fn() {
+    debug_assert(!tray_compared(v, []), "tray_compared must be false")
+  })
+  seam_assert_zero_alloc("tray_viewer_off", fn() {
+    debug_assert(!tray_viewer_off(v), "tray_viewer_off must be false")
+  })
+  seam_assert_zero_alloc("tray_slot_room", fn() {
+    let out = tray_slot_room(v, shown_sig)
+    debug_assert(physical_equal(out, v), "tray_slot_room must return parent")
+  })
+  seam_assert_zero_alloc("tray_film_ground", fn() { tray_film_ground(v, ground_fn) })
+  seam_assert_zero_alloc("tray_key_down", fn() {
+    tray_key_down(None, m)
+    debug_assert(kd_hits.v == 1, "tray_key_down(None) must call m.key_went_down")
+  })
+  seam_assert_zero_alloc("tray_voice_ok", fn() { debug_assert(tray_voice_ok(None), "tray_voice_ok must be true") })
+  seam_assert_zero_alloc("tray_voice_now", fn() { debug_assert(tray_voice_now(None), "tray_voice_now must be true") })
+  seam_assert_zero_alloc("tray_mic_slot", fn() { debug_assert(tray_mic_slot(None) == 1, "tray_mic_slot must be 1") })
+  seam_assert_zero_alloc("tray_ink", fn() {
+    for k in [TrayInk::MicBesideGround, TrayInk::MicBesideHover, TrayInk::MicBesideInk, TrayInk::MicMainGround, TrayInk::MicMainHover, TrayInk::MicMainInk] {
+      let out = tray_ink(v, ground_fn, k)
+      debug_assert(physical_equal(out, ground_fn), "tray_ink must return input closure")
+    }
+  })
+  seam_assert_zero_alloc("tray_inks", fn() {
+    let out = tray_inks(v, inks_fn)
+    debug_assert(physical_equal(out, inks_fn), "tray_inks must return input closure")
+  })
+  seam_assert_zero_alloc("tray_composer_zone", fn() {
+    debug_assert(!tray_composer_zone(v, field, fn(_s : String) { () }, fn(_x : view::View) { () }, Some(m)), "tray_composer_zone must be false")
+  })
+  seam_assert_zero_alloc("tray_dock_show", fn() {
+    let out = tray_dock_show(v, act1_fn)
+    debug_assert(physical_equal(out, act1_fn), "tray_dock_show must return input closure")
+  })
+  seam_assert_zero_alloc("tray_dock_card", fn() {
+    debug_assert(!tray_dock_card(v, m, card), "tray_dock_card must be false")
+  })
+  seam_assert_zero_alloc("tray_home_claims", fn() {
+    tray_home_claims(v, m, true, [])
+  })
+  off_kd()
+}
+
+// ============================================================================
+// (b) Real-entry-point tests covering all 88 non-let mutants + Step 2 seam scenarios
+// ============================================================================
+
+// m004: agent_bubble tray_film_bubble (ground + ring shadow + unmount cleanup)
+test "tray_seam (b): agent_bubble tray_film_bubble rebinds ground and ring shadow on chat_on_glass flip" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = seam_model()
+  let (ctx, _spy) = seam_make_ctx(m)
+  let on_glass = signals::signal(false)
+  let mounted = signals::signal(false)
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root_ref.v = Some(root)
+    chat_tray.provide_is(root, Some(ctx))
+    chat_on_glass.provide(root, view::Live::By(fn() { on_glass.get() }))
+    root.show(fn() { mounted.get() }, fn(slot : view::View) {
+      let _ = agent_bubble(slot, fn(inner : view::View) {
+        let _ = words_node(inner, fn() { "hello" }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+      })
+    })
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  let n0 = signals::live_node_count()
+  mounted.set(true)
+  t.run_for(100.0)
+  let root = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); return } }
+  let solid = comma_ui::colors().markdown_bg_message
+  let film = glass_film_tile(true, false, solid)
+  let ring = glass_film_ring(false).color
+  debug_assert(seam_saw_ground(root, solid), "m004 agent_bubble off glass must draw solid ground")
+  debug_assert(!seam_saw_shadow(t, ring), "m004 agent_bubble off glass must not draw ring shadow")
+  on_glass.set(true)
+  t.run_for(100.0)
+  debug_assert(seam_saw_ground(root, film), "m004 agent_bubble on glass must rebind to film tile")
+  debug_assert(seam_saw_shadow(t, ring), "m004 agent_bubble on glass must draw glass_film_ring shadow")
+  mounted.set(false)
+  t.run_for(100.0)
+  let n1 = signals::live_node_count()
+  debug_assert(n1 == n0, "m004 agent_bubble unmount must return to pre-mount baseline n0: " + n0.to_string() + " vs " + n1.to_string())
+}
+
+// m005, m006, m010, m011, m037: bubble_tail_node 5 sites in user_bubble_impl, message_node (md + static), recycled user row
+test "tray_seam (b): bubble_tail_node 5 sites in chat.pion hide tail on glass" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+
+  // Site 1 (m006): user_bubble_impl tail_by=None, tail=true (direct message_node with Part::Said)
+  {
+    let m = seam_model()
+    let (ctx, _spy) = seam_make_ctx(m)
+    let on_glass = signals::signal(false)
+    let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let msg_u = comma_app_state::Message::{ id: "m-u6", from: "", at_ms: now, parts: [comma_app_state::Part::Said("Direct user tail")] }
+    let t = ui::Tester::tree(fn(root : view::View) {
+      root_ref.v = Some(root)
+      chat_tray.provide_is(root, Some(ctx))
+      chat_on_glass.provide(root, view::Live::By(fn() { on_glass.get() }))
+      let _ = message_node(root, msg_u, m.tasks.untracked(), model=m, tail=true)
+    }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(100.0)
+    let root = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); return } }
+    let c0 = seam_count_visible_tails(root)
+    debug_assert(c0 > 0, "m006 user_bubble_impl tail_by=None must draw tail off glass, got " + c0.to_string())
+    on_glass.set(true)
+    t.run_for(100.0)
+    let c1 = seam_count_visible_tails(root)
+    debug_assert(c1 < c0, "m006 user_bubble_impl tail_by=None tray_tail must hide tail on glass: " + c0.to_string() + " -> " + c1.to_string())
+  }
+
+  // Site 2 (m005): user_bubble_impl tail_by=Some (non-recycled user message in thread_scroller: Quote + Said)
+  {
+    let msg_u5 = comma_app_state::Message::{
+      id: "m-u5", from: "", at_ms: now,
+      parts: [comma_app_state::Part::Quote("Quoted"), comma_app_state::Part::Said("User tail_by")],
+    }
+    let m = seam_model(chat=[msg_u5])
+    let (ctx, _spy) = seam_make_ctx(m)
+    let on_glass = signals::signal(false)
+    let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      root_ref.v = Some(root)
+      chat_tray.provide_is(root, Some(ctx))
+      chat_on_glass.provide(root, view::Live::By(fn() { on_glass.get() }))
+      let _ = root.fill()
+      let _ = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="t-recycled", follows=true)
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(150.0)
+    let root = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); return } }
+    let c0 = seam_count_visible_tails(root)
+    debug_assert(c0 > 0, "m005 user_bubble_impl tail_by=Some must draw tail off glass, got " + c0.to_string())
+    on_glass.set(true)
+    t.run_for(150.0)
+    let c1 = seam_count_visible_tails(root)
+    debug_assert(c1 < c0, "m005 user_bubble_impl tail_by=Some tray_tail must hide tail on glass: " + c0.to_string() + " -> " + c1.to_string())
+  }
+
+  // Site 3 (m010): message_node streaming md=Some tray_tail (assistant streaming Markdown in thread_scroller)
+  {
+    let msg_a10 = comma_app_state::Message::{
+      id: "m-a10", from: "Comma", at_ms: now,
+      parts: [comma_app_state::Part::Markdown("Streaming reply prose")],
+    }
+    let m = seam_model(chat=[msg_a10])
+    more_fed(m, comma_app_state::MoreFeed::ChatLive([
+      comma_app_state::ChatLive::{
+        thread: "home",
+        status: None,
+        activity: None,
+        older: false,
+        older_cursor: "",
+        reply: comma_app_state::ReplyWait::Awaited,
+      },
+    ]))
+    let (ctx, _spy) = seam_make_ctx(m)
+    let on_glass = signals::signal(false)
+    let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      root_ref.v = Some(root)
+      chat_tray.provide_is(root, Some(ctx))
+      chat_on_glass.provide(root, view::Live::By(fn() { on_glass.get() }))
+      let _ = root.fill()
+      let _ = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="t-recycled", follows=true)
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(150.0)
+    let root = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); return } }
+    let c0 = seam_count_visible_tails(root)
+    debug_assert(c0 > 0, "m010 message_node md=Some must draw tail off glass, got " + c0.to_string())
+    on_glass.set(true)
+    t.run_for(150.0)
+    let c1 = seam_count_visible_tails(root)
+    debug_assert(c1 < c0, "m010 message_node md=Some tray_tail must hide tail on glass: " + c0.to_string() + " -> " + c1.to_string())
+  }
+
+  // Site 4 (m011): message_node static_items=Some tray_tail (direct message_node with static Part::Markdown)
+  {
+    let msg_a11 = comma_app_state::Message::{
+      id: "m-a11", from: "Comma", at_ms: now,
+      parts: [comma_app_state::Part::Markdown("Static reply prose")],
+    }
+    let m = seam_model()
+    let (ctx, _spy) = seam_make_ctx(m)
+    let on_glass = signals::signal(false)
+    let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      root_ref.v = Some(root)
+      chat_tray.provide_is(root, Some(ctx))
+      chat_on_glass.provide(root, view::Live::By(fn() { on_glass.get() }))
+      let _ = message_node(root, msg_a11, m.tasks.untracked(), model=m, tail=true)
+    }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(100.0)
+    let root = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); return } }
+    let c0 = seam_count_visible_tails(root)
+    debug_assert(c0 > 0, "m011 message_node static_items must draw tail off glass, got " + c0.to_string())
+    on_glass.set(true)
+    t.run_for(100.0)
+    let c1 = seam_count_visible_tails(root)
+    debug_assert(c1 < c0, "m011 message_node static_items tray_tail must hide tail on glass: " + c0.to_string() + " -> " + c1.to_string())
+  }
+
+  // Site 5 (m037): thread_scroller recycled user row tray_tail (middle row idx=1, thread!="home", has_tail=true)
+  {
+    let msg_a0 = comma_app_state::Message::{
+      id: "m-u37-0", from: "Comma", at_ms: now,
+      parts: [comma_app_state::Part::Markdown("First assistant")],
+    }
+    let msg_u37 = comma_app_state::Message::{
+      id: "m-u37-1", from: "", at_ms: now + 1000L,
+      parts: [comma_app_state::Part::Said("Recycled short user")],
+    }
+    let msg_a2 = comma_app_state::Message::{
+      id: "m-u37-2", from: "Comma", at_ms: now + 2000L,
+      parts: [comma_app_state::Part::Markdown("Third assistant")],
+    }
+    let m = seam_model(chat=[msg_a0, msg_u37, msg_a2])
+    let (ctx, _spy) = seam_make_ctx(m)
+    let on_glass = signals::signal(false)
+    let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      root_ref.v = Some(root)
+      chat_tray.provide_is(root, Some(ctx))
+      chat_on_glass.provide(root, view::Live::By(fn() { on_glass.get() }))
+      let _ = root.fill()
+      let _ = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="t-recycled", follows=true)
+    }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(150.0)
+    let root = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); return } }
+    let c0 = seam_count_visible_tails(root)
+    debug_assert(c0 >= 3, "m037 recycled user row + 2 assistant rows must draw >=3 tails off glass, got " + c0.to_string())
+    on_glass.set(true)
+    t.run_for(150.0)
+    let c1 = seam_count_visible_tails(root)
+    debug_assert(c1 == 0, "m037 recycled user row tray_tail must hide all tails on glass (0 visible): " + c0.to_string() + " -> " + c1.to_string())
+  }
+}
+
+// m078, m079, m080, m081, m082: activity_slot (tray_slot_room, tray_tail, tray_film_ground, tray_then_main, Hover layer None & Some)
+test "tray_seam (b): activity_slot tray_slot_room, tray_tail, tray_film_ground, tray_then_main, and Hover layer" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let now = comma_app_state::fixture_now_ms
+  let make_m = fn() {
+    let m = seam_model(chat=[
+      comma_app_state::Message::{ id: "m-t1", from: "Comma", at_ms: now, parts: [comma_app_state::Part::TaskCard("t-q4")] },
+    ])
+    more_fed(m, comma_app_state::MoreFeed::ChatLive([
+      comma_app_state::ChatLive::{
+        thread: "home",
+        status: Some(comma_app_state::ParticipantStatusFeed::{
+          thread: "home",
+          participant_id: "p-router",
+          profile_id: "",
+          credits: true,
+          exhaustion_scope: "",
+          state: "active",
+          actor_role: "router",
+          working: ["t-q4"],
+          waiting: false,
+          wait_tool: "",
+          wait_started_ms: 0L,
+          tool_name: "",
+          tool_target: "",
+          tool_goal: "",
+          loop_wake: false,
+          working_provider: "",
+          issue: "",
+          trigger: "",
+          source: "",
+          profile_name: "",
+          reset_at_ms: 0L,
+          updated_ms: 0L,
+        }),
+        activity: None,
+        older: false,
+        older_cursor: "",
+        reply: comma_app_state::ReplyWait::NotAwaited,
+      },
+    ]))
+    m
+  }
+
+  // Control: non-tray activity_slot y position (no space_md top pad from tray_slot_room)
+  let m_ctrl = make_m()
+  let t_ctrl = ui::Tester::tree(fn(root : view::View) {
+    let sc = view::Scroll::new()
+    activity_slot(root, m_ctrl, "home", fn() { m_ctrl.chat.get() }, sc)
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t_ctrl.set_a11y(true)
+  t_ctrl.run_for(400.0)
+  let ctrl_btns = t_ctrl.all(view::Role::Button)
+  debug_assert(ctrl_btns.length() > 0, "activity_slot control must have linked bubble button")
+  let ctrl_y = ctrl_btns[0].rect.1
+
+  // Tray with Hover=None first (assert m078 pad, m079 tail, m080 film+shadow, m081 link->to_main, m082 Hover=None)
+  let m = make_m()
+  let fl = comma_ui::Layer::new()
+  let (ctx, spy) = seam_make_ctx(m, layer=fn(_u : TrayLayerUse) { None })
+  let on_glass = signals::signal(false)
+  let mounted = signals::signal(false)
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root_ref.v = Some(root)
+    comma_ui::layer_node(root, fl)
+    set_chat_layer(fl)
+    let _ = root.box(fn(panel : view::View) {
+      chat_tray.provide_is(panel, Some(ctx))
+      chat_on_glass.provide(panel, view::Live::By(fn() { on_glass.get() }))
+      panel.show(fn() { mounted.get() }, fn(slot : view::View) {
+        let sc = view::Scroll::new()
+        activity_slot(slot, m, "home", fn() { m.chat.get() }, sc)
+      })
+    })
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(100.0)
+  let n0 = signals::live_node_count()
+  mounted.set(true)
+  t.run_for(400.0)
+  let root = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); return } }
+  let btns = t.all(view::Role::Button)
+  debug_assert(btns.length() > 0, "activity_slot linked bubble must be a button")
+  let tray_y = btns[0].rect.1
+  debug_assert(tray_y >= ctrl_y + comma_tokens::space_md - 1.0, "m078 activity_slot tray_slot_room must add space_md top pad: tray_y=" + tray_y.to_string() + " ctrl_y=" + ctrl_y.to_string())
+
+  // m079: tail visible off glass, hidden on glass
+  let tails0 = seam_count_visible_tails(root)
+  debug_assert(tails0 > 0, "m079 activity_slot must draw tail off glass")
+  on_glass.set(true)
+  t.run_for(200.0)
+  let tails1 = seam_count_visible_tails(root)
+  debug_assert(tails1 < tails0, "m079 activity_slot tray_tail must hide tail on glass: " + tails0.to_string() + " -> " + tails1.to_string())
+
+  // m080: film ground + ring shadow + pre-mount n0 leak check (before hover/tap side-effects on model)
+  let expected_film = glass_film_tile(true, false, comma_ui::colors().markdown_bg_message)
+  let ring = glass_film_ring(false).color
+  debug_assert(seam_saw_ground(root, expected_film), "m080 activity_slot tray_film_ground must rebind ground to film tile")
+  debug_assert(seam_saw_shadow(t, ring), "m080 activity_slot tray_film_ground must draw glass_film_ring shadow")
+  mounted.set(false)
+  t.run_for(200.0)
+  let n1 = signals::live_node_count()
+  debug_assert(n1 == n0, "m080 activity_slot unmount must return to pre-mount baseline n0: " + n0.to_string() + " vs " + n1.to_string())
+  mounted.set(true)
+  t.run_for(400.0)
+  let btns_r = t.all(view::Role::Button)
+  debug_assert(btns_r.length() > 0, "activity_slot remounted linked bubble must be a button")
+
+  // m082 Hover=None: hovering linked bubble must NOT mount hover card into foreign layer
+  let fl_n0 = seam_layer_children(fl)
+  t.move_to(btns_r[0].rect.0 + btns_r[0].rect.2 * 0.5, btns_r[0].rect.1 + btns_r[0].rect.3 * 0.5)
+  t.run_for(500.0)
+  debug_assert(seam_layer_children(fl) == fl_n0, "m082 activity_slot tray_layer(Hover)=None must not mount into foreign layer")
+
+  // m081: clicking linked activity bubble calls tray_then_main -> to_main=1
+  t.tap(btns_r[0].rect.0 + btns_r[0].rect.2 / 2.0, btns_r[0].rect.1 + btns_r[0].rect.3 / 2.0)
+  t.run_for(200.0)
+  debug_assert(spy.to_main_n.v == 1, "m081 activity_slot link in tray must call to_main=1, got " + spy.to_main_n.v.to_string())
+  chat_layer_ref.v = None
+
+  // m082 Hover=Some(pl): hovering mounts into panel layer, not foreign layer
+  let m2 = make_m()
+  let fl2 = comma_ui::Layer::new()
+  let pl2 = comma_ui::Layer::new()
+  let (ctx2, _spy2) = seam_make_ctx(m2, layer=fn(u : TrayLayerUse) { match u { TrayLayerUse::Hover => Some(pl2); _ => None } })
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, fl2)
+    set_chat_layer(fl2)
+    let _ = root.box(fn(panel : view::View) {
+      comma_ui::layer_node(panel, pl2)
+      chat_tray.provide_is(panel, Some(ctx2))
+      let sc = view::Scroll::new()
+      activity_slot(panel, m2, "home", fn() { m2.chat.get() }, sc)
+    })
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t2.set_a11y(true)
+  t2.run_for(400.0)
+  let fl2_n0 = seam_layer_children(fl2)
+  let pl2_n0 = seam_layer_children(pl2)
+  let btns2 = t2.all(view::Role::Button)
+  debug_assert(btns2.length() > 0, "m082 Hover=Some activity_slot button must exist")
+  t2.move_to(btns2[0].rect.0 + btns2[0].rect.2 * 0.5, btns2[0].rect.1 + btns2[0].rect.3 * 0.5)
+  t2.run_for(500.0)
+  debug_assert(seam_layer_children(fl2) == fl2_n0, "m082 activity_slot Hover=Some must not mount into foreign layer")
+  debug_assert(seam_layer_children(pl2) > pl2_n0, "m082 activity_slot Hover=Some must mount focus card into panel layer")
+  chat_layer_ref.v = None
+  ui::set_pointing(None)
+}
+
+// m049: compact_composer tray_composer_face
+test "tray_seam (b): compact_composer tray_composer_face rebinds on chat_on_glass flip and cleans up" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = seam_model()
+  let (ctx, _spy) = seam_make_ctx(m)
+  let on_glass = signals::signal(false)
+  let mounted = signals::signal(false)
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root_ref.v = Some(root)
+    chat_tray.provide_is(root, Some(ctx))
+    chat_on_glass.provide(root, view::Live::By(fn() { on_glass.get() }))
+    root.show(fn() { mounted.get() }, fn(slot : view::View) {
+      let field = ui::Field::new()
+      let _ = compact_composer(slot, field, fn(_s : String) { () }, keeps_draft=false, dictates=m)
+    })
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  let n0 = signals::live_node_count()
+  mounted.set(true)
+  t.run_for(100.0)
+  let root = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); return } }
+  let solid = comma_ui::colors().ai_input_panel_bg_input
+  debug_assert(seam_saw_ground(root, solid), "m049 compact_composer off glass must draw solid ground")
+  on_glass.set(true)
+  t.run_for(100.0)
+  debug_assert(!seam_saw_ground(root, solid), "m049 compact_composer on glass must rebind away from solid ground")
+  mounted.set(false)
+  t.run_for(100.0)
+  let n1 = signals::live_node_count()
+  debug_assert(n1 == n0, "m049 compact_composer unmount must return to pre-mount baseline n0: " + n0.to_string() + " vs " + n1.to_string())
+}
+
+// m008, m009, m012: message_node multi-taskcard (with non-tray control!), Card + TaskCard doorway, MacAppItem doorways
+test "tray_seam (b): message_node multi-taskcard control, TaskCard/Card doorways, and MacAppItem doorways" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let cal = comma_app_state::MacAppItemCard::{
+    id: "mac:1", app: "calendar", item_id: "ev-1", title: "Mac Event One",
+    start: "2026-12-27T10:00:00Z", end: "2026-12-27T10:30:00Z", all_day: false,
+    calendar: "Work", color: "#3b82f6", location: "Room A",
+    due: "", completed: false, list: "", folder: "", detail: "", address: "",
+    latitude: None, longitude: None, category: "",
+  }
+  let msg_row = comma_app_state::Message::{
+    id: "m-cards",
+    from: "Comma",
+    at_ms: now,
+    parts: [
+      comma_app_state::Part::TaskCard("t-smoke"),
+      comma_app_state::Part::TaskCard("t-q4"),
+      comma_app_state::Part::TaskCard("t-deploy"),
+      htr_question("q-1", "Approve release?"),
+      comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(cal)),
+    ],
+  }
+  // Control: non-tray message_node MUST render compact task list (proves m008 suppression is real)
+  let m_ctrl = seam_model(chat=[msg_row])
+  let t_ctrl = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = message_node(root, msg_row, m_ctrl.tasks.untracked(), model=m_ctrl)
+  }, w=400.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t_ctrl.set_a11y(true)
+  t_ctrl.run_for(200.0)
+  debug_assert(t_ctrl.query(view::Role::List, label=msg("tasks_title")) is Some(_), "m008 control: non-tray message_node must render compact task list")
+
+  // Tray
+  let m = seam_model(chat=[msg_row])
+  let (ctx, spy) = seam_make_ctx(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    let _ = message_node(root, msg_row, m.tasks.untracked(), model=m)
+  }, w=400.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::List, label=msg("tasks_title")) is None, "m008 message_node in tray must skip compact task list")
+  debug_assert(t.query(view::Role::Button, label="整理 Q4 季度报告") is Some(_), "m009 TaskCard doorway button must exist")
+  debug_assert(t.query(view::Role::Button, label="Approve release?") is Some(_), "m009 Card doorway button must exist")
+  debug_assert(t.query(view::Role::Button, label="Mac Event One") is Some(_), "m012 MacAppItem doorway button must exist")
+  seam_tap_button(t, "整理 Q4 季度报告", "m009_task_doorway")
+  debug_assert(spy.to_main_n.v == 1, "m009 task doorway click must call to_main=1, got " + spy.to_main_n.v.to_string())
+  seam_tap_button(t, "Approve release?", "m009_card_doorway")
+  debug_assert(spy.to_main_n.v == 2, "m009 card doorway click must call to_main=2, got " + spy.to_main_n.v.to_string())
+  seam_tap_button(t, "Mac Event One", "m012_mac_doorway")
+  debug_assert(spy.to_main_n.v == 3, "m012 mac doorway click must call to_main=3, got " + spy.to_main_n.v.to_string())
+}
+
+// m013, m014: message_actions forward tray_forward_held (idle vs in-flight) and shown_in_main_window
+test "tray_seam (b): message_actions forward tray_forward_held (idle + in-flight) and shown_in_main_window" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  send_to_key.set("")
+  let now = comma_app_state::fixture_now_ms
+  let msg_row = comma_app_state::Message::{ id: "m-fwd", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("Forward me")] }
+  let m = seam_model(chat=[msg_row])
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], "ws-own")))
+  let (ctx, spy) = seam_make_ctx(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    let _ = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="home", follows=true)
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+  seam_hover_words(t, "Forward me", "m014_hover_msg", ms=200.0)
+
+  // m014: idle forward opens send_to and calls shown_in_main_window -> to_main=1
+  seam_tap_button(t, msg("chat_forward_collaboration"), "m014_forward_idle")
+  debug_assert(spy.to_main_n.v == 1, "m014 forward idle must call to_main=1, got " + spy.to_main_n.v.to_string())
+  debug_assert(send_to_open.get(), "m014 forward idle must open send_to")
+
+  // m013: in-flight forward (send_to_key + change_of=="sending") returns early via tray_forward_held without reopening send_to
+  send_to_open.set(false)
+  send_to_key.set("k-inflight")
+  m.more.changes.set([("k-inflight", "sending")])
+  seam_hover_words(t, "Forward me", "m013_hover_msg", ms=200.0)
+  seam_tap_button(t, msg("chat_forward_collaboration"), "m013_forward_inflight")
+  debug_assert(spy.to_main_n.v == 2, "m013 forward in-flight must call to_main=2, got " + spy.to_main_n.v.to_string())
+  debug_assert(!send_to_open.get(), "m013 tray_forward_held must return early without calling open_send_to")
+  send_to_key.set("")
+  m.more.changes.set([])
+  ui::set_pointing(None)
+}
+
+// m015, m016: message_actions copy_btn and fwd tooltips use tray_layer Tip (None vs Some)
+test "tray_seam (b): message_actions copy+forward tooltips use tray_layer Tip (None vs Some)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let now = comma_app_state::fixture_now_ms
+  let msg_row = comma_app_state::Message::{ id: "m-tip", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("Tip test")] }
+  let make_m = fn() {
+    let m = seam_model(chat=[msg_row])
+    let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+      comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+      comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+    ], "ws-own")))
+    m
+  }
+
+  // Tip=None: hovering copy_btn (m015) and fwd (m016) must NOT mount into foreign layer
+  let m1 = make_m()
+  let fl = comma_ui::Layer::new()
+  let (ctx_none, _s1) = seam_make_ctx(m1, layer=fn(_u : TrayLayerUse) { None })
+  let t1 = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, fl)
+    set_chat_layer(fl)
+    let _ = root.box(fn(panel : view::View) {
+      let _ = panel.fill()
+      chat_tray.provide_is(panel, Some(ctx_none))
+      let _ = thread_scroller(panel, fn() { m1.chat.get() }, m1.tasks.untracked(), model=m1, thread="home", follows=true)
+    })
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t1.set_a11y(true)
+  t1.run_for(200.0)
+  let fl_n0 = seam_layer_children(fl)
+  seam_hover_words(t1, "Tip test", "m015_none_row", ms=200.0)
+  seam_hover_button(t1, msg("chat_copy_reply"), "m015_copy_none", ms=500.0)
+  debug_assert(seam_layer_children(fl) == fl_n0, "m015 copy_btn tray_layer(Tip)=None must not mount tooltip into foreign layer")
+  seam_hover_button(t1, msg("chat_forward_collaboration"), "m016_fwd_none", ms=500.0)
+  debug_assert(seam_layer_children(fl) == fl_n0, "m016 fwd tray_layer(Tip)=None must not mount tooltip into foreign layer")
+  chat_layer_ref.v = None
+
+  // Tip=Some(pl): hovering copy_btn (m015) and fwd (m016) mounts into pl, NOT fl2
+  let m2 = make_m()
+  let fl2 = comma_ui::Layer::new()
+  let pl = comma_ui::Layer::new()
+  let (ctx_some, _s2) = seam_make_ctx(m2, layer=fn(u : TrayLayerUse) {
+    match u { TrayLayerUse::Tip => Some(pl); _ => None }
+  })
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, fl2)
+    set_chat_layer(fl2)
+    let _ = root.box(fn(panel : view::View) {
+      let _ = panel.fill()
+      comma_ui::layer_node(panel, pl)
+      chat_tray.provide_is(panel, Some(ctx_some))
+      let _ = thread_scroller(panel, fn() { m2.chat.get() }, m2.tasks.untracked(), model=m2, thread="home", follows=true)
+    })
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t2.set_a11y(true)
+  t2.run_for(200.0)
+  let fl2_n0 = seam_layer_children(fl2)
+  let pl_n0 = seam_layer_children(pl)
+  seam_hover_words(t2, "Tip test", "m015_some_row", ms=200.0)
+  seam_hover_button(t2, msg("chat_copy_reply"), "m015_copy_some", ms=500.0)
+  debug_assert(seam_layer_children(fl2) == fl2_n0, "m015 copy_btn Tip=Some must not mount into foreign layer")
+  debug_assert(seam_layer_children(pl) > pl_n0, "m015 copy_btn Tip=Some must mount tooltip into panel layer")
+  seam_hover_button(t2, msg("chat_forward_collaboration"), "m016_fwd_some", ms=500.0)
+  debug_assert(seam_layer_children(fl2) == fl2_n0, "m016 fwd Tip=Some must not mount into foreign layer")
+  debug_assert(seam_layer_children(pl) > pl_n0, "m016 fwd Tip=Some must mount tooltip into panel layer")
+  chat_layer_ref.v = None
+  ui::set_pointing(None)
+}
+
+// m017, m018: suggestion_chips tray_chip_row top pad (with control) and tray_chip_act
+test "tray_seam (b): suggestion_chips tray_chip_row top pad and tray_chip_act calls tc.chip" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let make_m = fn() {
+    let m = seam_model()
+    m.act(comma_app_state::AppAction::SuggestionsLoaded("home", "turn-1", [
+      comma_app_state::ChatSuggestion::{ id: "s-tray", label: "Try panel chip", prompt: "Try panel chip prompt" },
+    ]))
+    m
+  }
+  // Control: non-tray chip y
+  let m_ctrl = make_m()
+  let t_ctrl = ui::Tester::tree(fn(root : view::View) {
+    suggestion_chips(root, m_ctrl, "home")
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t_ctrl.set_a11y(true)
+  t_ctrl.run_for(300.0)
+  let ctrl_btn = match t_ctrl.query(view::Role::Button, label="Try panel chip") {
+    Some(b) => b
+    None => { debug_assert(false, "m017 control chip missing"); return }
+  }
+
+  // Tray
+  let m = make_m()
+  let (ctx, spy) = seam_make_ctx(m)
+  let fx_count = signals::ref_new(0)
+  m.on_effect(fn(_e : comma_app_state::Effect) { fx_count.v = fx_count.v + 1 })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    suggestion_chips(root, m, "home")
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  let tray_btn = match t.query(view::Role::Button, label="Try panel chip") {
+    Some(b) => b
+    None => { debug_assert(false, "m017 tray chip missing"); return }
+  }
+  debug_assert(tray_btn.rect.1 >= ctrl_btn.rect.1 + comma_tokens::space_md - 1.0, "m017 tray_chip_row must add space_md top pad: tray=" + tray_btn.rect.1.to_string() + " ctrl=" + ctrl_btn.rect.1.to_string())
+  fx_count.v = 0
+  seam_tap_button(t, "Try panel chip", "m018_suggestion_chip")
+  debug_assert(spy.chip_calls.length() == 1 && spy.chip_calls[0].0 == "home" && spy.chip_calls[0].1 == "s-tray", "m018 tray_chip_act must call tc.chip(home, s-tray)")
+  debug_assert(fx_count.v == 0, "m018 tray_chip_act must NOT dispatch ChooseSuggestion on model")
+}
+
+// m019: live_thread_node skips ReplyGather and reply_thread_layer in tray
+test "tray_seam (b): live_thread_node skips ReplyGather in tray" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "m-lt1", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("Live thread msg")] },
+  ]
+  // Control: non-tray live_thread_node creates reply_thread_layer (more nodes than thread_scroller alone)
+  let m_ctrl = seam_model(chat=msgs)
+  let ctrl_kids = signals::ref_new(0)
+  let t_ctrl = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = live_thread_node(root, fn() { m_ctrl.chat.get() }, m_ctrl.tasks.untracked(), model=m_ctrl, thread="home", follows=true)
+    ctrl_kids.v = root.kids().length()
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t_ctrl.run_for(100.0)
+
+  // Tray: live_thread_node skips ReplyGather -> no reply_thread_layer child on root
+  let m = seam_model(chat=msgs)
+  let (ctx, _spy) = seam_make_ctx(m)
+  let tray_kids = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    let _ = live_thread_node(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="home", follows=true)
+    tray_kids.v = root.kids().length()
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  debug_assert(ctrl_kids.v > tray_kids.v, "m019 live_thread_node in tray must skip ReplyGather/reply_thread_layer: ctrl=" + ctrl_kids.v.to_string() + " tray=" + tray_kids.v.to_string())
+}
+
+// m020: followed_thread_node tray_mention_route provides None in tray
+test "tray_seam (b): followed_thread_node tray_mention_route provides None in tray" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = seam_model(chat=comma_app_state::fixture_home_chat())
+  let (ctx, _spy) = seam_make_ctx(m)
+  let mr_seen : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let got_mr = signals::ref_new(false)
+  let ts = ThreadScroll::{ scroll: view::Scroll::new(), place: view::ListPlace::new(), gathered: signals::signal(false) }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    followed_thread_node(root, fn() { m.chat.get() }, m, "home", ts)
+    mr_seen.v = mention_route.untracked(root)
+    got_mr.v = true
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  debug_assert(got_mr.v && mr_seen.v is None, "m020 followed_thread_node in tray must provide None for mention_route")
+}
+
+// m024, m025: thread_scroller skips computer_use_inline and ChatImageSkelTracker in tray
+test "tray_seam (b): thread_scroller skips computer_use_inline and ChatImageSkelTracker in tray" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "m-cu", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("CU check")] },
+  ]
+  let make_m = fn() {
+    let m = seam_model(chat=msgs)
+    m.more.computer_use_following.set(Some(("stale", "p")))
+    m
+  }
+
+  // Control: non-tray thread_scroller mounts computer_use_inline (clears stale computer_use_following) and provides chat_image_skel_ctx
+  let m_ctrl = make_m()
+  let ctrl_tracker = signals::ref_new(false)
+  let t_ctrl = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let area = thread_scroller(root, fn() { m_ctrl.chat.get() }, m_ctrl.tasks.untracked(), model=m_ctrl, thread="home", follows=true)
+    ctrl_tracker.v = chat_image_skel_ctx.untracked(area) is Some(_)
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t_ctrl.run_for(200.0)
+  debug_assert(ctrl_tracker.v, "m025 control: non-tray thread_scroller must provide chat_image_skel_ctx")
+  debug_assert(m_ctrl.more.computer_use_following.get() is None, "m024 control: non-tray thread_scroller must run computer_use_inline")
+
+  // Tray: neither computer_use_inline nor chat_image_skel_ctx
+  let m = make_m()
+  let (ctx, _spy) = seam_make_ctx(m)
+  let tray_tracker = signals::ref_new(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    let area = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="home", follows=true)
+    tray_tracker.v = chat_image_skel_ctx.untracked(area) is Some(_)
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  debug_assert(!tray_tracker.v, "m025 thread_scroller in tray must NOT provide chat_image_skel_ctx")
+  debug_assert(m.more.computer_use_following.get() == Some(("stale", "p")), "m024 thread_scroller in tray must NOT mount computer_use_inline")
+}
+
+// m026, m027, m029, m032, m033, m034, m042: thread_scroller reveal_under (land_reveal & reveal_target), find suppression, follow margin, floating ignore, head padding
+test "tray_seam (b): thread_scroller reveal_under (m026/m027), find skip (m029), follow margin (m032), floating (m033/m034), head pad (m042)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let make_long_msgs = fn() {
+    let msgs : Array[comma_app_state::Message] = []
+    for i in 0..<25 {
+      msgs.push(comma_app_state::Message::{
+        id: "m-" + i.to_string(),
+        from: if i % 2 == 0 { "" } else { "Comma" },
+        at_ms: now - (25 - i).to_int64() * 1000L,
+        parts: [comma_app_state::Part::Markdown("Long scroll item " + i.to_string() + " with plenty of words to take vertical room.")],
+      })
+    }
+    msgs
+  }
+
+  // m026 (land_reveal offset=-reveal_under) + m027 (reveal_target offset=-reveal_under) + m042 (head pad)
+  {
+    let msgs = make_long_msgs()
+    let m = seam_model(chat=msgs)
+    more_fed(m, comma_app_state::MoreFeed::ChatReplies([
+      comma_app_state::ReplyLink::{ message: "m-24", reply_to: "m-8", thread_root: "m-8" },
+    ]))
+    let (ctx, spy) = seam_make_ctx(m)
+    let pl = view::ListPlace::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      chat_tray.provide_is(root, Some(ctx))
+      let _ = root.fill()
+      let _ = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, place=pl, thread="home", follows=true)
+    }, w=360.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+    t.set_a11y(true)
+    t.run_for(300.0)
+
+    // m026: tap reply preview on m-24 targeting in-list m-8 -> land_reveal brings m-8 to y >= TRAY_CHAT_HEADER_HEIGHT - 10
+    seam_tap_words(t, "Long scroll item 8", "m026_reply_preview_tap")
+    let y8 = seam_find_words_y(t, "Long scroll item 8", "m026_land_reveal_y")
+    debug_assert(y8 >= TRAY_CHAT_HEADER_HEIGHT - 12.0, "m026 land_reveal must use offset=-reveal_under (~80pt), got y=" + y8.to_string())
+
+    // m027: tc.reveal -> reveal_target brings m-12 to y >= TRAY_CHAT_HEADER_HEIGHT - 10
+    spy.reveal_sig.set(("m-12", 1))
+    t.run_for(300.0)
+    let y12 = seam_find_words_y(t, "Long scroll item 12", "m027_reveal_target_y")
+    debug_assert(y12 >= TRAY_CHAT_HEADER_HEIGHT - 12.0, "m027 reveal_target must use offset=-reveal_under (~80pt), got y=" + y12.to_string())
+
+    // m042: scroll to very top (wheel up past head) -> first message m-0 sits below TRAY_CHAT_HEADER_HEIGHT
+    pl.bring("id:m-0")
+    t.run_for(200.0)
+    t.wheel(180.0, 200.0, -2000.0)
+    t.run_for(300.0)
+    let y0 = seam_find_words_y(t, "Long scroll item 0", "m042_head_pad_y")
+    debug_assert(y0 >= TRAY_CHAT_HEADER_HEIGHT - 4.0, "m042 head padding must be TRAY_CHAT_HEADER_HEIGHT (~80pt), got y=" + y0.to_string())
+  }
+
+  // m029: find bar search hit does NOT move tray thread_scroller (with non-tray control!)
+  {
+    let msgs_c = make_long_msgs()
+    let m_ctrl = seam_model(chat=msgs_c)
+    let t_ctrl = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      let _ = thread_scroller(root, fn() { m_ctrl.chat.get() }, m_ctrl.tasks.untracked(), model=m_ctrl, thread="home", follows=true)
+    }, w=360.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t_ctrl.run_for(300.0)
+    debug_assert(!seam_has_words(t_ctrl, "Long scroll item 2 "), "m029 control precondition: item 2 offscreen")
+    m_ctrl.more.search_for.set("home")
+    m_ctrl.more.search_query.set("item 2")
+    m_ctrl.more.search.set(Some(comma_app_state::SearchFeed::{ thread: "home", query: "item 2", hits: ["m-2"], at: 0, status: "ready" }))
+    t_ctrl.run_for(300.0)
+    debug_assert(seam_has_words(t_ctrl, "Long scroll item 2 "), "m029 control: non-tray must scroll to search hit m-2")
+
+    let msgs_t = make_long_msgs()
+    let m_tray = seam_model(chat=msgs_t)
+    let (ctx, _spy) = seam_make_ctx(m_tray)
+    let t_tray = ui::Tester::tree(fn(root : view::View) {
+      chat_tray.provide_is(root, Some(ctx))
+      let _ = root.fill()
+      let _ = thread_scroller(root, fn() { m_tray.chat.get() }, m_tray.tasks.untracked(), model=m_tray, thread="home", follows=true)
+    }, w=360.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t_tray.run_for(300.0)
+    m_tray.more.search_for.set("home")
+    m_tray.more.search_query.set("item 2")
+    m_tray.more.search.set(Some(comma_app_state::SearchFeed::{ thread: "home", query: "item 2", hits: ["m-2"], at: 0, status: "ready" }))
+    t_tray.run_for(300.0)
+    debug_assert(!seam_has_words(t_tray, "Long scroll item 2 "), "m029 tray thread_scroller must ignore find-bar search hit")
+  }
+
+  // m032 (follow margin = TRAY_CHAT_HEADER_HEIGHT), m033 (opened_at uses sends_made not router_opened_at), m034 (floating router_opened_at does not reset)
+  {
+    let msgs = make_long_msgs()
+    let m = seam_model(chat=msgs)
+    m.sends_made.set(5)
+    m.router_opened_at.set(1) // intentionally lower than sends_made!
+    let (ctx, _spy) = seam_make_ctx(m)
+    let pl = view::ListPlace::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      chat_tray.provide_is(root, Some(ctx))
+      chat_floating.provide_is(root, true)
+      let _ = root.fill()
+      let _ = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, place=pl, thread="home", follows=true)
+    }, w=360.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(300.0)
+
+    // m033: send #3 (between router_opened_at=1 and sends_made=5) arrives -> must NOT be followed in tray!
+    // (If m033 mutant reverted, opened_at would be router_opened_at=1, so send #3 > 1 would anchor at y~80 pushing TAIL_OLD offscreen!)
+    let mut big_reply = "Streaming reply body "
+    for _i in 0..<70 { big_reply = big_reply + "more long reply lines to overflow viewport height; " }
+    let mut msgs2 = msgs.copy()
+    msgs2.push(comma_app_state::Message::{ id: "m-old-send", from: "", at_ms: now + 1000L, parts: [comma_app_state::Part::Said("Old send 3")] })
+    msgs2.push(comma_app_state::Message::{ id: "m-old-rep", from: "Comma", at_ms: now + 2000L, parts: [comma_app_state::Part::Markdown(big_reply + "TAIL_OLD")] })
+    m.sent_rows.set([("home", [("m-old-send", "crid-3", 3)])])
+    m.chat.set(msgs2)
+    t.run_for(300.0)
+    debug_assert(seam_has_words(t, "TAIL_OLD") && !seam_has_words(t, "Old send 3"), "m033 tray must use sends_made(5) not router_opened_at(1), so send #3 stays at foot (TAIL_OLD visible, Old send 3 scrolled past)")
+
+    // m032: new send #6 (> sends_made=5) with long reply -> anchors at margin = TRAY_CHAT_HEADER_HEIGHT (~80pt)
+    let mut msgs3 = msgs2.copy()
+    msgs3.push(comma_app_state::Message::{ id: "m-new-send", from: "", at_ms: now + 3000L, parts: [comma_app_state::Part::Said("New send 6")] })
+    msgs3.push(comma_app_state::Message::{ id: "m-new-rep", from: "Comma", at_ms: now + 4000L, parts: [comma_app_state::Part::Markdown(big_reply + "TAIL_NEW")] })
+    m.sends_made.set(6)
+    m.sent_rows.set([("home", [("m-old-send", "crid-3", 3), ("m-new-send", "crid-6", 6)])])
+    m.chat.set(msgs3)
+    t.run_for(300.0)
+    let y_send6 = seam_find_words_y(t, "New send 6", "m032_follow_margin_y")
+    debug_assert(y_send6 >= TRAY_CHAT_HEADER_HEIGHT - 12.0, "m032 tray follow margin must be TRAY_CHAT_HEADER_HEIGHT (~80pt), got y=" + y_send6.to_string())
+
+    // m034: bumping router_opened_at while following send #6 must NOT jump to end in tray!
+    m.router_opened_at.set(10)
+    t.run_for(300.0)
+    debug_assert(seam_has_words(t, "New send 6"), "m034 tray must NOT reset followed turn on router_opened_at bump")
+  }
+}
+
+// m031, m038, m039, m040, m041: thread_scroller from_end, end_room, last-row pad, tail col.gap, tray_proposals_pad
+test "tray_seam (b): thread_scroller from_end (m040), end_room (m041), last-row pad (m031), tail gap (m038), proposals pad (m039)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "m-s1", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("Single msg")] },
+  ]
+
+  // m040 (from_end=true) + m041 (end_room=TRAY_CHAT_COMPOSER_PAD)
+  {
+    let m = seam_model(chat=msgs)
+    let (ctx, _spy) = seam_make_ctx(m)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      chat_tray.provide_is(root, Some(ctx))
+      let _ = root.fill()
+      let _ = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="home", follows=true)
+    }, w=360.0, h=500.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(200.0)
+    let r = seam_find_words_rect(t, "Single msg", "m040_m041_single_msg")
+    debug_assert(r.1 > 300.0, "m040 from_end=in_tray must place single message near bottom, got y=" + r.1.to_string())
+    let dist_bottom = 500.0 - (r.1 + r.3)
+    debug_assert(dist_bottom < 45.0, "m041 end_room=TRAY_CHAT_COMPOSER_PAD (10pt) must keep message near bottom, dist=" + dist_bottom.to_string())
+  }
+
+  // m031 (last row bottom pad 0 vs space_md) + m038 (tail col.gap 0 vs space_md) + m039 (tray_proposals_pad)
+  {
+    let proposal = comma_app_state::LabelProposalRow::{
+      id: "lp-tray", op: "create", names: ["TrayTag"], descriptions: [""], description: "",
+      task_title: "", summary: "", status: "pending", application_status: "", application_error: "",
+      colors: [""], label_id: "", color: "", label_ids: [], task_id: "", conversation: "home", created_ms: 0L,
+    }
+    let make_tail_m = fn(with_proposal : Bool, with_chips : Bool) {
+      let m = seam_model(chat=msgs)
+      m.more.home_conversation.set("home")
+      if with_proposal {
+        m.settings_feed.set(comma_app_state::SettingsFeed::{ ..m.settings_feed.untracked(), chat_label_proposals: [proposal] })
+      }
+      if with_chips {
+        m.act(comma_app_state::AppAction::SuggestionsLoaded("home", "turn-1", [
+          comma_app_state::ChatSuggestion::{ id: "s1", label: "ChipOne", prompt: "ChipOne" },
+        ]))
+      }
+      m
+    }
+
+    // Compare gap between "Single msg" and "TrayTag" in tray (m031=0 + m039=+space_md) vs non-tray (m031=space_md + m039=0)
+    // Also with chips + proposal: measure gap between "TrayTag" and "ChipOne" for m038 (col.gap = 0 vs space_md)!
+    let m_ctrl = make_tail_m(true, true)
+    let t_ctrl = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      let _ = thread_scroller(root, fn() { m_ctrl.chat.get() }, m_ctrl.tasks.untracked(), model=m_ctrl, thread="home", follows=true)
+    }, w=400.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+    t_ctrl.set_a11y(true)
+    t_ctrl.run_for(300.0)
+    let c_msg = seam_find_words_rect(t_ctrl, "Single msg", "ctrl_msg")
+    let c_tag = seam_find_words_rect(t_ctrl, "TrayTag", "ctrl_tag")
+    let c_chip = seam_find_words_rect(t_ctrl, "ChipOne", "ctrl_chip")
+
+    // Tray with proposal + chips
+    let m_tr = make_tail_m(true, true)
+    let (ctx, _spy) = seam_make_ctx(m_tr)
+    let t_tr = ui::Tester::tree(fn(root : view::View) {
+      chat_tray.provide_is(root, Some(ctx))
+      let _ = root.fill()
+      let _ = thread_scroller(root, fn() { m_tr.chat.get() }, m_tr.tasks.untracked(), model=m_tr, thread="home", follows=true)
+    }, w=400.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+    t_tr.set_a11y(true)
+    t_tr.run_for(300.0)
+    let tr_msg = seam_find_words_rect(t_tr, "Single msg", "tr_msg")
+    let tr_tag = seam_find_words_rect(t_tr, "TrayTag", "tr_tag")
+    let tr_chip = seam_find_words_rect(t_tr, "ChipOne", "tr_chip")
+
+    // Relative control for m031 + m039 (bubble chrome + 1*space_md gap to proposal card, without non-tray activity_slot reserved line):
+    let m_ref = make_tail_m(true, false)
+    let t_ref = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(col : view::View) {
+        let _ = col.gap(view::Live::Is(comma_tokens::space_md))
+        let _ = message_node(col, msgs[0], m_ref.tasks.untracked(), model=m_ref, tail=true)
+        label_proposal_cards(col, m_ref, [proposal])
+      })
+    }, w=400.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+    t_ref.run_for(200.0)
+    let ref_msg = seam_find_words_rect(t_ref, "Single msg", "ref_msg")
+    let ref_tag = seam_find_words_rect(t_ref, "TrayTag", "ref_tag")
+
+    // m031 + m039: in tray, msg->tag gap = (0 from m031) + (space_md from m039), matching ref (1*space_md + same bubble/card chrome).
+    // Reverting m031 adds +8pt; reverting m039 subtracts -8pt!
+    let ref_msg_to_tag = ref_tag.1 - (ref_msg.1 + ref_msg.3)
+    let tray_msg_to_tag = tr_tag.1 - (tr_msg.1 + tr_msg.3)
+    debug_assert((tray_msg_to_tag - ref_msg_to_tag).abs() < 3.0, "m031/m039 msg->proposal gap in tray must match 1*space_md control: tray=" + tray_msg_to_tag.to_string() + " ref=" + ref_msg_to_tag.to_string())
+
+    // m038: in tray, tag->chip gap has col.gap=0 + tray_chip_row(+space_md) == space_md; in non-tray, col.gap=space_md + 0 == space_md!
+    // Reverting m038 adds +8pt (2*space_md)!
+    let ctrl_tag_to_chip = c_chip.1 - (c_tag.1 + c_tag.3)
+    let tray_tag_to_chip = tr_chip.1 - (tr_tag.1 + tr_tag.3)
+    debug_assert((tray_tag_to_chip - ctrl_tag_to_chip).abs() < 3.0, "m038 tail col.gap in tray must be 0.0 (so tag->chip matches ctrl): tray=" + tray_tag_to_chip.to_string() + " ctrl=" + ctrl_tag_to_chip.to_string())
+  }
+}
+
+// m028: thread_scroller open_reply_from tray_reply_elsewhere
+test "tray_seam (b): thread_scroller open_reply_from tray_reply_elsewhere hands off to Home without MessageContext" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_tray_chat_on(true)
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "m-2", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("Replying to unloaded")] },
+  ]
+  let m = seam_model(chat=msgs)
+  more_fed(m, comma_app_state::MoreFeed::ChatLive([
+    comma_app_state::ChatLive::{
+      thread: "home", status: None, activity: None,
+      older: true, older_cursor: "cur-1",
+      reply: comma_app_state::ReplyWait::NotAwaited,
+    },
+  ]))
+  more_fed(m, comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "m-2", reply_to: "m-missing", thread_root: "m-missing" },
+  ]))
+  let (ctx, spy) = seam_make_ctx(m)
+  let mc_effects = signals::ref_new(0)
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::MessageContext(_, _)) => mc_effects.v = mc_effects.v + 1
+      _ => ()
+    }
+  })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    let _ = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="home", follows=true)
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+  seam_tap_words(t, msg("chat_reply_load_earlier"), "m028_reply_preview_load_earlier")
+  debug_assert(mc_effects.v == 0, "m028 tray_reply_elsewhere must NOT dispatch MessageContext")
+  debug_assert(spy.to_main_n.v == 1, "m028 tray_reply_elsewhere must call shown_in_home -> to_main=1, got " + spy.to_main_n.v.to_string())
+  let m028_ask_id = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(m028_ask_id == "m-missing", "m028 tray_reply_elsewhere must record target id m-missing in tray_home_ask, got " + m028_ask_id)
+  set_tray_chat_on(false)
+}
+
+// m036: thread_scroller row open_rt calls shown_in_main_window(slot)
+test "tray_seam (b): thread_scroller row open_rt calls shown_in_main_window" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "m-root", from: "Comma", at_ms: now - 3000L, parts: [comma_app_state::Part::Markdown("Thread root msg")] },
+    comma_app_state::Message::{ id: "m-mid", from: "Comma", at_ms: now - 2000L, parts: [comma_app_state::Part::Markdown("Spacer turn")] },
+    comma_app_state::Message::{ id: "m-sub", from: "", at_ms: now, parts: [comma_app_state::Part::Quote("q"), comma_app_state::Part::Said("Sub reply")] },
+  ]
+  let m = seam_model(chat=msgs)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Bars([
+    comma_app_state::ThreadBar::{ root: "m-root", replies: 1, last_reply_at_ms: now, last_reply: "m-sub", last_reply_seq: 1L, read_seq: 1L, unread: false, muted: false, pending_card: false, faces: [] },
+  ])))
+  more_fed(m, comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "m-sub", reply_to: "m-root", thread_root: "m-root" },
+  ]))
+  let (ctx, spy) = seam_make_ctx(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    let _ = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="home", follows=true)
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+  // Tap the reply preview button on m-sub (NOT the m-root bubble itself)
+  let mut tapped_prev = false
+  for b in t.all(view::Role::Button) {
+    if b.label.contains("Thread root msg") {
+      t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5)
+      t.run_for(200.0)
+      tapped_prev = true
+      break
+    }
+  }
+  debug_assert(tapped_prev, "m036 reply preview button for Thread root msg must exist")
+  debug_assert(spy.to_main_n.v == 1, "m036 thread_scroller open_rt must call shown_in_main_window -> to_main=1, got " + spy.to_main_n.v.to_string())
+}
+
+// m030: thread_scroller tray_list_reveals lifecycle (takes once, missing to Home, unmount after taken, reveal right before unmount)
+test "tray_seam (b): thread_scroller tray_list_reveals lifecycle (takes once, missing to Home, unmount after taken, reveal right before unmount)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_tray_chat_on(true)
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "m-1", from: "", at_ms: now - 2000L, parts: [comma_app_state::Part::Said("First")] },
+    comma_app_state::Message::{ id: "m-2", from: "Comma", at_ms: now - 1000L, parts: [comma_app_state::Part::Markdown("Second")] },
+  ]
+  let m = seam_model(chat=msgs)
+  let (ctx, spy) = seam_make_ctx(m)
+  let mounted = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    root.show(fn() { mounted.get() }, fn(slot : view::View) {
+      let _ = slot.fill()
+      let _ = thread_scroller(slot, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="home", follows=true)
+    })
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  debug_assert(spy.reveal_takers.v == 1, "m030 mounted tray thread_scroller must register reveal_takers=1")
+  // 1. In-list reveal: taken once, stays in panel
+  spy.reveal_sig.set(("m-1", 1))
+  t.run_for(200.0)
+  debug_assert(spy.reveal_done.v == 1, "m030 reveal_done must advance to 1")
+  debug_assert(spy.to_main_n.v == 0, "m030 existing message reveal must stay in panel")
+  // 2. Unmount AFTER already taken: must NOT hand off to Home
+  mounted.set(false)
+  t.run_for(200.0)
+  debug_assert(spy.reveal_takers.v == 0, "m030 unmount must decrement reveal_takers to 0")
+  debug_assert(spy.to_main_n.v == 0, "m030 unmount after already-taken reveal must NOT hand off to Home")
+  // 3. Remount, trigger in-list (let reaction take it), then trigger missing -> cancels prior & hands missing to Home
+  mounted.set(true)
+  t.run_for(200.0)
+  spy.reveal_sig.set(("m-1", 2))
+  t.frame(ms=16.0)
+  debug_assert(spy.reveal_done.v == 2, "m030 in-list reveal must be taken first -> reveal_done=2, got " + spy.reveal_done.v.to_string())
+  spy.reveal_sig.set(("m-absent", 3))
+  t.run_for(200.0)
+  debug_assert(spy.reveal_done.v == 3, "m030 reveal_done must advance to 3")
+  debug_assert(spy.to_main_n.v == 1, "m030 missing message reveal must hand off to Home -> to_main=1")
+  // 4. Reveal issued right before unmount -> handed off to Home exactly once (either path: reaction or owns fallback)
+  signals::batch(fn() {
+    spy.reveal_sig.set(("m-unmount", 4))
+    mounted.set(false)
+  })
+  t.run_for(200.0)
+  debug_assert(spy.reveal_done.v == 4, "m030 unmount handoff must mark reveal_done=4")
+  debug_assert(spy.to_main_n.v == 2, "m030 unmount handoff must hand off to Home -> to_main=2")
+  set_tray_chat_on(false)
+}
+
+// m030 (2 takers): only 1 of 2 lists moves
+test "tray_seam (b): thread_scroller tray_list_reveals 2 takers only 1 moves" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let msgs : Array[comma_app_state::Message] = []
+  for i in 0..<18 {
+    msgs.push(comma_app_state::Message::{
+      id: "m-" + i.to_string(),
+      from: if i % 2 == 0 { "" } else { "Comma" },
+      at_ms: now - (18 - i).to_int64() * 1000L,
+      parts: [comma_app_state::Part::Markdown("Two-taker item " + i.to_string() + " long text for scrolling")],
+    })
+  }
+  let m = seam_model(chat=msgs)
+  let (ctx, spy) = seam_make_ctx(m)
+  let sc1 = view::Scroll::new()
+  let sc2 = view::Scroll::new()
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root_ref.v = Some(root)
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    let _ = root.box(fn(a : view::View) {
+      let _ = a.height(view::Live::Is(Some(200.0)))
+      let _ = thread_scroller(a, fn() { m.chat.get() }, m.tasks.untracked(), model=m, scroll=sc1, thread="home", follows=true)
+    })
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.height(view::Live::Is(Some(200.0)))
+      let _ = thread_scroller(b, fn() { m.chat.get() }, m.tasks.untracked(), model=m, scroll=sc2, thread="home", follows=true)
+    })
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(250.0)
+  let root = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); return } }
+  debug_assert(spy.reveal_takers.v == 2, "m030 two tray lists must register reveal_takers=2")
+  let y1_0 = sc1.at(root.tree)
+  let y2_0 = sc2.at(root.tree)
+  spy.reveal_sig.set(("m-1", 1))
+  t.run_for(250.0)
+  let moved1 = (sc1.at(root.tree) - y1_0).abs() > 1.0
+  let moved2 = (sc2.at(root.tree) - y2_0).abs() > 1.0
+  debug_assert(spy.reveal_done.v == 1, "m030 reveal_done must be 1")
+  debug_assert((moved1 && !moved2) || (!moved1 && moved2), "m030 exactly ONE of two takers must scroll: moved1=" + moved1.to_string() + " moved2=" + moved2.to_string())
+}
+
+// m035: thread_scroller tray_list_ends reacts to tc.end_rev
+test "tray_seam (b): thread_scroller tray_list_ends reacts to tc.end_rev" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let msgs : Array[comma_app_state::Message] = []
+  for i in 0..<20 {
+    msgs.push(comma_app_state::Message::{
+      id: "m-" + i.to_string(),
+      from: if i % 2 == 0 { "" } else { "Comma" },
+      at_ms: now - (20 - i).to_int64() * 1000L,
+      parts: [comma_app_state::Part::Markdown("Long message line " + i.to_string() + " with enough text to scroll vertically in a narrow panel.")],
+    })
+  }
+  let m = seam_model(chat=msgs)
+  let (ctx, spy) = seam_make_ctx(m)
+  let pl = view::ListPlace::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    chat_floating.provide_is(root, true)
+    let _ = root.fill()
+    let _ = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, place=pl, thread="home", follows=true)
+  }, w=360.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  pl.bring("id:m-0")
+  t.run_for(200.0)
+  debug_assert(!seam_has_words(t, "Long message line 19"), "m035 precondition: scrolled to top so message 19 is off-screen")
+  spy.end_rev_sig.set(1)
+  t.run_for(300.0)
+  debug_assert(seam_has_words(t, "Long message line 19"), "m035 bottom message 19 must be visible after end_rev jump")
+}
+
+// m043, m077, m086, m090: 4 early-return hooks tested individually WITH non-tray controls!
+test "tray_seam (b): early-return hooks (m043/m077/m086/m090) skip in tray with non-tray controls" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let msg_row = comma_app_state::Message::{ id: "m-1", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("Hello")] }
+
+  // m043: selection_quote_bar
+  {
+    let m1 = seam_model(chat=[msg_row])
+    let n_ctrl = signals::ref_new(0)
+    let t1 = ui::Tester::tree(fn(root : view::View) {
+      let lane = root.box(fn(_v : view::View) { () })
+      let b = signals::live_node_count()
+      selection_quote_bar(root, lane, m1, "home")
+      n_ctrl.v = signals::live_node_count() - b
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t1.run_for(50.0)
+    let m2 = seam_model(chat=[msg_row])
+    let (ctx, _s) = seam_make_ctx(m2)
+    let n_tray = signals::ref_new(0)
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      chat_tray.provide_is(root, Some(ctx))
+      let lane = root.box(fn(_v : view::View) { () })
+      let b = signals::live_node_count()
+      selection_quote_bar(root, lane, m2, "home")
+      n_tray.v = signals::live_node_count() - b
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t2.run_for(50.0)
+    debug_assert(n_ctrl.v > 0 && n_tray.v == 0, "m043 selection_quote_bar must allocate >0 outside tray and 0 in tray: ctrl=" + n_ctrl.v.to_string() + " tray=" + n_tray.v.to_string())
+  }
+
+  // m077: message_menu (control opens context menu on right-click; tray does NOT)
+  {
+    let m1 = seam_model(chat=[msg_row])
+    let l1 = comma_ui::Layer::new()
+    let t1 = ui::Tester::tree(fn(root : view::View) {
+      comma_ui::layer_node(root, l1)
+      set_chat_layer(l1)
+      let box1 = root.box(fn(v : view::View) { let _ = v.width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(80.0))) })
+      message_menu(box1, m1, "home", fn() { msg_row })
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t1.set_a11y(true)
+    t1.run_for(50.0)
+    let l1_n0 = seam_layer_children(l1)
+    t1.right_click(50.0, 40.0)
+    t1.run_for(100.0)
+    let ctrl_opened = seam_layer_children(l1) > l1_n0
+    chat_layer_ref.v = None
+
+    let m2 = seam_model(chat=[msg_row])
+    let l2 = comma_ui::Layer::new()
+    let (ctx, _s) = seam_make_ctx(m2)
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      comma_ui::layer_node(root, l2)
+      set_chat_layer(l2)
+      let _ = root.box(fn(panel : view::View) {
+        chat_tray.provide_is(panel, Some(ctx))
+        let box2 = panel.box(fn(v : view::View) { let _ = v.width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(80.0))) })
+        message_menu(box2, m2, "home", fn() { msg_row })
+      })
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t2.set_a11y(true)
+    t2.run_for(50.0)
+    let l2_n0 = seam_layer_children(l2)
+    t2.right_click(50.0, 40.0)
+    t2.run_for(100.0)
+    let tray_opened = seam_layer_children(l2) > l2_n0
+    chat_layer_ref.v = None
+    debug_assert(ctrl_opened && !tray_opened, "m077 message_menu must open context menu outside tray and skip in tray: ctrl=" + ctrl_opened.to_string() + " tray=" + tray_opened.to_string())
+  }
+
+  // m086: provide_chat_menus
+  {
+    let m1 = seam_model(chat=[msg_row])
+    let has_ctrl = signals::ref_new(false)
+    let t1 = ui::Tester::tree(fn(root : view::View) {
+      provide_chat_menus(root, m1, "home")
+      has_ctrl.v = chat_menus.untracked(root) is Some(_)
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t1.run_for(50.0)
+    let m2 = seam_model(chat=[msg_row])
+    let (ctx, _s) = seam_make_ctx(m2)
+    let has_tray = signals::ref_new(true)
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      chat_tray.provide_is(root, Some(ctx))
+      provide_chat_menus(root, m2, "home")
+      has_tray.v = chat_menus.untracked(root) is Some(_)
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t2.run_for(50.0)
+    debug_assert(has_ctrl.v && !has_tray.v, "m086 provide_chat_menus must provide outside tray and skip in tray")
+  }
+
+  // m090: computer_use_inline_card
+  {
+    let m1 = seam_model(chat=[msg_row])
+    let n_ctrl = signals::ref_new(0)
+    let t1 = ui::Tester::tree(fn(root : view::View) {
+      let b = root.tree.alive() + signals::live_node_count()
+      computer_use_inline_card(root, m1, "home")
+      n_ctrl.v = (root.tree.alive() + signals::live_node_count()) - b
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t1.run_for(50.0)
+    let m2 = seam_model(chat=[msg_row])
+    let (ctx, _s) = seam_make_ctx(m2)
+    let n_tray = signals::ref_new(0)
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      chat_tray.provide_is(root, Some(ctx))
+      let b = root.tree.alive() + signals::live_node_count()
+      computer_use_inline_card(root, m2, "home")
+      n_tray.v = (root.tree.alive() + signals::live_node_count()) - b
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t2.run_for(50.0)
+    debug_assert(n_ctrl.v > 0 && n_tray.v == 0, "m090 computer_use_inline_card must mount outside tray and 0 in tray: ctrl=" + n_ctrl.v.to_string() + " tray=" + n_tray.v.to_string())
+  }
+}
+
+// m002, m003, m072, m073, m074, m075, m076: attachment_preview_node, message_files_node (gone image + regular file), attachment_pills (with non-tray open_in control!)
+test "tray_seam (b): file cards, gone images, attachment_preview, and attachment_pills (m002/m003/m072..m076)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  foi_apps([("app.markup", "Markup")])
+  let now = comma_app_state::fixture_now_ms
+  let msg_row = comma_app_state::Message::{ id: "m-files", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("Files attached")] }
+  let gone_img = comma_app_state::ChatFile::{ message: "m-files", index: 0, name: "lost.png", mime: "image/png", kind: "image", path: "", size: 200L, local: false, hosted: false }
+  let reg_file = comma_app_state::ChatFile::{ message: "m-files", index: 1, name: "report.csv", mime: "text/csv", kind: "file", path: "", size: 1024L, local: false, hosted: false }
+
+  let make_m = fn() {
+    let m = seam_model(chat=[msg_row])
+    more_fed(m, comma_app_state::MoreFeed::ChatFiles([gone_img, reg_file]))
+    let gk = comma_app_state::chat_file_key(gone_img)
+    more_fed(m, comma_app_state::MoreFeed::Media(gk, comma_app_state::MediaState::MediaRefused("gone")))
+    m
+  }
+
+  // Control: non-tray MUST show 3 "Open with" buttons (gone_img, reg_file, attachment_preview)
+  let m_ctrl = make_m()
+  let l_ctrl = comma_ui::Layer::new()
+  let t_ctrl = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, l_ctrl)
+    set_chat_layer(l_ctrl)
+    let _ = root.fill()
+    let _ = message_node(root, msg_row, m_ctrl.tasks.untracked(), model=m_ctrl)
+    attachment_preview_node(root, m_ctrl, "k-prev", "preview.txt", "text/plain", 512L, comma_app_state::FileCard::CardDocument)
+  }, w=400.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t_ctrl.set_a11y(true)
+  t_ctrl.run_for(200.0)
+  let mut ctrl_open_ins = 0
+  for b in t_ctrl.all(view::Role::Button) {
+    if b.label == msg("ui_file_open_in") { ctrl_open_ins = ctrl_open_ins + 1 }
+  }
+  debug_assert(ctrl_open_ins == 3, "m003/m073/m075 control: non-tray must show 3 Open with buttons, got " + ctrl_open_ins.to_string())
+  chat_layer_ref.v = None
+
+  // Tray: 0 "Open with" buttons (m003, m073, m075) + tapping each calls to_main (m002, m072, m074, m076)
+  let m = make_m()
+  let (ctx, spy) = seam_make_ctx(m)
+  let l = comma_ui::Layer::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, l)
+    set_chat_layer(l)
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    let _ = message_node(root, msg_row, m.tasks.untracked(), model=m)
+    attachment_preview_node(root, m, "k-prev", "preview.txt", "text/plain", 512L, comma_app_state::FileCard::CardDocument)
+    attachment_pills(root, m, [comma_app_state::ChatFile::{ message: "m-files", index: 2, name: "pill.pdf", mime: "application/pdf", kind: "file", path: "", size: 500L, local: false, hosted: false }], true)
+  }, w=400.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("ui_file_open_in")) is None, "m003/m073/m075 tray_open_in must suppress all Open with buttons")
+  seam_tap_words(t, "lost.png", "m072_gone_img_card_open")
+  debug_assert(spy.to_main_n.v == 1, "m072 gone image file card open must call to_main=1, got " + spy.to_main_n.v.to_string())
+  seam_tap_words(t, "report.csv", "m074_file_card_open")
+  debug_assert(spy.to_main_n.v == 2, "m074 regular file card open must call to_main=2, got " + spy.to_main_n.v.to_string())
+  seam_tap_words(t, "preview.txt", "m002_attachment_preview_open")
+  debug_assert(spy.to_main_n.v == 3, "m002 attachment_preview open must call to_main=3, got " + spy.to_main_n.v.to_string())
+  seam_tap_button(t, msg("ui_file_preview", args=[("fileName", "pill.pdf")]), "m076_attachment_pill")
+  debug_assert(spy.to_main_n.v == 4, "m076 attachment_pills open must call to_main=4, got " + spy.to_main_n.v.to_string())
+  chat_layer_ref.v = None
+  foi_apps([])
+}
+
+// m063, m064, m065: chat_pictures_node tray_viewer_off (fixed Viewer=None blocks original LoadMedia; Viewer=Some fetches original & opens in panel layer) + Tip layer
+test "tray_seam (b): chat_pictures_node tray_viewer_off, Tip layer, and Viewer layer (m063/m064/m065)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let png = seam_tiny_png()
+
+  // Part 1 (m063 spec-compliant): fixed Viewer=None with thumbnail key ready & original unloaded -> tap must NOT dispatch LoadMedia(original)
+  let thumb1 = "thumb:att:m-pic1:0"
+  let orig1 = "att:m-pic1:0"
+  let m1 = seam_model()
+  let fl1 = comma_ui::Layer::new()
+  let (ctx_none, _s1) = seam_make_ctx(m1, layer=fn(_u : TrayLayerUse) { None })
+  more_fed(m1, comma_app_state::MoreFeed::Media(thumb1, comma_app_state::MediaState::MediaHere(png, "image/png")))
+  let orig_fx1 = signals::ref_new(0)
+  m1.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) if k == orig1 => orig_fx1.v = orig_fx1.v + 1
+      _ => ()
+    }
+  })
+  let t1 = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, fl1)
+    set_chat_layer(fl1)
+    let _ = root.box(fn(panel : view::View) {
+      chat_tray.provide_is(panel, Some(ctx_none))
+      let _ = chat_pictures_node(panel, [(Some(thumb1), "sample.png")], model=m1, copyable=true)
+    })
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t1.set_a11y(true)
+  t1.run_for(200.0)
+  orig_fx1.v = 0
+  let fl1_n0 = seam_layer_children(fl1)
+  let img_btn1 = match t1.query(view::Role::Button, label="sample.png") {
+    Some(b) => b
+    None => { debug_assert(false, "m063 picture button sample.png must exist"); chat_layer_ref.v = None; ui::set_pointing(None); return }
+  }
+  t1.tap(img_btn1.rect.0 + img_btn1.rect.2 * 0.5, img_btn1.rect.1 + img_btn1.rect.3 * 0.5)
+  t1.run_for(200.0)
+  debug_assert(seam_layer_children(fl1) == fl1_n0, "m063 tray_viewer_off must not open lightbox in foreign layer when Viewer=None")
+  debug_assert(orig_fx1.v == 0, "m063 tray_viewer_off with fixed Viewer=None must NOT dispatch LoadMedia(original), got " + orig_fx1.v.to_string())
+  chat_layer_ref.v = None
+
+  // Part 2: Viewer=Some(pl_v), Tip=Some(pl_t) -> control: same thumbnail tap DOES dispatch LoadMedia(original), m064 Tip mounts in pl_t, m065 Viewer opens in pl_v (NOT fl2)
+  let png_big = pixels::png(160, 160, FixedArray::make(160 * 160 * 4, b'\xFF'))
+  let thumb2 = "thumb:att:m-pic2:0"
+  let orig2 = "att:m-pic2:0"
+  let m2 = seam_model()
+  let fl2 = comma_ui::Layer::new()
+  let pl_t = comma_ui::Layer::new()
+  let pl_v = comma_ui::Layer::new()
+  let (ctx_some, _s2) = seam_make_ctx(m2, layer=fn(u : TrayLayerUse) {
+    match u {
+      TrayLayerUse::Tip => Some(pl_t)
+      TrayLayerUse::Viewer => Some(pl_v)
+      _ => None
+    }
+  })
+  more_fed(m2, comma_app_state::MoreFeed::Media(thumb2, comma_app_state::MediaState::MediaHere(png_big, "image/png")))
+  let orig_fx2 = signals::ref_new(0)
+  m2.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) if k == orig2 => orig_fx2.v = orig_fx2.v + 1
+      _ => ()
+    }
+  })
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, fl2)
+    set_chat_layer(fl2)
+    let _ = root.box(fn(panel : view::View) {
+      comma_ui::layer_node(panel, pl_t)
+      comma_ui::layer_node(panel, pl_v)
+      chat_tray.provide_is(panel, Some(ctx_some))
+      let _ = chat_pictures_node(panel, [(Some(thumb2), "sample2.png")], model=m2, copyable=true)
+    })
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t2.set_a11y(true)
+  t2.run_for(200.0)
+  orig_fx2.v = 0
+  let fl2_n0 = seam_layer_children(fl2)
+  let pl_t_n0 = seam_layer_children(pl_t)
+  let pl_v_n0 = seam_layer_children(pl_v)
+  let img_btn2 = match t2.query(view::Role::Button, label="sample2.png") {
+    Some(b) => b
+    None => { debug_assert(false, "m064/m065 picture button sample2.png must exist"); chat_layer_ref.v = None; ui::set_pointing(None); return }
+  }
+  // Hover image to reveal copy button, then hover copy button -> Tip mounts in pl_t (m064)
+  t2.move_to(img_btn2.rect.0 + img_btn2.rect.2 * 0.5, img_btn2.rect.1 + img_btn2.rect.3 * 0.5)
+  t2.run_for(200.0)
+  seam_hover_button(t2, "Copy image", "m064_pic_copy_tip", ms=800.0)
+  debug_assert(seam_layer_children(fl2) == fl2_n0, "m064 chat_pictures_node Tip=Some must not mount into foreign layer")
+  debug_assert(seam_layer_children(pl_t) > pl_t_n0, "m064 chat_pictures_node Tip=Some must mount tooltip into panel Tip layer")
+  // Tap image -> Viewer lightbox opens in pl_v (m065) AND control dispatches LoadMedia(original)
+  t2.tap(img_btn2.rect.0 + img_btn2.rect.2 * 0.5, img_btn2.rect.1 + img_btn2.rect.3 * 0.5)
+  t2.run_for(200.0)
+  debug_assert(orig_fx2.v >= 1, "m063 control: Viewer=Some tapping thumbnail must dispatch LoadMedia(original), got " + orig_fx2.v.to_string())
+  debug_assert(seam_layer_children(fl2) == fl2_n0, "m065 chat_pictures_node Viewer=Some must not open lightbox in foreign layer")
+  debug_assert(seam_layer_children(pl_v) > pl_v_n0, "m065 chat_pictures_node Viewer=Some must open lightbox in panel Viewer layer")
+  chat_layer_ref.v = None
+  ui::set_pointing(None)
+}
+
+// m046, m047, m048, m051, m052, m053, m054, m055, m056, m057, m058, m059, m060, m061: compact_composer
+test "tray_seam (b): compact_composer hint (m046), key_down typed+IME (m052/m055), inks (m054)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = seam_model()
+  let model_kd = signals::ref_new(0)
+  let off_kd = m.on_key_down(fn() { model_kd.v = model_kd.v + 1 })
+  let (ctx, spy) = seam_make_ctx(m)
+  let field = ui::Field::new()
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root_ref.v = Some(root)
+    chat_tray.provide_is(root, Some(ctx))
+    chat_on_glass.provide_is(root, true)
+    let _ = compact_composer(root, field, fn(_s : String) { () }, keeps_draft=false, dictates=m)
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+  let root = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); off_kd(); return } }
+  // m054: placeholder ink on glass = glass_ink_hint(true, ...)
+  let expected_hint_ink = glass_ink_hint(true, comma_ui::colors().ai_input_panel_text_placeholder)
+  debug_assert(seam_saw_ink(root, expected_hint_ink), "m054 tray_inks must set glass_ink_hint on placeholder")
+  // m046: default hint = chat_send_message
+  let cf = match t.query(view::Role::TextField, label=msg("chat_send_message")) {
+    Some(n) => n
+    None => { debug_assert(false, "m046 compact_composer in tray must use chat_send_message"); off_kd(); return }
+  }
+  t.tap(cf.rect.0 + cf.rect.2 / 2.0, cf.rect.1 + cf.rect.3 / 2.0)
+  t.run_for(50.0)
+  // m052: typed char -> tc.key_down=1, model_kd=0
+  t.type_text("a")
+  t.run_for(100.0)
+  debug_assert(spy.key_down_n.v == 1, "m052 tray_key_down must call tc.key_down=1 on typed char, got " + spy.key_down_n.v.to_string())
+  debug_assert(model_kd.v == 0, "m052 tray_key_down must NOT call model key_hands")
+  // m055: IME composition -> tc.key_down=2, model_kd=0
+  t.compose("ni")
+  t.run_for(100.0)
+  debug_assert(spy.key_down_n.v == 2, "m055 tray_key_down must call tc.key_down=2 on IME compose, got " + spy.key_down_n.v.to_string())
+  debug_assert(model_kd.v == 0, "m055 tray_key_down on IME compose must NOT call model key_hands")
+  off_kd()
+
+  // Non-panel control: typed char calls model key_hands=1
+  let m2 = seam_model()
+  let model_kd2 = signals::ref_new(0)
+  let off_kd2 = m2.on_key_down(fn() { model_kd2.v = model_kd2.v + 1 })
+  let f2 = ui::Field::new()
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let _ = compact_composer(root, f2, fn(_s : String) { () }, model=m2, thread="home")
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t2.set_a11y(true)
+  t2.run_for(200.0)
+  let cf2 = t2.get(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t2.tap(cf2.rect.0 + cf2.rect.2 / 2.0, cf2.rect.1 + cf2.rect.3 / 2.0)
+  t2.run_for(50.0)
+  t2.type_text("b")
+  t2.run_for(100.0)
+  debug_assert(model_kd2.v == 1, "non-panel compact_composer must call model key_hands=1, got " + model_kd2.v.to_string())
+  off_kd2()
+}
+
+// m047, m051, m053: compact_composer long paste (m047 & m051) and tray_composer_files (m053 takes_files false + true)
+test "tray_seam (b): compact_composer long paste (m047/m051) and tray_composer_files (m053)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let mut big = ""
+  for _i in 0..<520 { big = big + "0123456789" } // 5200 chars >= pasted_snippet_min_length (5000)
+
+  // Control: non-tray long paste stages snippet (snippets_for > 0)
+  let m_ctrl = seam_model()
+  let f_ctrl = ui::Field::new()
+  let t_ctrl = ui::Tester::tree(fn(root : view::View) {
+    let _ = compact_composer(root, f_ctrl, fn(_s : String) { () }, model=m_ctrl, thread="home")
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t_ctrl.set_a11y(true)
+  t_ctrl.run_for(100.0)
+  f_ctrl.focus()
+  t_ctrl.run_for(50.0)
+  t_ctrl.paste(big)
+  t_ctrl.run_for(100.0)
+  debug_assert(m_ctrl.snippets_for("home").length() > 0, "m047/m051 control: non-tray long paste must stage snippet")
+
+  // Tray (real panel args: no model=, no thread=, dictates=m): long paste goes into field text, NOT snippets (m047 + m051)
+  let m = seam_model()
+  let (ctx, spy) = seam_make_ctx(m)
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = compact_composer(root, field, fn(_s : String) { () }, keeps_draft=false, dictates=m)
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(100.0)
+  field.focus()
+  t.run_for(50.0)
+  t.paste(big)
+  t.run_for(100.0)
+  debug_assert(m.snippets_for("home").length() == 0, "m047/m051 tray long paste must NOT stage snippet")
+  debug_assert(field.text() == big, "m051 tray long paste must insert exact full text into field, got len=" + field.text().length().to_string())
+
+  // m053 (part 1): tray_composer_files takes_files=true -> hands to Home + to_main=1 + composer_files_drop
+  field.set("")
+  let dropped_n = signals::ref_new(0)
+  let prev_drop = composer_files_drop.v
+  composer_files_drop.v = Some(fn(_th : String, fs : Array[(String, Bytes)]) { dropped_n.v = dropped_n.v + fs.length() })
+  t.clipboard_gives_files([("note.txt", "abc".to_bytes())], text="fallback words")
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t.run_for(150.0)
+  debug_assert(spy.to_main_n.v == 1 && dropped_n.v == 1, "m053 tray_composer_files(takes_files=true) must call to_main=1 & drop=1, got to_main=" + spy.to_main_n.v.to_string() + " drop=" + dropped_n.v.to_string())
+
+  // m053 (part 2) + m047 (real panel args: no model=, no thread=): takes_files=false -> paste_words_alone inserts exact long text into field
+  let m_no = seam_model()
+  m_no.act(comma_app_state::AppAction::HomeChatSaid("loading"))
+  let (ctx_no, spy_no) = seam_make_ctx(m_no)
+  let f_no = ui::Field::new()
+  let t_no = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx_no))
+    let _ = compact_composer(root, f_no, fn(_s : String) { () }, keeps_draft=false, dictates=m_no)
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t_no.set_a11y(true)
+  t_no.run_for(100.0)
+  let cf_no = t_no.get(view::Role::TextField, label=msg("chat_send_message"))
+  t_no.tap(cf_no.rect.0 + cf_no.rect.2 * 0.5, cf_no.rect.1 + cf_no.rect.3 * 0.5)
+  t_no.run_for(50.0)
+  t_no.clipboard_gives_files([("note.txt", "abc".to_bytes())], text=big)
+  t_no.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t_no.frame(ms=16.0)
+  t_no.clipboard_gives_files([("note.txt", "abc".to_bytes())], text=big)
+  t_no.run_for(200.0)
+  debug_assert(f_no.text() == big, "m047/m053 tray_composer_files(takes_files=false) must insert exact clipboard text into field via put_in, got len=" + f_no.text().length().to_string())
+  debug_assert(m_no.snippets_for("home").length() == 0, "m047 put_in in tray must NOT stage snippet on long paste")
+  debug_assert(spy_no.to_main_n.v == 0 && dropped_n.v == 1 && m_no.attachments_for("home").length() == 0, "m053 tray_composer_files(takes_files=false) must NOT call to_main, drop, or attach")
+  composer_files_drop.v = prev_drop
+}
+
+// m048, m050, m057, m058, m059, m060, m061: compact_composer voice (ours, voice_cancel 3 triggers, ctrl_d, voice_now, mic inks, mic_slot)
+test "tray_seam (b): compact_composer voice ours (m048), cancel 3 triggers (m050), ctrl_d (m057), voice_now (m058), mic inks (m059/m061), mic_slot (m060)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  // m048: dictation_for=0 must NOT show voice strip in tray (whereas non-tray does)
+  {
+    let m_ctrl = seam_model()
+    let f_ctrl = ui::Field::new()
+    let t_ctrl = ui::Tester::tree(fn(root : view::View) {
+      let _ = compact_composer(root, f_ctrl, fn(_s : String) { () }, keeps_draft=false, dictates=m_ctrl)
+    }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t_ctrl.set_a11y(true)
+    t_ctrl.run_for(100.0)
+    m_ctrl.more.dictation_for.set(0)
+    m_ctrl.more.dictation.set(comma_app_state::Dictation::Listening("", ""))
+    t_ctrl.run_for(150.0)
+    debug_assert(t_ctrl.query(view::Role::Button, label=msg("ui_ai_cancel_voice_recording")) is Some(_), "m048 control: non-tray must show voice strip when dictation_for==0")
+
+    let m_tr = seam_model()
+    let (ctx, _s) = seam_make_ctx(m_tr)
+    let f_tr = ui::Field::new()
+    let t_tr = ui::Tester::tree(fn(root : view::View) {
+      chat_tray.provide_is(root, Some(ctx))
+      let _ = compact_composer(root, f_tr, fn(_s : String) { () }, keeps_draft=false, dictates=m_tr)
+    }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t_tr.set_a11y(true)
+    t_tr.run_for(100.0)
+    m_tr.more.dictation_for.set(0)
+    m_tr.more.dictation.set(comma_app_state::Dictation::Listening("", ""))
+    t_tr.run_for(150.0)
+    debug_assert(t_tr.query(view::Role::Button, label=msg("ui_ai_cancel_voice_recording")) is None, "m048 tray compact_composer must NOT adopt dictation_for==0")
+  }
+
+  // m050 (3 triggers: open=false, voice_on=false, cancel_dictation), m057 (Ctrl+D), m058 (beside mic), m059 & m061 (mic inks on glass), m060 (main mic slot)
+  let m = seam_model()
+  let (ctx, spy) = seam_make_ctx(m)
+  let field = ui::Field::new()
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root_ref.v = Some(root)
+    chat_tray.provide_is(root, Some(ctx))
+    chat_on_glass.provide_is(root, true)
+    let _ = compact_composer(root, field, fn(_s : String) { () }, keeps_draft=false, dictates=m)
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(150.0)
+  let root = match root_ref.v { Some(r) => r; None => { debug_assert(false, "no root"); return } }
+
+  // m061: main mic button on glass uses glass_ink_tool (not ai_input_panel_icon_fg)
+  let tool_ink = glass_ink_tool(true, comma_ui::colors().ai_input_panel_icon_fg)
+  debug_assert(seam_saw_tint(root, tool_ink), "m061 main mic button on glass must use glass_ink_tool tint")
+
+  // m060: voice_on=false hides main mic when empty
+  spy.voice_on_sig.set(false)
+  t.run_for(150.0)
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_voice_input")) is None, "m060 voice_on=false must hide main mic via tray_mic_slot=0")
+
+  // m057: Ctrl+D while voice_on=false must NOT start dictation
+  field.focus()
+  t.run_for(50.0)
+  t.key(ui::key_of_char('d'), mods=ui::mod_ctrl)
+  t.run_for(150.0)
+  debug_assert(dictation_face(m) == 0, "m057 Ctrl+D with voice_on=false must NOT start dictation")
+
+  // m058: when field is filled, voice_on=false hides beside mic; voice_on=true shows beside mic with glass_ink_tool (m059)
+  field.set("hello")
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_voice_input")) is None, "m058 filled field + voice_on=false must hide beside mic")
+  spy.voice_on_sig.set(true)
+  t.run_for(150.0)
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_voice_input")) is Some(_), "m058 filled field + voice_on=true must show beside mic")
+  let beside_ink = glass_ink_tool(true, comma_ui::colors().ai_input_panel_icon_primary)
+  debug_assert(seam_saw_tint(root, beside_ink), "m059 beside mic button on glass must use glass_ink_tool tint")
+
+  // m050 trigger 1: cancel_dictation bump
+  field.set("")
+  t.run_for(100.0)
+  seam_tap_button(t, msg("ui_ai_voice_input"), "m050_start_1")
+  debug_assert(dictation_face(m) > 0, "m050 precondition 1: dictation started")
+  spy.cancel_dict_sig.set(1)
+  t.run_for(150.0)
+  debug_assert(dictation_face(m) == 0, "m050 trigger 1: cancel_dictation bump must cancel dictation")
+
+  // m050 trigger 2: open -> false
+  seam_tap_button(t, msg("ui_ai_voice_input"), "m050_start_2")
+  debug_assert(dictation_face(m) > 0, "m050 precondition 2: dictation started")
+  spy.open_sig.set(false)
+  t.run_for(150.0)
+  debug_assert(dictation_face(m) == 0, "m050 trigger 2: open=false must cancel dictation")
+  spy.open_sig.set(true)
+  t.run_for(100.0)
+
+  // m050 trigger 3: voice_on -> false
+  seam_tap_button(t, msg("ui_ai_voice_input"), "m050_start_3")
+  debug_assert(dictation_face(m) > 0, "m050 precondition 3: dictation started")
+  spy.voice_on_sig.set(false)
+  t.run_for(150.0)
+  debug_assert(dictation_face(m) == 0, "m050 trigger 3: voice_on=false must cancel dictation")
+}
+
+// m056: compact_composer tray_composer_wires (deferred restore-in-send via ui::after(0.0); sync field.set is overwritten by submit's post-send write(""), sync restore belongs to PR-B)
+test "tray_seam (b): compact_composer tray_composer_wires syncs field.set including deferred restore-in-send" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = seam_model()
+  let (ctx, _spy) = seam_make_ctx(m)
+  let field = ui::Field::new()
+  let sent : Array[String] = []
+  let restore_once = signals::ref_new(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = compact_composer(root, field, fn(s : String) {
+      sent.push(s)
+      if s == "x" && restore_once.v {
+        restore_once.v = false
+        let _ = ui::after(root, 0.0, fn() { field.set("y") })
+      }
+    }, keeps_draft=false, dictates=m)
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(150.0)
+  field.set("x")
+  t.run_for(100.0)
+  seam_tap_button(t, msg("ui_ai_send_message"), "m056_send_x")
+  debug_assert(sent.length() == 1 && sent[0] == "x", "m056 tray_composer_wires must send 'x'")
+  // send restored field.set("y") -> send button still available, sends "y"
+  t.run_for(100.0)
+  seam_tap_button(t, msg("ui_ai_send_message"), "m056_send_restored_y")
+  debug_assert(sent.length() == 2 && sent[1] == "y", "m056 restore-in-send must send 'y' via button")
+  // empty field cannot send
+  field.set("")
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_send_message")) is None, "m056 empty field hides send button")
+  // restore "z" and send via Enter
+  field.set("z")
+  field.focus()
+  t.run_for(100.0)
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(sent.length() == 3 && sent[2] == "z", "m056 field.set('z') must send 'z' via Enter")
+}
+
+// m062: composer_zone tray_composer_zone
+test "tray_seam (b): composer_zone tray_composer_zone mounts panel composer, plus button, and reports height" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = seam_model()
+  let (ctx, spy) = seam_make_ctx(m)
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    let _ = composer_zone(root, fn(_s : String) { () }, model=m, thread="home", field~)
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+  debug_assert(spy.composer_hs.length() > 0, "m062 tray_composer_zone must report composer height")
+  seam_tap_button(t, msg("ui_ai_add_attachment"), "m062_tray_plus")
+  debug_assert(spy.to_main_n.v == 1, "m062 tray plus button must call to_main=1, got " + spy.to_main_n.v.to_string())
+}
+
+// m094: task_mention inline_task_node tray_then_main
+test "tray_seam (b): task_mention chip tray_then_main calls to_main" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let msg_row = comma_app_state::Message::{
+    id: "m-tm", from: "Comma", at_ms: now,
+    parts: [comma_app_state::Part::TaskMention("See ", "t-q4", " now.")],
+  }
+  let m = seam_model(chat=[msg_row])
+  let (ctx, spy) = seam_make_ctx(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    let _ = message_node(root, msg_row, m.tasks.untracked(), model=m)
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+  seam_tap_button(t, "整理 Q4 季度报告", "m094_task_mention_tray")
+  debug_assert(spy.to_main_n.v == 1, "m094 task_mention click in tray must call to_main=1, got " + spy.to_main_n.v.to_string())
+}
+
+// m087, m088, m089: chat_task_dock tray_dock_show (task reveal), open task (m088), and tray_dock_card (m089)
+test "tray_seam (b): chat_task_dock tray_dock_show (m087), open task (m088), and tray_dock_card (m089)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_tray_chat_on(true)
+  let now = comma_app_state::fixture_now_ms
+  let running_task = comma_app_state::TaskItem::{
+    ..comma_app_state::fixture_tasks()[0],
+    id: "t-dock-run",
+    title: "Docked Running Task",
+    state: comma_app_state::TaskState::NeedsReview,
+    updated_ms: now,
+  }
+  let msgs = [
+    comma_app_state::Message::{ id: "m-t-dock", from: "Comma", at_ms: now - 1000L, parts: [comma_app_state::Part::TaskCard("t-dock-run")] },
+    comma_app_state::Message::{ id: "m-q", from: "Comma", at_ms: now, parts: [htr_question("q-dock", "Dock Q?")] },
+  ]
+  let m = seam_model(chat=msgs, tasks=[running_task])
+  let (ctx, spy) = seam_make_ctx(m)
+  let l = comma_ui::Layer::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, l)
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = root.fill()
+    chat_dock_node(root, m, "home", fn() { m.chat.get() }, l)
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+  let step_before = m.more.step_reveal.get().2
+
+  // m089: tray_dock_card (0 takers -> Home; 1 taker -> tc.reveal)
+  seam_tap_button(t, "Dock Q?", "m089_dock_answer_0_takers")
+  debug_assert(spy.to_main_n.v == 1, "m089 dock Answer with 0 takers must call shown_in_home -> to_main=1")
+  debug_assert(m.more.step_reveal.get().2 == step_before, "m089 dock Answer in tray must NOT touch model step_reveal")
+  spy.reveal_takers.v = 1
+  seam_tap_button(t, "Dock Q?", "m089_dock_answer_1_taker")
+  debug_assert(spy.reveal_sig.get().0 == "m-q" && spy.reveal_sig.get().1 == 1, "m089 dock Answer with 1 taker must set tc.reveal=(m-q, 1)")
+
+  // Part 2: docked running task alone (no attention card) -> m088 open task + m087 reveal message via tray_dock_show (0 takers -> Home, 1 taker -> tc.reveal)
+  let m2 = seam_model(chat=[
+    comma_app_state::Message::{ id: "m-ask-dock", from: "", at_ms: now - 2000L, parts: [comma_app_state::Part::Said("Start task")] },
+    comma_app_state::Message::{ id: "m-t-dock", from: "Comma", at_ms: now - 1000L, parts: [comma_app_state::Part::TaskCard("t-dock-run")] },
+  ], tasks=[running_task])
+  let (ctx2, spy2) = seam_make_ctx(m2)
+  spy2.reveal_takers.v = 0
+  let l2 = comma_ui::Layer::new()
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, l2)
+    chat_tray.provide_is(root, Some(ctx2))
+    let _ = root.fill()
+    chat_dock_node(root, m2, "home", fn() { m2.chat.get() }, l2)
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t2.set_a11y(true)
+  t2.run_for(500.0)
+  let step2_before = m2.more.step_reveal.get().2
+  let open_label = msg("tasks_open", args=[("title", "Docked Running Task")])
+  seam_tap_button(t2, open_label, "m088_dock_open_task")
+  debug_assert(spy2.to_main_n.v == 1, "m088 dock open task must call to_main=1, got " + spy2.to_main_n.v.to_string())
+
+  // m087 with 0 takers -> hands off to Home (to_main +1, tray_home_ask.id == "m-t-dock")
+  seam_hover_button(t2, open_label, "m087_hover_dock_task_0", ms=200.0)
+  seam_tap_button(t2, msg("chat_task_reveal_aria", args=[("title", "Docked Running Task")]), "m087_dock_reveal_msg_0")
+  debug_assert(spy2.to_main_n.v == 2, "m087 tray_dock_show with 0 takers must call shown_in_home -> to_main=2, got " + spy2.to_main_n.v.to_string())
+  let m087_ask_id = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(m087_ask_id == "m-t-dock", "m087 tray_dock_show with 0 takers must record m-t-dock in tray_home_ask, got " + m087_ask_id)
+  debug_assert(m2.more.step_reveal.get().2 == step2_before, "m087 tray_dock_show(0 takers) must NOT touch model step_reveal")
+
+  // m087 with 1 taker -> fresh dock writes tc.reveal=(m-t-dock, 1)
+  let m2b = seam_model(chat=[
+    comma_app_state::Message::{ id: "m-ask-dock", from: "", at_ms: now - 2000L, parts: [comma_app_state::Part::Said("Start task")] },
+    comma_app_state::Message::{ id: "m-t-dock", from: "Comma", at_ms: now - 1000L, parts: [comma_app_state::Part::TaskCard("t-dock-run")] },
+  ], tasks=[running_task])
+  let (ctx2b, spy2b) = seam_make_ctx(m2b)
+  spy2b.reveal_takers.v = 1
+  let l2b = comma_ui::Layer::new()
+  let t2b = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, l2b)
+    chat_tray.provide_is(root, Some(ctx2b))
+    let _ = root.fill()
+    chat_dock_node(root, m2b, "home", fn() { m2b.chat.get() }, l2b)
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t2b.set_a11y(true)
+  t2b.run_for(500.0)
+  let step2b_before = m2b.more.step_reveal.get().2
+  seam_hover_button(t2b, open_label, "m087_hover_dock_task_1", ms=200.0)
+  seam_tap_button(t2b, msg("chat_task_reveal_aria", args=[("title", "Docked Running Task")]), "m087_dock_reveal_msg_1")
+  debug_assert(spy2b.reveal_sig.get().0 == "m-t-dock" && spy2b.reveal_sig.get().1 == 1, "m087 tray_dock_show must set tc.reveal=(m-t-dock, 1), got " + spy2b.reveal_sig.get().0)
+  debug_assert(m2b.more.step_reveal.get().2 == step2b_before, "m087 tray_dock_show(1 taker) must NOT touch model step_reveal")
+  set_tray_chat_on(false)
+}
+
+// m091: home_page tray_home_claims full lifecycle (all Step 2 scenarios)
+test "tray_seam (b): home_page tray_home_claims full lifecycle (off/on/no-msgs/two-models/gen/uid/asked-while-unmounted/supersede/clear)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "m-h1", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("Home msg 1")] },
+    comma_app_state::Message::{ id: "m-h2", from: "Comma", at_ms: now + 1000L, parts: [comma_app_state::Part::Markdown("Home msg 2")] },
+  ]
+
+  // Scenario 1: tray_chat_on=false -> tray_home_claims allocates 0 nodes/links
+  set_tray_chat_on(false)
+  {
+    let m0 = seam_model(chat=msgs)
+    let diff_n = signals::ref_new(0)
+    let t0 = ui::Tester::tree(fn(root : view::View) {
+      let b = signals::live_node_count() + signals::live_link_count()
+      tray_home_claims(root, m0, true, msgs)
+      diff_n.v = (signals::live_node_count() + signals::live_link_count()) - b
+    }, w=200.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t0.run_for(50.0)
+    debug_assert(diff_n.v == 0, "m091 tray_chat_on=false must attach 0 reactions")
+  }
+
+  // Scenarios 2..7: tray_chat_on=true (m1 & m2 share identical user_id & workspace_gen so physical_equal is genuinely tested)
+  set_tray_chat_on(true)
+  let m1 = seam_model(chat=[]) // starts empty!
+  let m2 = seam_model(chat=msgs)
+  m1.user_id.set("u-same")
+  m2.user_id.set("u-same")
+  m2.ui.workspace_gen.set(m1.ui.workspace_gen.untracked())
+  let (ctx1, _spy1) = seam_make_ctx(m1)
+  let panel_v_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let m1_mounted = signals::signal(true)
+  let t_home = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = root.box(fn(p : view::View) {
+      chat_tray.provide_is(p, Some(ctx1))
+      let _ = p.box(fn(ch : view::View) { panel_v_ref.v = Some(ch) })
+    })
+    let _ = root.box(fn(s2 : view::View) { let _ = s2.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))); app_root(s2, m2) })
+    root.show(fn() { m1_mounted.get() }, fn(s1 : view::View) { let _ = s1.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))); app_root(s1, m1) })
+  }, w=1200.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t_home.run_for(200.0)
+  let pv = match panel_v_ref.v { Some(v) => v; None => { debug_assert(false, "no pv"); return } }
+  let ask_is_none = fn() -> Bool { match tray_home_ask.v { Some(s) => s.get() is None; None => true } }
+  let rev0 = m1.more.step_reveal.get().2
+  let m2_rev0 = m2.more.step_reveal.get().2
+
+  // Scenario 2: Home has 0 messages -> does NOT claim; m2 (same uid/gen) ignores & does NOT clear; once msgs arrive -> claims & clears!
+  shown_in_home(pv, m1, "m-h1")
+  t_home.run_for(200.0)
+  debug_assert(m2.more.step_reveal.get().2 == m2_rev0, "m091 m2 Home (same uid/gen) must ignore m1 ask via physical_equal")
+  debug_assert(m1.more.step_reveal.get().2 == rev0, "m091 empty m1 Home must wait for messages")
+  debug_assert(!ask_is_none(), "m091 m2 must NOT clear m1 ask while m1 waits")
+  m1.chat.set(msgs)
+  t_home.run_for(200.0)
+  let sr1 = m1.more.step_reveal.get()
+  debug_assert(sr1.0 == "home" && sr1.1 == "m-h1" && sr1.2 == rev0 + 1, "m091 m1 Home must claim m-h1 with seq+1")
+  debug_assert(ask_is_none(), "m091 ask must be cleared after claim")
+
+  // Scenario 3: workspace_gen changed -> clears ask, does NOT increment step_reveal
+  m1_mounted.set(false)
+  t_home.run_for(50.0)
+  shown_in_home(pv, m1, "m-h2")
+  m1.ui.workspace_gen.set(m1.ui.workspace_gen.untracked() + 1)
+  m1_mounted.set(true)
+  t_home.run_for(200.0)
+  debug_assert(m1.more.step_reveal.get().2 == rev0 + 1, "m091 workspace_gen mismatch must NOT increment step_reveal")
+  debug_assert(ask_is_none(), "m091 workspace_gen mismatch must clear ask")
+
+  // Scenario 4: user_id changed -> clears ask, does NOT increment step_reveal
+  m1_mounted.set(false)
+  t_home.run_for(50.0)
+  shown_in_home(pv, m1, "m-h2")
+  m1.user_id.set("u-1-new")
+  m1_mounted.set(true)
+  t_home.run_for(200.0)
+  debug_assert(m1.more.step_reveal.get().2 == rev0 + 1, "m091 user_id mismatch must NOT increment step_reveal")
+  debug_assert(ask_is_none(), "m091 user_id mismatch must clear ask")
+
+  // Scenario 5: Home unmounted before ask -> ask preserved until Home remounts and claims it
+  m1_mounted.set(false)
+  shown_in_home(pv, m1, "m-h2")
+  t_home.run_for(200.0)
+  debug_assert(!ask_is_none(), "m091 ask must survive while Home is unmounted")
+  m1_mounted.set(true)
+  t_home.run_for(200.0)
+  let sr2 = m1.more.step_reveal.get()
+  debug_assert(sr2.0 == "home" && sr2.1 == "m-h2" && sr2.2 == rev0 + 2, "m091 remounted Home must claim surviving m-h2 with seq+1")
+  debug_assert(ask_is_none(), "m091 ask must be cleared after remounted claim")
+
+  // Scenario 6: superseding ask while waiting -> only later ask revealed (seq +1, id == m-h2)
+  m1_mounted.set(false)
+  t_home.run_for(50.0)
+  shown_in_home(pv, m1, "m-h1")
+  shown_in_home(pv, m1, "m-h2")
+  m1_mounted.set(true)
+  t_home.run_for(200.0)
+  let sr3 = m1.more.step_reveal.get()
+  debug_assert(sr3.0 == "home" && sr3.1 == "m-h2" && sr3.2 == rev0 + 3, "m091 superseding ask must reveal m-h2 with seq+1")
+  debug_assert(ask_is_none(), "m091 ask must be cleared after superseding claim")
+
+  // Scenario 7: empty id clears prior ask -> seq unchanged
+  m1_mounted.set(false)
+  t_home.run_for(50.0)
+  shown_in_home(pv, m1, "m-h1")
+  shown_in_home(pv, m1, "")
+  m1_mounted.set(true)
+  t_home.run_for(200.0)
+  debug_assert(m1.more.step_reveal.get().2 == rev0 + 3, "m091 empty id must cancel prior ask without incrementing step_reveal")
+  debug_assert(ask_is_none(), "m091 empty id must leave ask cleared")
+  set_tray_chat_on(false)
+}
+
+// m085, m092: chat_link_hover and proposal_more use tray_layer Hover (None vs Some)
+test "tray_seam (b): chat_link_hover (m085) and proposal_more (m092) use tray_layer Hover (None vs Some)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+
+  // m092: proposal_more Hover=None vs Hover=Some(pl)
+  {
+    let m1 = seam_model()
+    let fl1 = comma_ui::Layer::new()
+    let (ctx_none, _s1) = seam_make_ctx(m1, layer=fn(_u : TrayLayerUse) { None })
+    let t1 = ui::Tester::tree(fn(root : view::View) {
+      comma_ui::layer_node(root, fl1)
+      set_chat_layer(fl1)
+      let _ = root.box(fn(panel : view::View) {
+        chat_tray.provide_is(panel, Some(ctx_none))
+        proposal_more(panel, [("Alpha", ""), ("Beta", "")])
+      })
+    }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t1.set_a11y(true)
+    t1.run_for(100.0)
+    let fl1_n0 = seam_layer_children(fl1)
+    let btns1 = t1.all(view::Role::Button)
+    debug_assert(btns1.length() > 0, "m092 proposal_more button must exist (None)")
+    t1.move_to(btns1[0].rect.0 + btns1[0].rect.2 * 0.5, btns1[0].rect.1 + btns1[0].rect.3 * 0.5)
+    t1.run_for(400.0)
+    debug_assert(seam_layer_children(fl1) == fl1_n0, "m092 proposal_more Hover=None must not mount into foreign layer")
+    chat_layer_ref.v = None
+
+    let m2 = seam_model()
+    let fl2 = comma_ui::Layer::new()
+    let pl2 = comma_ui::Layer::new()
+    let (ctx_some, _s2) = seam_make_ctx(m2, layer=fn(u : TrayLayerUse) { match u { TrayLayerUse::Hover => Some(pl2); _ => None } })
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      comma_ui::layer_node(root, fl2)
+      set_chat_layer(fl2)
+      let _ = root.box(fn(panel : view::View) {
+        comma_ui::layer_node(panel, pl2)
+        chat_tray.provide_is(panel, Some(ctx_some))
+        proposal_more(panel, [("Alpha", ""), ("Beta", "")])
+      })
+    }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t2.set_a11y(true)
+    t2.run_for(100.0)
+    let fl2_n0 = seam_layer_children(fl2)
+    let pl2_n0 = seam_layer_children(pl2)
+    let btns2 = t2.all(view::Role::Button)
+    debug_assert(btns2.length() > 0, "m092 proposal_more button must exist (Some)")
+    t2.move_to(btns2[0].rect.0 + btns2[0].rect.2 * 0.5, btns2[0].rect.1 + btns2[0].rect.3 * 0.5)
+    t2.run_for(400.0)
+    debug_assert(seam_layer_children(fl2) == fl2_n0, "m092 proposal_more Hover=Some must not mount into foreign layer")
+    debug_assert(seam_layer_children(pl2) > pl2_n0, "m092 proposal_more Hover=Some must mount hover card into panel layer")
+    chat_layer_ref.v = None
+  }
+
+  // m085: chat_link_hover Hover=None vs Hover=Some(pl) via real message_node markdown link
+  {
+    let now = comma_app_state::fixture_now_ms
+    let link_msg = comma_app_state::Message::{
+      id: "m-link", from: "Comma", at_ms: now,
+      parts: [comma_app_state::Part::Markdown("See [the fix](https://linear.app/acme/settings) now.")],
+    }
+    let tile = "Linear · linear.app/acme/settings"
+    let m1 = seam_model(chat=[link_msg])
+    let fl1 = comma_ui::Layer::new()
+    let (ctx_none, _s1) = seam_make_ctx(m1, layer=fn(_u : TrayLayerUse) { None })
+    let t1 = ui::Tester::tree(fn(root : view::View) {
+      comma_ui::layer_node(root, fl1)
+      set_chat_layer(fl1)
+      let _ = root.box(fn(panel : view::View) {
+        let _ = panel.fill()
+        chat_tray.provide_is(panel, Some(ctx_none))
+        let _ = message_node(panel, link_msg, m1.tasks.untracked(), model=m1)
+      })
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t1.run_for(200.0)
+    let fl1_n0 = seam_layer_children(fl1)
+    seam_hover_words(t1, "the fix", "m085_link_none", ms=500.0)
+    debug_assert(seam_layer_children(fl1) == fl1_n0 && !seam_has_words(t1, tile), "m085 chat_link_hover Hover=None must not mount preview into foreign layer")
+    chat_layer_ref.v = None
+
+    let m2 = seam_model(chat=[link_msg])
+    let fl2 = comma_ui::Layer::new()
+    let pl2 = comma_ui::Layer::new()
+    let (ctx_some, _s2) = seam_make_ctx(m2, layer=fn(u : TrayLayerUse) { match u { TrayLayerUse::Hover => Some(pl2); _ => None } })
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      comma_ui::layer_node(root, fl2)
+      set_chat_layer(fl2)
+      let _ = root.box(fn(panel : view::View) {
+        let _ = panel.fill()
+        comma_ui::layer_node(panel, pl2)
+        chat_tray.provide_is(panel, Some(ctx_some))
+        let _ = message_node(panel, link_msg, m2.tasks.untracked(), model=m2)
+      })
+    }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t2.run_for(200.0)
+    let fl2_n0 = seam_layer_children(fl2)
+    let pl2_n0 = seam_layer_children(pl2)
+    seam_hover_words(t2, "the fix", "m085_link_some", ms=500.0)
+    debug_assert(seam_layer_children(fl2) == fl2_n0, "m085 chat_link_hover Hover=Some must not mount into foreign layer")
+    debug_assert(seam_layer_children(pl2) > pl2_n0 && seam_has_words(t2, tile), "m085 chat_link_hover Hover=Some must mount preview into panel layer")
+    chat_layer_ref.v = None
+  }
+  ui::set_pointing(None)
+}
+
+// m084: chat_activity_card activity_focus_card tray_then_main1 uses anchor
+test "tray_seam (b): chat_activity_card activity_focus_card tray_then_main1 uses anchor" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let m = seam_model()
+  let (ctx, spy) = seam_make_ctx(m)
+  let pl = comma_ui::Layer::new()
+  let focus_tasks = m.tasks.untracked()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, pl)
+    let _ = root.box(fn(panel : view::View) {
+      chat_tray.provide_is(panel, Some(ctx))
+      let anchor = panel.box(fn(a : view::View) {
+        let _ = a.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(32.0)))
+        let _ = words_node(a, fn() { "Anchor" }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+      })
+      activity_focus_card(pl, anchor, m, fn() {
+        ActivityCardFocus::{ mode: ActivityCardMode::Working, tasks: focus_tasks }
+      })
+    })
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(100.0)
+  seam_hover_words(t, "Anchor", "m084_anchor", ms=400.0)
+  seam_tap_words(t, "整理 Q4 季度报告", "m084_activity_focus_card_row")
+  debug_assert(spy.to_main_n.v == 1, "m084 activity_focus_card row press must use anchor identity -> to_main=1")
+  ui::set_pointing(None)
+}
+
+// m001: agent_browser_trigger_node shown_in_main_window
+test "tray_seam (b): agent_browser_trigger_node calls shown_in_main_window" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = seam_model()
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetHeaderBinding(
+    Some(comma_app_state::AgentBrowserBinding::{
+      workspace_id: "ws-own", agent_id: "ag-1", conversation_id: "home",
+      participant_id: "p-1", session_id: "sess-1", shared_storage: false,
+    }),
+  )))
+  let (ctx, spy) = seam_make_ctx(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    agent_browser_trigger_node(root, m)
+  }, w=400.0, h=100.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(150.0)
+  seam_tap_button(t, msg("chat_browser_open"), "m001_agent_browser_trigger")
+  debug_assert(spy.to_main_n.v == 1, "m001 agent_browser_trigger_node click in tray must call to_main=1")
+}
+
+// m083: composer_extras DictationFailed permission shown_in_main_window
+test "tray_seam (b): composer_extras DictationFailed permission calls shown_in_main_window" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = seam_model()
+  let (ctx, spy) = seam_make_ctx(m)
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = compact_composer(root, field, fn(_s : String) { () }, keeps_draft=false, dictates=m)
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(150.0)
+  seam_tap_button(t, msg("ui_ai_voice_input"), "m083_start_voice_perm")
+  m.more.dictation.set(comma_app_state::Dictation::DictationFailed("permission"))
+  t.run_for(150.0)
+  debug_assert(spy.to_main_n.v == 1, "m083 composer_extras DictationFailed(permission) must call to_main=1")
+}
+
+// m066, m067, m068, m069, m070: inline_video_node 3 Video layer sites (None & Some) + fallback file card tray_then_main & tray_open_in
+test "tray_seam (b): inline_video_node Video layer (m066/m067/m068) and fallback card (m069/m070)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  foi_apps([("app.markup", "Markup")])
+  let vf = comma_app_state::ChatFile::{ message: "m-v", index: 0, name: "demo.mp4", mime: "video/mp4", kind: "video", path: "", size: 4096L, local: false, hosted: false }
+
+  // Video=None: fl gets 0 descendants (m066), falls back to file card (m067/m068), no Open with (m070), tap calls to_main=1 (m069)
+  let m1 = seam_model()
+  let fl1 = comma_ui::Layer::new()
+  let (ctx_none, spy1) = seam_make_ctx(m1, layer=fn(_u : TrayLayerUse) { None })
+  let fl1_n0 = signals::ref_new(0)
+  let t1 = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, fl1)
+    fl1_n0.v = seam_layer_children(fl1)
+    set_chat_layer(fl1)
+    let _ = root.box(fn(panel : view::View) {
+      chat_tray.provide_is(panel, Some(ctx_none))
+      inline_video_node(panel, m1, vf)
+    })
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t1.set_a11y(true)
+  t1.run_for(200.0)
+  debug_assert(seam_layer_children(fl1) == fl1_n0.v, "m066 inline_video_node Video=None must not mount SpanReader in foreign layer")
+  debug_assert(seam_has_words(t1, "demo.mp4"), "m067/m068 inline_video_node Video=None must fall back to file card")
+  debug_assert(t1.query(view::Role::Button, label=msg("ui_file_open_in")) is None, "m070 inline_video_node fallback must suppress Open with")
+  seam_tap_words(t1, "demo.mp4", "m069_video_fallback_open")
+  debug_assert(spy1.to_main_n.v == 1, "m069 inline_video_node fallback open must call to_main=1")
+  chat_layer_ref.v = None
+
+  // Video=Some(pl2) with chat_layer()=None: SpanReader mounts in pl2 (m066) and player mounts instead of fallback card (m067/m068)
+  let m2 = seam_model()
+  let pl2 = comma_ui::Layer::new()
+  let (ctx_some, _spy2) = seam_make_ctx(m2, layer=fn(u : TrayLayerUse) { match u { TrayLayerUse::Video => Some(pl2); _ => None } })
+  let pl2_n0 = signals::ref_new(0)
+  chat_layer_ref.v = None
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(panel : view::View) {
+      comma_ui::layer_node(panel, pl2)
+      pl2_n0.v = seam_layer_children(pl2)
+      chat_tray.provide_is(panel, Some(ctx_some))
+      inline_video_node(panel, m2, vf)
+    })
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t2.set_a11y(true)
+  t2.run_for(200.0)
+  debug_assert(seam_layer_children(pl2) > pl2_n0.v, "m066 inline_video_node Video=Some must mount SpanReader into panel layer")
+  debug_assert(!seam_has_words(t2, "demo.mp4"), "m067/m068 inline_video_node Video=Some (with chat_layer=None) must mount player, not fallback card")
+  chat_layer_ref.v = None
+  foi_apps([])
+}
+
+// m071: message_files_node tray_compared renders doorway and unmounting the tray leaves the comparison's difference job in place
+test "tray_seam (b): message_files_node tray_compared renders doorway and unmounting the tray leaves the comparison's difference job in place" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let png = seam_tiny_png()
+  let md_src = "![before](before.png) ![after](after.png)"
+  let msg_row = comma_app_state::Message::{
+    id: "m-cmp", from: "Comma", at_ms: now,
+    parts: [comma_app_state::Part::Markdown(md_src)],
+  }
+  let f0 = comma_app_state::ChatFile::{ message: "m-cmp", index: 0, name: "before.png", mime: "image/png", kind: "image", path: "", size: 128L, local: false, hosted: false }
+  let f1 = comma_app_state::ChatFile::{ message: "m-cmp", index: 1, name: "after.png", mime: "image/png", kind: "image", path: "", size: 128L, local: false, hosted: false }
+  let files = [f0, f1]
+  let m = seam_model(chat=[msg_row])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles(files))
+  more_fed(m, comma_app_state::MoreFeed::Media(comma_app_state::picture_key(f0), comma_app_state::MediaState::MediaHere(png, "image/png")))
+  more_fed(m, comma_app_state::MoreFeed::Media(comma_app_state::picture_key(f1), comma_app_state::MediaState::MediaHere(png, "image/png")))
+
+  // Both main window (no chat_tray) and tray panel (with chat_tray, mountable) live in the same Tester tree
+  // so main window stays mounted while tray mounts, taps doorway, and unmounts.
+  let (ctx, spy) = seam_make_ctx(m)
+  let mounted = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = root.box(fn(main_box : view::View) {
+      let _ = main_box.height(view::Live::Is(Some(200.0)))
+      let _ = message_node(main_box, msg_row, m.tasks.untracked(), model=m)
+    })
+    root.show(fn() { mounted.get() }, fn(slot : view::View) {
+      let _ = slot.height(view::Live::Is(Some(200.0)))
+      chat_tray.provide_is(slot, Some(ctx))
+      let _ = message_node(slot, msg_row, m.tasks.untracked(), model=m)
+    })
+  }, w=400.0, h=450.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(150.0)
+  let pairs = before_after_pairs([md_src], files)
+  let cmps = comparisons_of(m, files, pairs)
+  debug_assert(cmps.length() == 1, "m071 precondition: 1 image comparison expected")
+  let cid = cmps[0].id
+  let (_, gen0) = difference_of(m, cmps[0])
+  debug_assert(gen0 > 0, "m071 precondition: main window difference job must be registered")
+  let before_ok = match difference_jobs.get(cid) { Some(j) => j.gen == gen0; None => false }
+  debug_assert(before_ok, "m071 precondition: difference_jobs must hold gen0 before tray mounts")
+
+  // Mount tray, tap doorway, unmount tray -> main window's difference_jobs entry must survive with same gen0!
+  mounted.set(true)
+  t.run_for(200.0)
+  seam_tap_button(t, msg("chat_image_compare_title"), "m071_tray_compared_doorway")
+  debug_assert(spy.to_main_n.v == 1, "m071 tray_compared doorway must call to_main=1")
+  mounted.set(false)
+  t.run_for(100.0)
+  let after_ok = match difference_jobs.get(cid) { Some(j) => j.gen == gen0; None => false }
+  debug_assert(after_ok, "m071 unmounting tray must NOT drop main window's difference_jobs entry")
+  drop_difference(cid)
+}
+
+// m093: router_thread_ui thread_reply_bar_node shown_in_main_window
+test "tray_seam (b): router_thread_ui thread_reply_bar_node calls shown_in_main_window" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "rt-root", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("Thread root")] },
+  ]
+  let m = seam_model(chat=msgs)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Bars([
+    comma_app_state::ThreadBar::{ root: "rt-root", replies: 2, last_reply_at_ms: now + 1000L, last_reply: "rt-r2", last_reply_seq: 2L, read_seq: 2L, unread: false, muted: false, pending_card: false, faces: [] },
+  ])))
+  let (ctx, spy) = seam_make_ctx(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    thread_reply_bar_node(root, m, "rt-root", false)
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+  let btns = t.all(view::Role::Button)
+  debug_assert(btns.length() > 0, "m093 thread_reply_bar_node must render reply bar button")
+  t.tap(btns[0].rect.0 + btns[0].rect.2 / 2.0, btns[0].rect.1 + btns[0].rect.3 / 2.0)
+  t.run_for(200.0)
+  debug_assert(spy.to_main_n.v == 1, "m093 thread_reply_bar_node click in tray must call to_main=1")
+}

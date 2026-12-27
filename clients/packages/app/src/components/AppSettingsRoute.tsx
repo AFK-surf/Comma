@@ -102,6 +102,7 @@ import {
 } from "./notifications/notificationSound";
 import { ShellIconButtonControl } from "./ShellIconButton";
 import { useCommaAuth } from "./auth-context";
+import { homeSpacesEnabledIn, useHomeSpacesEnabled } from "./homeSpacesFlag";
 import { useAppShortcutCopy } from "./shortcuts/appShortcutCopy";
 import { UserAvatar } from "./UserAvatar";
 import { LinkProviderIcon } from "./links/linkPreviewCards";
@@ -782,10 +783,12 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     }
   }
   const [savingFlags, setSavingFlags] = useState({
+    home_spaces: false,
     proactivity: false,
   });
   function desktopFlagSection(
     id: keyof typeof savingFlags,
+    enabled: boolean,
     title: string,
     label: string,
     description: string
@@ -800,14 +803,14 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
           description,
           control: {
             type: "toggle",
-            checked: proactivityOffered,
+            checked: enabled,
             disabled: savingFlags[id] || workspacesList?.status !== "ready",
             onChange: (event) => {
               const next = event.target.checked;
               setSavingFlags((current) => ({ ...current, [id]: true }));
               void call("workspace.updateDesktopFlags", {
-                proactivity_enabled: next,
-              })
+                [`${id}_enabled`]: next,
+              } as Record<`${typeof id}_enabled`, boolean>)
                 .catch(() => toast.error(m.settings_label_changes_failed()))
                 .finally(() =>
                   setSavingFlags((current) => ({ ...current, [id]: false }))
@@ -1023,8 +1026,11 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   // In a browser, the desktop app's controls stay live and offer the Mac app.
   const desktopOnly = needsDesktopApp();
 
+  const homeSpaces = useHomeSpacesEnabled();
   const settingsShortcutDefinitions = appShortcutDefinitions.filter(
-    (definition) => !(guest && guestHiddenShortcutIds.has(definition.id))
+    (definition) =>
+      !(guest && guestHiddenShortcutIds.has(definition.id)) &&
+      (homeSpaces || definition.id !== "toggle-page-sidebar")
   );
   const generalShortcutCopy = useAppShortcutCopy();
   // `pending` covers a native write in flight from *any* Main window, which is
@@ -3100,7 +3106,15 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
               ...(auth.authenticated && !guest
                 ? [
                     desktopFlagSection(
+                      "home_spaces",
+                      homeSpacesEnabledIn(workspacesList),
+                      m.settings_debug_home_spaces_title(),
+                      m.settings_debug_home_spaces(),
+                      m.settings_debug_home_spaces_description()
+                    ),
+                    desktopFlagSection(
                       "proactivity",
+                      proactivityOffered,
                       m.settings_debug_proactivity_title(),
                       m.settings_debug_proactivity(),
                       m.settings_debug_proactivity_description()

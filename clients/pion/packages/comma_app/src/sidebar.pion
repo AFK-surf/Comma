@@ -814,11 +814,9 @@ pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
     let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).shrink(view::Live::Is(0.0)).laid_nowhere(view::Live::By(whole))
     // (`pr-lg`, and `pl-xs` with no tab, else `pl-lg`)
     .padding(view::Live::By(fn() { (if bare() { comma_tokens::space_xs } else { comma_tokens::space_lg }, 0.0, comma_tokens::space_lg, 0.0) }))
-    // (the room the tabs have: the sidebar less its header's insets, `+` and, inside a Task, the whiteboard button)
-    let has_board = fn() { m.whiteboard_enabled() && wb_active_task_id(m) != "" }
+    // (the room the tabs have: the sidebar less its header's insets and `+`)
     let room = fn() {
-      let btns = if has_board() { 2.0 } else { 1.0 }
-      width.get() - comma_tokens::space_lg * 2.0 - comma_ui::tw(7.0) * btns - comma_tokens::space_sm * btns
+      width.get() - comma_tokens::space_lg * 2.0 - comma_ui::tw(7.0) - comma_tokens::space_sm
     }
     // A new tab changes the space left for the add button at once. Use the
     // target width so the glide on close is still checked frame by frame.
@@ -829,15 +827,6 @@ pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
       sidebar_strip(strip, f, shown, room, span)
     })
     sidebar_add_tab(head, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(""))) })
-    head.show(has_board, at_once=true, fn(bv : view::View) -> Unit {
-      let _ = bv.shrink(view::Live::Is(0.0))
-      sidebar_open_board_btn(bv, fn() {
-        let tid = signals::untracked(fn() { wb_active_task_id(m) })
-        if tid != "" {
-          m.open_default_board(tid, msg("whiteboard_default_title"))
-        }
-      })
-    })
     let _ = head.box(fn(rule : view::View) -> Unit {
       let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
     })
@@ -1510,17 +1499,6 @@ pub fn sidebar_add_tab(parent : view::View, press : () -> Unit) -> Unit {
     let _ = b.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(b)) }))
     let _ = comma_ui::icon_node(b, ic("PlusSmallIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().sidebar_icon_primary })
-  })
-}
-
-///|
-/// Right sidebar header entry button to open or re-open the current conversation's whiteboard.
-pub fn sidebar_open_board_btn(parent : view::View, press : () -> Unit) -> Unit {
-  let _ = plain_button(parent, fn() { msg("whiteboard_open") }, press, fn(b : view::View) {
-    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-    let _ = b.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(b)) }))
-    let _ = comma_ui::icon_node(b, ic("ShapesPlusXSquareCircleIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().sidebar_icon_primary })
   })
 }
 

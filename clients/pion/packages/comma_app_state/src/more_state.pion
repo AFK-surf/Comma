@@ -573,7 +573,7 @@ pub struct SkillRow {
 ///|
 /// The built-in skills the composer's `/` lists as Tools, in their order (toolCommands.tsx): each offered where the
 /// workspace has that skill, whatever its activation.
-pub let tool_command_skills : Array[String] = ["computer-use", "browser-use", "new-task"]
+pub let tool_command_skills : Array[String] = ["computer-use", "browser-use", "new-task", "mini-app-builder"]
 
 ///|
 /// Whether `id` is one of the `/` menu's Tools (toolCommands.tsx `toolCommand`).
@@ -1147,6 +1147,27 @@ pub fn chat_file_key(f : ChatFile) -> String {
 }
 
 ///|
+/// Blob UUID associated with a chat media key (`att:<msg>:<idx>`), if provided by the server's `blob_ref.uuid`.
+pub fn AppModel::chat_file_blob_uuid_by_key(self : AppModel, key : String) -> String {
+  let norm = original_key(key)
+  if norm == "" {
+    return ""
+  }
+  for kv in self.more.chat_file_blobs.get() {
+    if kv.0 == norm {
+      return kv.1
+    }
+  }
+  ""
+}
+
+///|
+/// Blob UUID associated with a `ChatFile`, if available.
+pub fn AppModel::chat_file_blob_uuid(self : AppModel, f : ChatFile) -> String {
+  self.chat_file_blob_uuid_by_key(chat_file_key(f))
+}
+
+///|
 /// The media key of a file a message names by its path in the workspace's files (`/uploads/…`, `/task/…`).
 pub fn path_media_key(path : String) -> String {
   "file:" + path
@@ -1394,6 +1415,7 @@ pub enum MoreFeed {
   ConnectionBack(Int)
   DocumentSources(Array[(String, String, String)])
   ChatFiles(Array[ChatFile])
+  ChatFileBlobs(Array[(String, String)])
   ChatReplies(Array[ReplyLink])
   ChatReplyPreviews(Array[(String, comma_protocol::ReplyPreview)])
   ChatQuestionAnswers(Array[String])
@@ -1489,6 +1511,8 @@ pub enum MoreFeed {
   TaskOrders(Array[(String, Array[String])])
   // What each Task's card wears beside its title (its labels, origin, pull request, Loop …), by Task.
   TaskMeta(Array[TaskMeta])
+  // Comma Mini App build Tasks: `(task_id, mini_app)`.
+  TaskMiniApps(Array[(String, TaskMiniApp)])
   // The Tasks listed that may not be archived, each with why (`not_finished`, or `unavailable` for anything else).
   TaskArchiveBans(Array[(String, String)])
   // Snapshots carried on `conversation_ref` message blocks, used when a referenced Task is not in `tasks`.
@@ -2466,6 +2490,7 @@ pub struct MoreState {
   // How many times the connection came back (`MoreFeed::ConnectionBack`): faces whose read failed read again on it.
   connection_back : signals::Signal[Int]
   chat_files : signals::Signal[Array[ChatFile]]
+  chat_file_blobs : signals::Signal[Array[(String, String)]]
   workspace_generation : signals::Signal[Int]
   chat_replies : signals::Signal[Array[ReplyLink]]
   chat_reply_previews : signals::Signal[Array[(String, comma_protocol::ReplyPreview)]]
@@ -2595,6 +2620,7 @@ pub struct MoreState {
   task_previews : signals::Signal[Array[(String, TaskPreviewState)]]
   task_orders : signals::Signal[Array[(String, Array[String])]]
   task_meta : signals::Signal[Array[TaskMeta]]
+  task_mini_apps : signals::Signal[Array[(String, TaskMiniApp)]]
   // (`TaskArchiveBans`; None: no host has said, a Task's own state tells)
   task_archive_bans : signals::Signal[Option[Array[(String, String)]]]
   task_ref_misses : signals::Signal[Array[String]]
@@ -3285,6 +3311,7 @@ pub fn MoreState::new() -> MoreState {
     attach_failed: Map::new(),
     connection_back: signals::signal(0),
     chat_files: signals::signal([]),
+    chat_file_blobs: signals::signal([]),
     workspace_generation: signals::signal(0),
     chat_replies: signals::signal([]),
     chat_reply_previews: signals::signal([]),
@@ -3379,6 +3406,7 @@ pub fn MoreState::new() -> MoreState {
     task_previews: signals::signal([]),
     task_orders: signals::signal([]),
     task_meta: signals::signal([]),
+    task_mini_apps: signals::signal([]),
     task_archive_bans: signals::signal(None),
     task_ref_misses: signals::signal([]),
     task_ref_archived: signals::signal([]),
@@ -3474,6 +3502,7 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.file_opens.set([])
   self.workspace_generation.set(self.workspace_generation.untracked() + 1)
   self.chat_files.set([])
+  self.chat_file_blobs.set([])
   self.chat_replies.set([])
   self.chat_reply_previews.set([])
   self.chat_question_answers.set([])
@@ -3513,6 +3542,7 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.task_previews.set([])
   self.task_orders.set([])
   self.task_meta.set([])
+  self.task_mini_apps.set([])
   self.task_archive_bans.set(None)
   self.task_ref_snapshots.set([])
   self.task_ref_facts.set([])
@@ -4124,7 +4154,11 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::FileOpen(key, st) => s.file_opens.set(with_pair(signals::untracked(fn() { s.file_opens.get() }), key, st))
     MoreFeed::ChatDownload(key, st) => s.chat_downloads.set(with_pair(signals::untracked(fn() { s.chat_downloads.get() }), key, st))
     MoreFeed::DocumentSources(xs) => s.document_sources.set(xs)
-    MoreFeed::ChatFiles(xs) => s.chat_files.set(xs)
+    MoreFeed::ChatFiles(xs) => {
+      s.chat_files.set(xs)
+      self.sync_board_chat_returns()
+    }
+    MoreFeed::ChatFileBlobs(xs) => s.chat_file_blobs.set(xs)
     MoreFeed::ChatReplies(xs) => s.chat_replies.set(xs)
     MoreFeed::ChatReplyPreviews(xs) => s.chat_reply_previews.set(xs)
     MoreFeed::ChatQuestionAnswers(xs) => s.chat_question_answers.set(xs)
@@ -4315,6 +4349,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::TaskPreviews(tp) => s.task_previews.set(tp)
     MoreFeed::TaskOrders(to) => s.task_orders.set(to)
     MoreFeed::TaskMeta(ms) => if signals::untracked(fn() { s.task_meta.get() }) != ms { s.task_meta.set(ms) }
+    MoreFeed::TaskMiniApps(xs) => if signals::untracked(fn() { s.task_mini_apps.get() }) != xs { s.task_mini_apps.set(xs) }
     MoreFeed::TaskArchiveBans(bans) => if s.task_archive_bans.untracked() != Some(bans) { s.task_archive_bans.set(Some(bans)) }
     MoreFeed::TaskRefArchived(ids) => if signals::untracked(fn() { s.task_ref_archived.get() }) != ids { s.task_ref_archived.set(ids) }
     MoreFeed::TaskMentionFacts(xs) => if s.task_mention_facts.untracked() != xs { s.task_mention_facts.set(xs) }

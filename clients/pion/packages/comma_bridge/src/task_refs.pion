@@ -92,6 +92,66 @@ fn Bridge::publish_task_mention_facts(self : Bridge) -> Unit {
     })
   }
   self.fed(comma_app_state::MoreFeed::TaskMentionFacts(out))
+  self.publish_task_mini_apps()
+}
+
+// Publishes the task_id -> TaskMiniApp projection from the main task list, fetched task_summaries
+// (`self.task_refs.known`, covering tasks outside the first 50-item page or in other groups), and open hover previews.
+fn Bridge::publish_task_mini_apps(self : Bridge) -> Unit {
+  let f = self.follow
+  let core = self.ports.core
+  let ma_ver = (self.tasks_ver, core.task_summary_version(), core.task_ref_preview_version())
+  if ma_ver == f.mini_apps_ver {
+    return
+  }
+  f.mini_apps_ver = ma_ver
+  let mini_apps : Array[(String, comma_app_state::TaskMiniApp)] = []
+  let seen_mini_ids : Array[String] = []
+  for t in self.tasks_seen {
+    match t.mini_app {
+      Some(ma) => {
+        mini_apps.push((t.id, comma_app_state::TaskMiniApp::{ app_id: ma.app_id, name: ma.name, latest_version: ma.latest_version, group_id: t.group_id, is_collab: t.together.length() > 0, review_version: t.review_version.unwrap_or(0L) }))
+        seen_mini_ids.push(t.id)
+      }
+      None => ()
+    }
+  }
+  let known_ids = self.task_refs.known.keys()
+  known_ids.sort()
+  for id in known_ids {
+    if !seen_mini_ids.contains(id) {
+      match self.task_refs.known.get(id) {
+        Some(t) =>
+          match t.mini_app {
+            Some(ma) => {
+              mini_apps.push((id, comma_app_state::TaskMiniApp::{ app_id: ma.app_id, name: ma.name, latest_version: ma.latest_version, group_id: t.group_id, is_collab: t.together.length() > 0, review_version: t.review_version.unwrap_or(0L) }))
+              seen_mini_ids.push(id)
+            }
+            None => ()
+          }
+        None => ()
+      }
+    }
+  }
+  for x in core.task_ref_previews() {
+    if !seen_mini_ids.contains(x.1) {
+      match x.2 {
+        comma_core::RefPreview::Ready(p) =>
+          match p.mini_app {
+            Some(ma) => {
+              mini_apps.push((x.1, comma_app_state::TaskMiniApp::{ app_id: ma.app_id, name: ma.name, latest_version: ma.latest_version, group_id: x.0, is_collab: false, review_version: 0L }))
+              seen_mini_ids.push(x.1)
+            }
+            None => ()
+          }
+        _ => ()
+      }
+    }
+  }
+  if mini_apps != f.mini_apps_seen {
+    f.mini_apps_seen = mini_apps
+    self.fed(comma_app_state::MoreFeed::TaskMiniApps(mini_apps))
+  }
 }
 
 // The previews of the cards that show, as the core has them. A preview says no Loop: the Task's own, as the list or its

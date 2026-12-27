@@ -32,6 +32,16 @@ const icons = {
   car: glyphs.carOutlined,
   clock: glyphs.clockOutlined,
   info: glyphs.infoOutlined,
+  // What a view tree can name besides the card glyphs (viewTree.ts `VIEW_ICONS`).
+  calendar: glyphs.calendarDaysOutlined,
+  location: glyphs.mapPinOutlined,
+  bell: glyphs.bellOutlined,
+  // A `status`'s glyph in a view.
+  "status-done": glyphs.checkCircleFilled,
+  "status-active": glyphs.progressRingOutlined,
+  "status-waiting": glyphs.alertCircleFilled,
+  "status-failed": glyphs.xCircleFilled,
+  "status-todo": glyphs.circleDottedOutlined,
 };
 
 const markup = Object.fromEntries(

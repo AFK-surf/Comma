@@ -4,6 +4,8 @@ import { cardEngine, type CardEngine, type CardOutgoing } from "./cards";
 import { cardCss } from "./cardStyles";
 import { cardTokenDefaults } from "./cardTokenDefaults";
 import { dynamicUiLevel } from "./level";
+import { viewDrawing } from "./viewDraw";
+import type { ViewStatus, ViewTone } from "./viewTree";
 
 /** Fixed package resources. Generated content enters only through the bound port. */
 export const dynamicUiUrl = "comma-ui://runtime/";
@@ -130,7 +132,8 @@ function workerBootstrap(resources: string[], data: unknown, state: unknown) {
 export function runtimeBootstrap(
   workerSource: string,
   createCards: typeof cardEngine,
-  level: number
+  level: number,
+  createDrawing: typeof viewDrawing
 ) {
   const messageEncoder = new TextEncoder();
   // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
@@ -436,6 +439,7 @@ export function runtimeBootstrap(
         state,
         theme,
         icons,
+        logos,
         tokens,
         seed,
         locale,
@@ -749,6 +753,12 @@ export function runtimeBootstrap(
           if (typeof w !== "string") return true;
           const t = w.trim();
           if (!t || t.length > 80) return true;
+          // This frame draws a view in a chat, never in a Home tile.
+          const sized = /^\$size\s*(!=|=)([\s\S]*)$/.exec(t);
+          if (sized) {
+            const named = sized[2]!.split("|").some((name) => name.trim() === "chat");
+            return sized[1] === "!=" ? !named : named;
+          }
           const ne = t.indexOf("!=");
           if (ne > 0) {
             const k = t.slice(0, ne).trim();
@@ -794,6 +804,26 @@ export function runtimeBootstrap(
         const with1 = (k: string, v: Scalar) => ({ ...viewState, [k]: v });
         let nodeCount = 0;
         let chartSeq = 0;
+        const draw = createDrawing();
+        const svgNs = "http://www.w3.org/2000/svg";
+        // What the part being built stands in, as DeclarativeUiView.tsx's contexts say:
+        // the room its figures are laid out for and the type its row of figures shares.
+        type Around = {
+          room: number;
+          /** Figures of a row stand on one line at their foot. */
+          even?: boolean;
+          cap?: () => number;
+        };
+        let around: Around = { room: draw.VIEW_ROOM.chat };
+        const within = <T>(next: Partial<Around>, build: () => T): T => {
+          const held = around;
+          around = { ...held, ...next };
+          try {
+            return build();
+          } finally {
+            around = held;
+          }
+        };
         // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
         const el = (tag: string, cls?: string) => {
           const e = document.createElement(tag);
@@ -824,11 +854,74 @@ export function runtimeBootstrap(
               ? "danger"
               : tone === "brand"
                 ? "primary"
-                : tone === "warning"
-                  ? "warning"
+                : tone === "warning" || tone === "info"
+                  ? tone
                   : "";
         // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
-        const gapOf = (g: unknown, fallback: "md" | "lg") =>
+        const thin = (color: string, pct: number) =>
+          `color-mix(in srgb, ${color} ${pct}%, transparent)`;
+        const inkAt = (pct: number) => thin("var(--color-text-primary)", pct);
+        // The colour a drawing takes in a tone; the ink where it names none.
+        const TONES: Record<string, string> = {
+          neutral: inkAt(86),
+          muted: inkAt(40),
+          brand: "var(--wc-accent)",
+          info: "var(--color-blue-500)",
+          success: "var(--color-fg-success-primary)",
+          warning: "var(--color-fg-warning-primary)",
+          error: "var(--color-fg-error-primary)",
+        };
+        const toneInk = (tone: unknown) =>
+          (typeof tone === "string" && Object.hasOwn(TONES, tone)
+            ? TONES[tone]
+            : undefined) ?? TONES.neutral!;
+        // A drawing's own tone, else the ink.
+        const hueOf = (tone: unknown) => {
+          const fill = toneInk(tone);
+          return {
+            toned: typeof tone === "string" && tone !== "neutral",
+            fill,
+            depths: [fill, thin(fill, 55), thin(fill, 32), thin(fill, 18)],
+          };
+        };
+        const SERIES = [
+          "var(--color-text-primary)",
+          "var(--wc-accent)",
+          inkAt(40),
+          inkAt(20),
+        ];
+        // Runs `fn` now, and at each change of the state where one of `templates` reads it.
+        const live = (templates: unknown[], fn: () => void) =>
+          templates.some((t) => typeof t === "string" && /[{}]/.test(t))
+            ? bind(fn)
+            : fn();
+        const svgEl = (tag: string, props: Record<string, string | number>) => {
+          const e = document.createElementNS(svgNs, tag);
+          for (const [k, v] of Object.entries(props)) e.setAttribute(k, String(v));
+          return e;
+        };
+        // A value a drawing shows: a number, or a template's.
+        const amount = (v: unknown) =>
+          typeof v === "number"
+            ? v
+            : (evalNum(String(v ?? "").replace(/^\{|\}$/g, "")) ?? 0);
+        const figureOf = (n: { value?: unknown; unit?: unknown }) =>
+          draw.figureWords(
+            typeof n.value === "number" ? n.value : interp(String(n.value ?? "")),
+            typeof n.unit === "string" ? interp(n.unit) : ""
+          );
+        const legendOf = (keys: Array<{ color: string; label: string }>) => {
+          const legend = el("div", "dv-legend");
+          for (const k of keys) {
+            const item = el("small", "dv-key");
+            item.style.setProperty("--wc-key", k.color);
+            item.textContent = k.label;
+            legend.append(item);
+          }
+          return legend;
+        };
+        // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
+        const gapOf = (g: unknown, fallback: "sm" | "md" | "lg") =>
           ({
             xs: "var(--spacing-xs)",
             sm: "var(--spacing-sm)",
@@ -869,6 +962,165 @@ export function runtimeBootstrap(
             return "";
           }
         };
+        // How long ago, in the words the app's rows use; a time ahead is a date.
+        const sinceText = (iso: unknown) => {
+          const ms = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
+          if (!Number.isFinite(ms)) return "";
+          const seconds = Math.round((Date.now() - ms) / 1000);
+          if (seconds <= -60) return observedText(iso);
+          const zh = typeof locale === "string" && /^zh/i.test(locale);
+          if (seconds < 60) return zh ? "刚刚" : "now";
+          const minutes = Math.round(seconds / 60);
+          if (minutes < 60) return zh ? `${minutes} 分钟` : `${minutes}m`;
+          const hours = Math.round(minutes / 60);
+          if (hours < 24) return zh ? `${hours} 小时` : `${hours}h`;
+          const days = Math.round(hours / 24);
+          return zh ? `${days} 天` : `${days}d`;
+        };
+        // A service's logo or a glyph of the app's own set by its name, null for one it
+        // lacks. A glyph takes its part's tone, else the weather's own colour.
+        const glyph = (name: unknown, tone?: ViewTone): HTMLElement | null => {
+          if (typeof name !== "string") return null;
+          const logo = logos && Object.hasOwn(logos, name) ? logos[name] : undefined;
+          const markup =
+            logo ?? (icons && Object.hasOwn(icons, name) ? icons[name] : undefined);
+          if (typeof markup !== "string") return null;
+          const box = el("span");
+          const named = draw.iconTone(name, tone);
+          if (logo) box.style.color = "var(--color-text-primary)";
+          else if (named && named !== "neutral") box.style.color = toneInk(named);
+          box.setAttribute("data-comma-icon", name as string);
+          box.setAttribute("aria-hidden", "true");
+          // nosem: javascript.browser.security.insecure-document-method, javascript.browser.security.insecure-innerhtml -- markup of the app's own icon set, chosen by an own key
+          box.innerHTML = markup;
+          return box;
+        };
+        // A `status` as its glyph, read out by its name; in a badge its words say it.
+        const statusGlyph = (status: ViewStatus, said: boolean) => {
+          const mark = glyph(
+            `status-${status}`,
+            said ? draw.partTone({ status }) : undefined
+          );
+          if (!mark) return null;
+          if (!said) return mark;
+          const zh = typeof locale === "string" && /^zh/i.test(locale);
+          const [en, cn] = {
+            done: ["Done", "已完成"],
+            active: ["In progress", "进行中"],
+            waiting: ["Waiting", "等待中"],
+            failed: ["Failed", "失败"],
+            todo: ["Not started", "未开始"],
+          }[status];
+          mark.classList.add("dv-status");
+          mark.removeAttribute("aria-hidden");
+          mark.setAttribute("role", "img");
+          mark.setAttribute("aria-label", (zh ? cn : en)!);
+          return mark;
+        };
+        const pill = (
+          part: { tone?: ViewTone; status?: ViewStatus },
+          label: unknown
+        ) => {
+          const box = el("span", `badge ${toneClass(draw.partTone(part))}`);
+          const mark = part.status ? statusGlyph(part.status, false) : null;
+          if (!mark) return words("span", box.className, label);
+          box.classList.add("dv-pill-status");
+          box.append(mark, words("span", undefined, label));
+          return box;
+        };
+        // A person by name: the initials and the colour every client gives that name
+        // (Avatar.tsx `getInitials`, TeamWorkspaceAvatar.tsx `workspaceTint`).
+        // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
+        const faceOf = (name: string) => {
+          const parts = name.trim().split(/\s+/).filter(Boolean);
+          // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
+          const first = (part: string) => Array.from(part)[0] ?? "";
+          const cjk =
+            /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+          let hash = 0;
+          for (const char of name)
+            hash = (Math.imul(hash, 31) + char.codePointAt(0)!) >>> 0;
+          const tints = [
+            "--color-blue-500",
+            "--color-indigo-500",
+            "--color-violet-500",
+            "--color-purple-500",
+            "--color-fuchsia-500",
+            "--color-pink-500",
+            "--color-rose-500",
+            "--color-orange-dark-500",
+            "--color-green-600",
+            "--color-teal-600",
+            "--color-cyan-600",
+            "--color-blue-light-600",
+          ];
+          return {
+            initials: cjk.test(name)
+              ? first(parts.join(""))
+              : parts.map(first).slice(0, 2).join("").toUpperCase(),
+            tint: `var(${tints[hash % tints.length]})`,
+          };
+        };
+        const faces = (people: string[]) => {
+          const pile = el("span", people.length > 1 ? "dv-faces dv-pile" : "dv-faces");
+          pile.setAttribute("role", "img");
+          live(people, () => {
+            const names = people.map(interp);
+            const { shown, more } = draw.facePile(names);
+            pile.setAttribute("aria-label", names.join(", "));
+            pile.replaceChildren(
+              ...shown.map((name) => {
+                const { initials, tint } = faceOf(name);
+                const face = el("i", "dv-face");
+                face.textContent = initials;
+                face.style.background = tint;
+                return face;
+              })
+            );
+            if (more > 0)
+              pile.append(
+                Object.assign(el("i", "dv-face dv-face-more"), {
+                  textContent: `+${more}`,
+                })
+              );
+          });
+          return pile;
+        };
+        // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
+        const namesOf = (people: unknown): string[] =>
+          Array.isArray(people) ? people.filter((p) => typeof p === "string") : [];
+        const act = (a: Record<string, unknown> | undefined) => {
+          if (!a || typeof a !== "object") return;
+          if (a.set && typeof a.set === "object") {
+            commit({ ...viewState, ...cleanState(a.set) });
+          } else if (validKey(a.toggle)) {
+            commit(with1(a.toggle, !truthy(own(a.toggle))));
+          } else if (validKey(a.inc)) {
+            let v = toNum(own(a.inc)) + (typeof a.by === "number" ? a.by : 1);
+            if (typeof a.min === "number") v = Math.max(a.min, v);
+            if (typeof a.max === "number") v = Math.min(a.max, v);
+            if (Number.isFinite(v)) commit(with1(a.inc, Number(v.toPrecision(12))));
+          } else if (typeof a.request === "string") {
+            const lines = Object.entries(viewState)
+              .map(([k, v]) => `${k}: ${fmtScalar(v)}`)
+              .join("\n");
+            const text = a.request
+              .split("{$state}")
+              .map(interp)
+              .join(lines)
+              .trim()
+              .slice(0, 4000);
+            if (text) send({ type: "request", value: text });
+          } else if (typeof a.openUrl === "string") {
+            try {
+              const u = new URL(a.openUrl);
+              if (u.protocol === "https:" && !u.username && !u.password)
+                send({ type: "open-link", url: u.href });
+            } catch {
+              /* ignore */
+            }
+          }
+        };
         // A value in a tone, set in mono, with its optional badge (kv, table cells).
         const figure = (
           tag: string,
@@ -894,6 +1146,189 @@ export function runtimeBootstrap(
           }
           return box;
         };
+        // A chart as a small drawing, its shape alone: DeclarativeUiView.tsx's
+        // DeclarativeMicroChart at the chat's size.
+        const microChart = (
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          n: any,
+          labels: string[],
+          named: Array<{ name: string; values: number[] }>
+        ) => {
+          const total = labels.length;
+          const hue = hueOf(n.tone);
+          const { series, starts, mark, every } = draw.microChart(
+            { ...n, labels, series: named },
+            "chat",
+            around.room
+          );
+          const inks = hue.toned ? hue.depths : [hue.fill, ...SERIES.slice(1)];
+          const inkOf = (si: number) => inks[si % inks.length]!;
+          const point = hue.toned ? hue.fill : "var(--wc-accent)";
+          const x = (i: number) => (total === 1 ? 50 : (i / (total - 1)) * 100);
+          const rows = draw.dotRows(total);
+          const told = (si: number, i: number) =>
+            `${named[si]?.name ? `${named[si].name}, ` : ""}${labels[i]}: ${
+              Array.isArray(n.from)
+                ? `${draw.formatFigure(Number(n.from[i]) || 0)}–`
+                : ""
+            }${draw.formatFigure(named[si]?.values[i] ?? 0)}`;
+          const fig = el("figure", "dv-micro-chart");
+          fig.style.setProperty("--wc-point", point);
+          if (n.chart === "dots") {
+            const plot = el("div", "dv-dots");
+            plot.style.gridTemplateColumns = `repeat(${Math.ceil(total / rows)}, minmax(0, 1fr))`;
+            series[0]!.forEach((v, i) => {
+              const dot = el("i", i === mark ? "dv-one dv-one-on" : "dv-one");
+              dot.title = told(0, i);
+              dot.style.maxWidth = rows === 1 ? "var(--spacing-2xl)" : ".875rem";
+              dot.style.background =
+                v > 0
+                  ? thin(hue.fill, 35 + 65 * v)
+                  : hue.toned
+                    ? thin(hue.fill, 16)
+                    : inkAt(8);
+              plot.append(dot);
+            });
+            fig.append(plot);
+          } else if (n.chart === "line") {
+            const plot = el("div", "dv-spark");
+            const band = el("div", "dv-spark-band");
+            const id = `dv-spark-${++chartSeq}`;
+            const svg = svgEl("svg", {
+              viewBox: "0 0 100 100",
+              preserveAspectRatio: "none",
+              class: "dv-line",
+              role: "img",
+              "aria-label": String(n.title || named[0]?.name || "Line chart"),
+            });
+            const at = x(mark) / 100;
+            const stops = (grad: Element, list: Array<[number, number]>) => {
+              for (const [offset, opacity] of list)
+                grad.append(
+                  svgEl("stop", {
+                    offset,
+                    "stop-color": inkOf(0),
+                    "stop-opacity": opacity,
+                  })
+                );
+              return grad;
+            };
+            const defs = svgEl("defs", {});
+            defs.append(
+              stops(
+                svgEl("linearGradient", {
+                  id: `${id}-line`,
+                  gradientUnits: "userSpaceOnUse",
+                  x1: 0,
+                  y1: 0,
+                  x2: 100,
+                  y2: 0,
+                }),
+                [
+                  [0, 0.3],
+                  [at, 1],
+                  ...(mark < total - 1 ? [[at, 0.3] as [number, number]] : []),
+                ]
+              ),
+              stops(
+                svgEl("linearGradient", {
+                  id: `${id}-wash`,
+                  x1: 0,
+                  y1: 0,
+                  x2: 0,
+                  y2: 1,
+                }),
+                [
+                  [0, 0.16],
+                  [1, 0],
+                ]
+              )
+            );
+            svg.append(defs);
+            for (let si = series.length - 1; si >= 0; si--) {
+              const pts = series[si]!.map((v, i) => [x(i), (1 - v) * 100] as const);
+              const d = draw.monotonePath(pts);
+              if (si === 0 && pts.length > 1)
+                svg.append(
+                  svgEl("path", {
+                    d: `${d} L${pts[pts.length - 1]![0]} 112 L${pts[0]![0]} 112 Z`,
+                    fill: `url(#${id}-wash)`,
+                  })
+                );
+              svg.append(
+                svgEl("path", {
+                  d,
+                  fill: "none",
+                  stroke: si === 0 ? `url(#${id}-line)` : inkOf(si),
+                  "stroke-width": si === 0 ? 2.25 : 1.5,
+                  "vector-effect": "non-scaling-stroke",
+                  "stroke-linecap": "round",
+                  "stroke-linejoin": "round",
+                })
+              );
+            }
+            band.append(svg);
+            const top = `${(1 - (series[0]![mark] ?? 0)) * 100}%`;
+            if (mark < total - 1) {
+              const drop = el("i", "dv-drop");
+              drop.style.left = `${x(mark)}%`;
+              drop.style.top = top;
+              band.append(drop);
+            }
+            const dot = el("i", "dv-dot dv-dot-large");
+            dot.style.left = `${x(mark)}%`;
+            dot.style.top = top;
+            band.append(dot);
+            plot.append(band);
+            fig.append(plot);
+          } else {
+            const plot = el("div", "dv-spark dv-pills");
+            plot.style.gridTemplateColumns = `repeat(${total}, minmax(0, 1fr))`;
+            labels.forEach((_label, i) => {
+              const slot = el("div");
+              series.forEach((values, si) => {
+                const [a, b] = [starts?.[i] ?? 0, values[i] ?? 0];
+                const lane = el("i");
+                lane.title = told(si, i);
+                lane.style.width = `${64 / series.length}%`;
+                lane.style.maxWidth = total <= 4 ? "var(--spacing-3xl)" : ".625rem";
+                if (typeof n.max === "number")
+                  lane.style.background = hue.toned ? thin(hue.fill, 14) : inkAt(6);
+                const bar = el("i");
+                bar.style.bottom = `${Math.min(a, b) * 100}%`;
+                bar.style.height = `${Math.abs(b - a) * 100}%`;
+                bar.style.background =
+                  mark >= 0 && i !== mark
+                    ? hue.toned
+                      ? thin(hue.fill, 30)
+                      : inkAt(16)
+                    : inkOf(si);
+                lane.append(bar);
+                slot.append(lane);
+              });
+              plot.append(slot);
+            });
+            fig.append(plot);
+          }
+          const all = every && (n.chart !== "dots" || rows === 1);
+          const axis = el("div", all ? "dv-micro dv-under" : "dv-micro dv-tips");
+          if (all) {
+            axis.style.gridTemplateColumns = `repeat(${total}, minmax(0, 1fr))`;
+            if (n.chart === "dots") axis.style.columnGap = "var(--spacing-xs)";
+          }
+          labels.forEach((label, i) => {
+            if (!all && i > 0 && i < total - 1) return;
+            const lab = el("span", i === mark ? "dv-hot" : undefined);
+            lab.textContent = label;
+            axis.append(lab);
+          });
+          fig.append(axis);
+          if (named.length > 1)
+            fig.append(
+              legendOf(named.map((sr, si) => ({ color: inkOf(si), label: sr.name })))
+            );
+          return fig;
+        };
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const buildNode = (n: any, depth: number): HTMLElement | null => {
           if (depth > 20) throw Error("UI tree exceeds its depth budget");
@@ -913,6 +1348,7 @@ export function runtimeBootstrap(
               const d = kids(el("div", "stack dv-stack"), n.children, depth);
               d.style.gap = gapOf(n.gap, "md");
               if (alignOf(n.align)) d.style.alignItems = alignOf(n.align);
+              if (!n.align || n.align === "stretch") d.classList.add("dv-wide");
               return d;
             }
             case "row": {
@@ -928,24 +1364,84 @@ export function runtimeBootstrap(
               const d = el("div", "dv-grid");
               const cols = Math.min(4, Math.max(1, Number(n.cols) || 2));
               d.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
-              d.style.rowGap = gapOf(n.gap, "lg");
-              if (cols >= 3) d.classList.add("dv-dense");
-              return kids(d, n.children, depth);
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const parts: any[] = (Array.isArray(n.children) ? n.children : []).filter(
+                (c: unknown) => c && typeof c === "object"
+              );
+              // What the state hides takes no part in how the rest is set.
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const seen = (c: any) =>
+                c && (typeof c.when !== "string" || checkWhen(c.when));
+              const welled = () => parts.some((c) => c.type === "inset" && seen(c));
+              const whole = around.room;
+              const roomOf = (wells: boolean) =>
+                (whole - (cols - 1) * (wells ? 8 : 16)) / cols;
+              const lay = () => {
+                const wells = welled();
+                d.classList.toggle("dv-wells", wells);
+                d.style.gap = wells ? gapOf(n.gap, "sm") : "";
+                if (!wells) d.style.rowGap = gapOf(n.gap, "lg");
+              };
+              if (parts.some((c) => typeof c.when === "string")) bind(lay);
+              else lay();
+              const most = around.cap;
+              // Figures side by side are one size: the one the longest of them takes.
+              const cap = () => {
+                const wells = welled();
+                const top = (most?.() ?? (cols >= 3 ? 24 : 30)) as 24 | 30;
+                return Math.min(
+                  top,
+                  ...parts
+                    .filter(seen)
+                    .flatMap((c) =>
+                      c.type === "inset" && Array.isArray(c.children)
+                        ? c.children.filter(seen)
+                        : [c]
+                    )
+                    .filter((c) => c?.type === "metric")
+                    .map((c) => {
+                      const { value, unit } = figureOf(c);
+                      const room = roomOf(wells) - (wells ? 16 : 0);
+                      return draw.figureSize(value, unit, room, top);
+                    })
+                );
+              };
+              const even = draw.levelFigures(parts, seen);
+              return within({ room: roomOf(welled()), cap, even }, () =>
+                kids(d, parts, depth)
+              );
             }
             case "surface": {
               const s = el("section", "card dv-surface");
+              if (n.density === "compact") s.classList.add("dv-compact");
               if (typeof n.title === "string") s.setAttribute("aria-label", n.title);
-              if (n.title || n.subtitle || n.meta || n.badge) {
+              const tone = draw.partTone(n);
+              const people = namesOf(n.people);
+              const sided = n.meta || n.badge || n.status || people.length > 0;
+              const mark = glyph(n.icon, tone);
+              if (mark || n.title || n.subtitle || sided) {
                 const head = el("div", "widget-head dv-head");
+                const lead = el("div", "dv-head-lead");
                 const left = el("div", "dv-head-text");
                 if (n.title) left.append(words("h2", "dv-title", n.title));
                 if (n.subtitle) left.append(words("small", "widget-meta", n.subtitle));
-                head.append(left);
-                if (n.meta || n.badge) {
+                if (mark) {
+                  const box = el("span", "dv-head-icon");
+                  box.append(mark);
+                  lead.append(box);
+                }
+                lead.append(left);
+                head.append(lead);
+                if (sided) {
                   const right = el("div", "row dv-head-side");
                   if (n.meta) right.append(words("small", "widget-meta", n.meta));
-                  if (n.badge)
-                    right.append(words("span", `badge ${toneClass(n.tone)}`, n.badge));
+                  const standing = n.badge
+                    ? pill(n, n.badge)
+                    : n.status
+                      ? statusGlyph(n.status, true)
+                      : null;
+                  if (standing) right.append(standing);
+                  if (people.length > 0) right.append(faces(people));
                   head.append(right);
                 }
                 s.append(head);
@@ -967,6 +1463,86 @@ export function runtimeBootstrap(
               }
               return s;
             }
+            case "inset": {
+              const d = within({ room: around.room - 16 }, () =>
+                kids(el("div", "dv-subcard"), n.children, depth)
+              );
+              d.style.gap = gapOf(n.gap, "sm");
+              return d;
+            }
+            case "list": {
+              const ul = el("ul", "dv-list");
+              for (const it of Array.isArray(n.items) ? n.items : []) {
+                if (!it || typeof it !== "object") continue;
+                const li = el("li");
+                const press = it.action && it.action.expand !== true;
+                const row = el(press ? "button" : "div", "dv-row");
+                if (press) {
+                  (row as HTMLButtonElement).type = "button";
+                  row.addEventListener("click", () => act(it.action));
+                }
+                const tone = draw.partTone(it);
+                const people = namesOf(it.people);
+                const marks = draw.rowMarks({ ...it, people }, n.marker);
+                if (marks.numbered) {
+                  // (its number is counted by the style, over the rows that show)
+                  const step = el("span", "dv-row-no");
+                  step.setAttribute("aria-hidden", "true");
+                  row.append(step);
+                  if (!it.subtitle) row.classList.add("dv-plain");
+                }
+                if (it.lead) row.append(words("small", "dv-row-when", it.lead));
+                if (n.marker === "bar") {
+                  const bar = el("i", "dv-row-bar");
+                  bar.style.background =
+                    tone && tone !== "neutral" ? toneInk(tone) : inkAt(20);
+                  row.append(bar);
+                }
+                if (marks.lead) {
+                  const lead = el("span", "dv-row-lead");
+                  const dot = el("span", "dv-row-dot");
+                  if (tone && tone !== "neutral") dot.style.color = toneInk(tone);
+                  const mark =
+                    marks.lead === "icon"
+                      ? glyph(it.icon, tone)
+                      : marks.lead === "status"
+                        ? statusGlyph(it.status, true)
+                        : marks.lead === "face"
+                          ? faces(people)
+                          : dot;
+                  if (mark) {
+                    lead.append(mark);
+                    row.append(lead);
+                  }
+                }
+                const main = el("span", "dv-row-text");
+                main.append(words("span", "dv-row-title", it.title));
+                if (it.subtitle) main.append(words("small", undefined, it.subtitle));
+                row.append(main);
+                const since = it.meta ? "" : sinceText(it.at);
+                if (it.meta || since || it.badge || marks.endStatus || marks.endFaces) {
+                  const end = el("small", "dv-row-end");
+                  if (it.meta) end.append(words("span", undefined, it.meta));
+                  else if (since)
+                    end.append(Object.assign(el("span"), { textContent: since }));
+                  if (marks.endFaces) end.append(faces(people));
+                  const standing = it.badge
+                    ? pill(marks.endStatus ? it : { tone }, it.badge)
+                    : marks.endStatus
+                      ? statusGlyph(it.status, true)
+                      : null;
+                  if (standing) end.append(standing);
+                  row.append(end);
+                }
+                li.append(row);
+                if (typeof it.when === "string") {
+                  const when = it.when;
+                  bind(() => (li.hidden = !checkWhen(when)));
+                }
+                ul.append(li);
+              }
+              return ul;
+            }
             case "divider":
               return el("div", "divider");
             case "text": {
@@ -978,9 +1554,49 @@ export function runtimeBootstrap(
                     : n.role === "caption"
                       ? "small"
                       : "p";
-              const e = words(tag, "dv-text", n.text);
+              const strong: string[] = (
+                Array.isArray(n.emphasis) ? n.emphasis : []
+              ).filter((p: unknown) => typeof p === "string" && p);
+              const e = strong.length
+                ? el(tag, "dv-text")
+                : words(tag, "dv-text", n.text);
+              // The phrases of `emphasis` in ink, as viewTree.ts emphasisRuns cuts them.
+              if (strong.length)
+                bind(() => {
+                  const text = interp(String(n.text ?? ""));
+                  const phrases = strong.map(interp).filter(Boolean);
+                  const runs: Node[] = [];
+                  let plain = 0;
+                  for (let i = 0; i < text.length; ) {
+                    const hit = phrases.reduce(
+                      (best, p) =>
+                        p.length > best.length && text.startsWith(p, i) ? p : best,
+                      ""
+                    );
+                    if (!hit) {
+                      i++;
+                      continue;
+                    }
+                    if (i > plain)
+                      runs.push(document.createTextNode(text.slice(plain, i)));
+                    runs.push(
+                      Object.assign(el("strong", "dv-strong"), { textContent: hit })
+                    );
+                    i += hit.length;
+                    plain = i;
+                  }
+                  if (plain < text.length)
+                    runs.push(document.createTextNode(text.slice(plain)));
+                  e.replaceChildren(...runs);
+                });
+              const most = Math.trunc(Number(n.lines));
+              if (most >= 1) {
+                e.classList.add("dv-clamp");
+                e.style.webkitLineClamp = String(Math.min(6, most));
+              }
               if (n.role === "title") e.classList.add("dv-text-title");
               if (n.role === "mono") e.classList.add("dv-mono");
+              if (n.role === "label") e.classList.add("dv-label");
               if (n.bold === true) e.classList.add("dv-bold");
               if (n.tone && n.tone !== "neutral" && toneClass(n.tone))
                 e.classList.add(toneClass(n.tone));
@@ -989,14 +1605,26 @@ export function runtimeBootstrap(
             }
             case "metric": {
               const box = el("div", "dv-metric");
-              box.append(words("small", "muted", n.label));
-              const val =
-                typeof n.value === "number"
-                  ? Object.assign(el("div", "dv-value"), {
-                      textContent: fmtNum(n.value),
-                    })
-                  : words("div", "dv-value", n.value);
-              if (n.unit) val.append(words("span", "unit", n.unit));
+              if (n.label) box.append(words("span", "dv-metric-label", n.label));
+              const val = el("div", "dv-value");
+              const [digits, unit] = [el("span"), el("span", "unit")];
+              val.append(digits);
+              const { room, cap } = around;
+              // The row's shared type rests on every figure of the row, so on the state.
+              live(cap ? ["{}"] : [n.value, n.unit], () => {
+                const said = figureOf(n);
+                const type = draw.figureSize(
+                  said.value,
+                  said.unit,
+                  room,
+                  (cap?.() ?? 30) as 30
+                );
+                digits.textContent = said.value;
+                unit.textContent = said.unit;
+                if (said.unit) val.append(unit);
+                else unit.remove();
+                val.dataset.type = String(type);
+              });
               box.append(val);
               const d = n.delta && typeof n.delta === "object" ? n.delta : undefined;
               if (d || n.caption) {
@@ -1007,52 +1635,215 @@ export function runtimeBootstrap(
                       ? d.direction
                       : "up";
                   const good = typeof d.good === "boolean" ? d.good : dir !== "down";
-                  const pill = el(
+                  const change = el(
                     "span",
                     `dv-delta ${dir === "flat" ? "muted" : good ? "success" : "danger"}`
                   );
                   const arrow = dir === "down" ? "↓ " : dir === "up" ? "↑ " : "";
                   const tpl = String(d.value ?? "");
-                  bind(() => (pill.textContent = arrow + interp(tpl)));
-                  foot.append(pill);
+                  bind(() => (change.textContent = arrow + interp(tpl)));
+                  foot.append(change);
                 }
                 if (n.caption) foot.append(words("small", "sub", n.caption));
                 box.append(foot);
               }
+              if (around.even) box.classList.add("dv-even");
               return box;
             }
             case "badge":
-              return words("span", `badge ${toneClass(n.tone)}`, n.label);
+              return pill(n, n.label);
+            case "gauge": {
+              // A value on a curved scale: DeclarativeUiView.tsx's DeclarativeGauge.
+              const dense = around.cap !== undefined && around.room < 120;
+              const hue = hueOf(n.tone);
+              const arc = n.style === "arc";
+              const d = dense ? (arc ? 80 : 64) : arc ? 160 : 128;
+              const w = d >= 128 ? 12 : 7;
+              const min = typeof n.min === "number" ? n.min : 0;
+              const max = typeof n.max === "number" ? n.max : 100;
+              const ends = Array.isArray(n.ends) && n.ends.length ? n.ends : undefined;
+              const pathAt = (share: number) =>
+                draw.gaugePath(arc ? "arc" : "ring", d, w, share);
+              const track = pathAt(1);
+              const tall = draw.gaugeTall(arc ? "arc" : "ring", d, w, !!ends);
+              const wrap = el("div", "dv-gauge");
+              const dial = el("div", "dv-dial");
+              dial.style.width = `${d}px`;
+              dial.style.height = `${tall}px`;
+              const svg = svgEl("svg", {
+                viewBox: `0 0 ${d} ${tall}`,
+                width: d,
+                height: tall,
+                fill: "none",
+                "stroke-width": w,
+                "stroke-linecap": "round",
+                "aria-hidden": "true",
+              });
+              const filled = svgEl("path", { stroke: hue.fill });
+              const knob = svgEl("circle", { r: w * 0.28 });
+              svg.append(
+                svgEl("path", {
+                  d: track.path,
+                  stroke: hue.toned ? thin(hue.fill, 18) : inkAt(8),
+                }),
+                filled,
+                knob
+              );
+              const said = el(
+                "div",
+                arc ? "dv-dial-said dv-dial-foot" : "dv-dial-said"
+              );
+              if (!arc) said.style.height = `${d}px`;
+              const value = el("strong");
+              said.append(value);
+              if (n.label && !arc && !dense) {
+                const label = words("small", "dv-micro", n.label);
+                label.style.maxWidth = `${d - w * 3.5}px`;
+                said.append(label);
+              }
+              live([n.value, n.valueText], () => {
+                const share =
+                  max > min
+                    ? Math.max(0, Math.min(1, (amount(n.value) - min) / (max - min)))
+                    : 0;
+                const at = pathAt(share);
+                filled.setAttribute("d", share > 0 ? at.path : "");
+                knob.setAttribute("cx", String(at.end[0]));
+                knob.setAttribute("cy", String(at.end[1]));
+                knob.setAttribute(
+                  "fill",
+                  share > 0 ? "var(--color-bg-popup-secondary)" : hue.fill
+                );
+                const shown =
+                  typeof n.valueText === "string"
+                    ? interp(n.valueText)
+                    : `${Math.round(share * 100)}%`;
+                value.textContent = shown;
+                const long = Array.from(shown).length;
+                value.dataset.type =
+                  d < 96 ? "14" : long > 7 ? "15" : long > 4 ? "20" : "24";
+              });
+              dial.append(svg, said);
+              const tips = (label: unknown) => {
+                const line = el("div", "dv-tips dv-micro");
+                if (ends) line.append(words("span", undefined, ends[0]));
+                if (label !== undefined)
+                  line.append(words("span", "dv-tips-label", label));
+                if (ends) line.append(words("span", undefined, ends[1]));
+                return line;
+              };
+              wrap.append(dial);
+              if (ends && !arc) {
+                const line = tips(undefined);
+                line.classList.add("dv-dial-ends");
+                dial.append(line);
+              } else if (arc ? ends || n.label : dense && n.label) {
+                const line = tips(n.label ?? "");
+                line.style.width = `${d}px`;
+                wrap.append(line);
+              }
+              return wrap;
+            }
             case "progress": {
+              // One bar: filled, in equal pieces (`steps`) or shared out with a key
+              // (`segments`). Under way is not a warning, so the accent is the ink here.
               const wrap = el("div", "stack dv-tight");
               const max = typeof n.max === "number" && n.max > 0 ? n.max : 100;
-              const head = el("div", "spread");
-              head.append(words("small", "muted", n.label ?? ""));
-              const shown = el("strong");
-              head.append(shown);
-              const p = document.createElement("progress");
-              p.max = max;
-              const valueText =
-                typeof n.valueText === "string" ? n.valueText : undefined;
-              bind(() => {
-                const raw =
-                  typeof n.value === "number"
-                    ? n.value
-                    : (evalNum(String(n.value ?? "").replace(/^\{|\}$/g, "")) ?? 0);
-                const v = Math.max(0, Math.min(max, raw));
-                p.value = v;
-                shown.textContent =
-                  valueText === undefined
-                    ? `${Math.round((v / max) * 100)}%`
-                    : interp(valueText);
-              });
-              wrap.append(head, p);
+              const hue = hueOf(n.tone === "brand" ? "neutral" : n.tone);
+              const ground = hue.toned ? thin(hue.fill, 18) : inkAt(8);
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const segments: any[] | undefined = Array.isArray(n.segments)
+                ? n.segments
+                : undefined;
+              const steps =
+                Number.isInteger(n.steps) && n.steps > 0
+                  ? Math.min(12, n.steps)
+                  : undefined;
+              const at = () => Math.max(0, Math.min(max, amount(n.value ?? 0)));
+              if (n.label || n.valueText || (!segments && !steps)) {
+                const head = el("div", "spread dv-bar-head");
+                head.append(words("span", undefined, n.label ?? ""));
+                const shown = el("strong");
+                head.append(shown);
+                live([n.value, n.valueText], () => {
+                  shown.textContent =
+                    typeof n.valueText === "string"
+                      ? interp(n.valueText)
+                      : segments
+                        ? ""
+                        : `${Math.round((at() / max) * 100)}%`;
+                });
+                wrap.append(head);
+              }
+              if (segments) {
+                const { shares, rest } = draw.segmentShares(
+                  segments.map((g) => ({ label: "", value: Number(g?.value) || 0 })),
+                  typeof n.max === "number" ? n.max : undefined
+                );
+                const colorOf = (i: number) =>
+                  segments[i]?.tone
+                    ? toneInk(segments[i].tone)
+                    : hue.depths[i % hue.depths.length]!;
+                const bar = el("div", "dv-segments");
+                bar.setAttribute("aria-hidden", "true");
+                const part = (share: number, color: string) => {
+                  if (share <= 0) return;
+                  const piece = el("i");
+                  piece.style.flex = `${share} 1 0`;
+                  piece.style.background = color;
+                  bar.append(piece);
+                };
+                shares.forEach((share, i) => part(share, colorOf(i)));
+                part(rest, ground);
+                const keys = el("div", "dv-legend dv-shares");
+                segments.forEach((g, i) => {
+                  const key = el("small", "dv-key");
+                  key.style.setProperty("--wc-key", colorOf(i));
+                  key.append(
+                    words("span", undefined, g?.label),
+                    words(
+                      "strong",
+                      undefined,
+                      g?.valueText ?? draw.formatFigure(Number(g?.value))
+                    )
+                  );
+                  keys.append(key);
+                });
+                wrap.append(bar, keys);
+              } else if (steps) {
+                const bar = el("div", "dv-steps");
+                bar.setAttribute("aria-hidden", "true");
+                const fills = Array.from({ length: steps }, () => {
+                  const piece = el("i");
+                  piece.style.background = ground;
+                  const fill = el("i");
+                  fill.style.background = hue.fill;
+                  piece.append(fill);
+                  bar.append(piece);
+                  return fill;
+                });
+                live([n.value], () =>
+                  fills.forEach((fill, i) => {
+                    const share = Math.max(0, Math.min(1, (at() / max) * steps - i));
+                    fill.style.width = `${share * 100}%`;
+                  })
+                );
+                wrap.append(bar);
+              } else {
+                const p = document.createElement("progress");
+                p.max = max;
+                p.style.setProperty("--wc-fill", hue.fill);
+                live([n.value], () => (p.value = at()));
+                wrap.append(p);
+              }
               return wrap;
             }
             case "kv": {
-              const ul = el("ul", "dv-kv");
-              for (const it of Array.isArray(n.items) ? n.items : []) {
-                const li = el("li", "list-item spread");
+              const items = Array.isArray(n.items) ? n.items : [];
+              const stacked = draw.stacksValues(items);
+              const ul = el("ul", stacked ? "dv-kv dv-said" : "dv-kv");
+              for (const it of items) {
+                const li = el("li", stacked ? "list-item" : "list-item spread");
                 li.append(words("small", "muted", it.label));
                 li.append(figure("strong", it.value, it.tone, it.mono, it.badge));
                 ul.append(li);
@@ -1145,24 +1936,25 @@ export function runtimeBootstrap(
               }));
               const pointCount = labels.length;
               if (pointCount === 0 || series.length === 0) return null;
-              const all = series.flatMap((sr) => sr.values.slice(0, pointCount));
-              const lo = all.length ? Math.min(...all) : 0;
-              const hi = all.length ? Math.max(...all) : 1;
-              let base = lo < 0 ? lo : 0;
-              if (lo > 0 && hi > lo && lo / hi > 0.65) base = lo - (hi - lo) * 0.4;
-              base = base === 0 ? 0 : Number(base.toPrecision(12));
-              const top = hi > base ? hi : base + 1;
-              const raw = (top - base) / 3;
-              const p10 = raw > 0 ? 10 ** Math.floor(Math.log10(raw)) : 1;
-              const fr = raw / p10;
-              const step =
-                (fr <= 1 ? 1 : fr <= 2 ? 2 : fr <= 2.5 ? 2.5 : fr <= 5 ? 5 : 10) * p10;
-              const ticks: number[] = [];
-              for (let k = Math.ceil(base / step), g = 0; g < 12; k++, g++) {
-                const v = Number((k * step).toPrecision(12));
-                if (v > top + step * 0.001) break;
-                if (v > base + step * 0.001 || (base === 0 && v === 0)) ticks.push(v);
+              if (draw.isMicroChart(n, "chat")) {
+                const micro = microChart(n, labels, series);
+                if (n.title) {
+                  const cap = el("figcaption", "spread dv-micro-cap");
+                  cap.append(words("small", undefined, n.title ?? ""));
+                  if (n.unit) cap.append(words("small", undefined, n.unit));
+                  micro.prepend(cap);
+                }
+                return micro;
               }
+              const [base, top] = draw.chartDomain(
+                series.flatMap((sr) => sr.values.slice(0, pointCount))
+              );
+              const ticks = draw.chartTicks(base, top);
+              const said = typeof n.unit === "string" ? n.unit : undefined;
+              const sign = draw.isCurrencySign(said) ? said.trim() : "";
+              const tail = draw.tightUnit(said);
+              const show = (v: number) =>
+                `${v < 0 ? "-" : ""}${sign}${draw.formatFigure(Math.abs(v))}${tail}`;
               const single = series.length === 1;
               const first = series[0]!.values;
               let peak = -1;
@@ -1179,10 +1971,10 @@ export function runtimeBootstrap(
                     ? 50
                     : (i / (pointCount - 1)) * 100
                   : ((i + 0.5) / pointCount) * 100;
-              const ink = ["var(--color-text-primary)", "var(--wc-accent)"];
-              const inkOf = (si: number) =>
-                ink[si] ??
-                `color-mix(in srgb, var(--color-text-primary) ${si === 2 ? 40 : 20}%, transparent)`;
+              const hue = hueOf(n.tone);
+              const inks = hue.toned ? hue.depths : SERIES;
+              const inkOf = (si: number) => inks[si % inks.length]!;
+              const point = hue.toned ? hue.fill : "var(--wc-accent)";
               // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
               const place = (e: HTMLElement, pct: number) => {
                 e.style.left = `${pct}%`;
@@ -1194,15 +1986,17 @@ export function runtimeBootstrap(
                       : "translateX(-50%)";
               };
               const fig = el("figure", "comma-chart dv-chart");
-              if (n.title || n.unit) {
-                const cap = el("figcaption", "spread");
-                cap.append(words("strong", "dv-chart-title", n.title ?? ""));
-                if (n.unit) cap.append(words("small", "muted", n.unit));
+              fig.style.setProperty("--wc-point", point);
+              const beside = sign || tail ? "" : said;
+              if (n.title || beside) {
+                const cap = el("figcaption", "dv-chart-cap");
+                if (n.title) cap.append(words("strong", "dv-chart-title", n.title));
+                if (beside) cap.append(words("small", "muted", beside));
                 fig.append(cap);
               }
               const plot = el("div", "dv-plot");
               const yAxis = el("div", "dv-y");
-              const tickLabels = ticks.length > 0 ? ticks.map((t) => fmtNum(t)) : ["0"];
+              const tickLabels = ticks.length > 0 ? ticks.map(show) : ["0"];
               for (const tl of tickLabels) {
                 const ySizer = el("span", "dv-y-sizer");
                 ySizer.setAttribute("aria-hidden", "true");
@@ -1212,7 +2006,7 @@ export function runtimeBootstrap(
               const yBand = el("div", "dv-band");
               for (const t of ticks) {
                 const lab = el("span");
-                lab.textContent = fmtNum(t);
+                lab.textContent = show(t);
                 lab.style.top = `${yAt(t)}%`;
                 yBand.append(lab);
               }
@@ -1226,7 +2020,7 @@ export function runtimeBootstrap(
                   rule.style.top = `${yAt(t)}%`;
                   band.append(rule);
                 }
-              const ns = "http://www.w3.org/2000/svg";
+              const ns = svgNs;
               if (isLine) {
                 const svg = document.createElementNS(ns, "svg");
                 svg.setAttribute("viewBox", "0 0 100 100");
@@ -1248,59 +2042,17 @@ export function runtimeBootstrap(
                 ] as const) {
                   const gradStop = document.createElementNS(ns, "stop");
                   gradStop.setAttribute("offset", off);
-                  gradStop.setAttribute("stop-color", "var(--color-text-primary)");
+                  gradStop.setAttribute("stop-color", inkOf(0));
                   gradStop.setAttribute("stop-opacity", op);
                   grad.append(gradStop);
                 }
                 defs.append(grad);
                 svg.append(defs);
-                // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
-                const f2 = (v: number) => String(Math.round(v * 100) / 100);
-                // A smooth line through the points that never overshoots them
-                // (viewTree.ts monotonePath).
-                const pathOf = (pts: Array<[number, number]>) => {
-                  const m = pts.length;
-                  if (m === 0) return "";
-                  let d = `M${f2(pts[0]![0])} ${f2(pts[0]![1])}`;
-                  if (m === 1) return d;
-                  if (m === 2) return `${d} L${f2(pts[1]![0])} ${f2(pts[1]![1])}`;
-                  const sl: number[] = [];
-                  for (let i = 0; i < m - 1; i++) {
-                    const dx = pts[i + 1]![0] - pts[i]![0];
-                    sl.push(dx === 0 ? 0 : (pts[i + 1]![1] - pts[i]![1]) / dx);
-                  }
-                  const t: number[] = [sl[0]!];
-                  for (let i = 1; i < m - 1; i++)
-                    t.push(sl[i - 1]! * sl[i]! <= 0 ? 0 : (sl[i - 1]! + sl[i]!) / 2);
-                  t.push(sl[m - 2]!);
-                  for (let i = 0; i < m - 1; i++) {
-                    if (sl[i] === 0) {
-                      t[i] = 0;
-                      t[i + 1] = 0;
-                    } else {
-                      const a = t[i]! / sl[i]!,
-                        b = t[i + 1]! / sl[i]!,
-                        q = a * a + b * b;
-                      if (q > 9) {
-                        const r = 3 / Math.sqrt(q);
-                        t[i] = r * a * sl[i]!;
-                        t[i + 1] = r * b * sl[i]!;
-                      }
-                    }
-                  }
-                  for (let i = 0; i < m - 1; i++) {
-                    const [xa, ya] = pts[i]!,
-                      [xb, yb] = pts[i + 1]!,
-                      h = (xb - xa) / 3;
-                    d += ` C${f2(xa + h)} ${f2(ya + t[i]! * h)} ${f2(xb - h)} ${f2(yb - t[i + 1]! * h)} ${f2(xb)} ${f2(yb)}`;
-                  }
-                  return d;
-                };
                 for (let si = series.length - 1; si >= 0; si--) {
                   const pts = series[si]!.values.slice(0, pointCount).map(
                     (v, i) => [xAt(i), yAt(v)] as [number, number]
                   );
-                  const d = pathOf(pts);
+                  const d = draw.monotonePath(pts);
                   if (si === 0 && pts.length > 1) {
                     const wash = document.createElementNS(ns, "path");
                     wash.setAttribute(
@@ -1338,10 +2090,11 @@ export function runtimeBootstrap(
                       "i",
                       single && i !== peak ? "dv-bar dv-bar-quiet" : "dv-bar"
                     );
-                    bar.title = `${sr.name ? `${sr.name}, ` : ""}${label}: ${fmtNum(v)}`;
+                    bar.title = `${sr.name ? `${sr.name}, ` : ""}${label}: ${show(v)}`;
                     bar.style.height = `max(${100 - yAt(v)}%, var(--spacing-sm))`;
                     bar.style.width = `clamp(var(--spacing-sm), ${(56 / series.length).toFixed(2)}%, calc(var(--spacing-3xl) + var(--spacing-xs)))`;
-                    if (!single) bar.style.background = inkOf(si);
+                    if (!single || i === peak)
+                      bar.style.background = inkOf(single ? 0 : si);
                     slot.append(bar);
                   });
                   band.append(slot);
@@ -1360,7 +2113,7 @@ export function runtimeBootstrap(
                     .slice(1)
                     .every((sr) => (sr.values[last] ?? first[last]!) >= first[last]!);
                 const lab = el("span", under ? "dv-mark dv-mark-under" : "dv-mark");
-                lab.textContent = fmtNum(first[mark]!);
+                lab.textContent = show(first[mark]!);
                 place(lab, xAt(mark));
                 lab.style.top = `${yAt(first[mark]!)}%`;
                 band.append(lab);
@@ -1394,7 +2147,8 @@ export function runtimeBootstrap(
                 });
               } else {
                 const maxDispW = Math.max(0, ...labels.map(displayWidth));
-                const maxSlots = maxDispW > 12 ? 3 : maxDispW > 7 ? 4 : 5;
+                const maxSlots =
+                  maxDispW > 12 || around.room < 240 ? 3 : maxDispW > 7 ? 4 : 5;
                 const stride = Math.max(1, Math.ceil(pointCount / maxSlots));
                 const stepPct = isLine
                   ? pointCount === 1
@@ -1429,14 +2183,11 @@ export function runtimeBootstrap(
               plot.append(yAxis, area);
               fig.append(plot);
               if (series.length > 1) {
-                const legend = el("div", "dv-legend");
-                series.forEach((sr, si) => {
-                  const item = el("small", "dv-key");
-                  item.style.setProperty("--wc-key", inkOf(si));
-                  item.textContent = sr.name;
-                  legend.append(item);
-                });
-                fig.append(legend);
+                fig.append(
+                  legendOf(
+                    series.map((sr, si) => ({ color: inkOf(si), label: sr.name }))
+                  )
+                );
               }
               return fig;
             }
@@ -1619,7 +2370,10 @@ export function runtimeBootstrap(
                     // eslint-disable-next-line @typescript-eslint/no-explicit-any
                     typeof raw === "string" && options.some((x: any) => x.value === raw)
                       ? raw
-                      : String(options[0]?.value ?? "");
+                      : // An empty answer is one not given yet: nothing is chosen.
+                        raw === ""
+                        ? null
+                        : String(options[0]?.value ?? "");
                   b.setAttribute("aria-selected", String(cur === String(o.value)));
                   b.setAttribute("aria-checked", String(cur === String(o.value)));
                 });
@@ -1744,22 +2498,13 @@ export function runtimeBootstrap(
                 Number(m[4]) > 4096
               )
                 return null;
-              const ns = "http://www.w3.org/2000/svg";
+              const ns = svgNs;
               const svg = document.createElementNS(ns, "svg");
               svg.setAttribute("viewBox", `${m[1]} ${m[2]} ${m[3]} ${m[4]}`);
               svg.setAttribute("role", "img");
               svg.setAttribute("class", "dv-svg");
               if (typeof n.ariaLabel === "string")
                 svg.setAttribute("aria-label", n.ariaLabel);
-              const inks: Record<string, string> = {
-                neutral:
-                  "color-mix(in srgb, var(--color-text-primary) 86%, transparent)",
-                muted: "color-mix(in srgb, var(--color-text-primary) 40%, transparent)",
-                brand: "var(--wc-accent)",
-                success: "var(--color-fg-success-primary)",
-                warning: "var(--color-fg-warning-primary)",
-                error: "var(--color-fg-error-primary)",
-              };
               const geometry: Record<string, string[]> = {
                 circle: ["cx", "cy", "r"],
                 line: ["x1", "y1", "x2", "y2"],
@@ -1768,7 +2513,8 @@ export function runtimeBootstrap(
               };
               const pathRe = /^[MmLlHhVvCcSsQqTtAaZz0-9eE+\-.,\s]{1,2000}$/;
               const pointsRe = /^[0-9eE+\-.,\s]{1,2000}$/;
-              for (const sh of (Array.isArray(n.shapes) ? n.shapes : []).slice(0, 64)) {
+              const shapes = Array.isArray(n.shapes) ? n.shapes : [];
+              for (const sh of shapes.slice(0, 64)) {
                 const type = sh?.type;
                 if (
                   ![
@@ -1795,9 +2541,12 @@ export function runtimeBootstrap(
                     continue;
                   e.setAttribute("points", sh.points);
                 }
-                const ink = inks[sh.tone] ?? inks.neutral!;
+                const ink = toneInk(sh.tone);
                 const solid = sh.fill === true || type === "text";
-                e.setAttribute("fill", solid ? ink : "none");
+                e.setAttribute(
+                  "fill",
+                  draw.liesUnderWords(sh, shapes) ? thin(ink, 10) : solid ? ink : "none"
+                );
                 e.setAttribute("stroke", solid ? "none" : ink);
                 e.setAttribute(
                   "stroke-width",
@@ -1826,6 +2575,7 @@ export function runtimeBootstrap(
               return holder;
             }
             case "button": {
+              if (n.action?.expand === true) return null;
               const b = words(
                 "button",
                 n.variant === "primary"
@@ -1836,32 +2586,7 @@ export function runtimeBootstrap(
                 n.label
               ) as HTMLButtonElement;
               b.type = "button";
-              b.addEventListener("click", () => {
-                const a = n.action;
-                if (!a || typeof a !== "object") return;
-                if (a.set && typeof a.set === "object") {
-                  commit({ ...viewState, ...cleanState(a.set) });
-                } else if (validKey(a.toggle)) {
-                  commit(with1(a.toggle, !truthy(own(a.toggle))));
-                } else if (validKey(a.inc)) {
-                  let v = toNum(own(a.inc)) + (typeof a.by === "number" ? a.by : 1);
-                  if (typeof a.min === "number") v = Math.max(a.min, v);
-                  if (typeof a.max === "number") v = Math.min(a.max, v);
-                  if (Number.isFinite(v))
-                    commit(with1(a.inc, Number(v.toPrecision(12))));
-                } else if (typeof a.request === "string") {
-                  const text = interp(a.request).trim().slice(0, 4000);
-                  if (text) send({ type: "request", value: text });
-                } else if (typeof a.openUrl === "string") {
-                  try {
-                    const u = new URL(a.openUrl);
-                    if (u.protocol === "https:" && !u.username && !u.password)
-                      send({ type: "open-link", url: u.href });
-                  } catch {
-                    /* ignore */
-                  }
-                }
-              });
+              b.addEventListener("click", () => act(n.action));
               return b;
             }
             case "link": {
@@ -2648,22 +3373,29 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th{f
 .comma-data-table td{vertical-align:top}.comma-data-table th{overflow-wrap:normal}
 .comma-chart{container-type:inline-size;display:block;min-height:var(--spacing-9xl)}
 .dv-surface{gap:var(--spacing-xl)}.dv-surface{padding:var(--spacing-2xl);border-radius:var(--radius-4xl);box-shadow:0 0 0 .5px var(--color-border-primary),var(--shadow-xs)}[data-comma-scheme=dark] .dv-surface{box-shadow:0 0 0 .5px var(--color-border-primary),var(--shadow-xs),inset 0 .5px 0 color-mix(in srgb,var(--color-text-primary) 6%,transparent)}.dv-surface>.dv-body{gap:var(--spacing-xl)}.dv-pill{border-radius:999px;box-shadow:none;border-color:color-mix(in srgb,var(--color-text-primary) 12%,transparent);background:transparent;color:var(--color-text-primary)}.dv-pill.primary{border-color:transparent;background:var(--color-text-primary);color:var(--color-bg-popup-secondary)}.dv-pill.ghost{border-color:transparent}
-.warning{color:var(--color-fg-warning-primary)}.badge.warning{background:var(--color-utility-warning-50);box-shadow:inset 0 0 0 var(--border-width-default) var(--color-utility-warning-200);color:var(--color-utility-warning-700)}
-.dv-head{align-items:flex-start;flex-wrap:nowrap}.dv-head-side{flex-wrap:nowrap;flex-shrink:0;gap:var(--spacing-sm)}.dv-foot{font-size:var(--text-xs);line-height:var(--text-xs--line-height);color:var(--color-text-quaternary)}
-.dv-text{margin:0;white-space:pre-wrap}.dv-text-title{font-size:var(--text-md);line-height:var(--text-md--line-height);font-weight:var(--font-weight-semibold);color:var(--color-text-primary)}.dv-bold{font-weight:var(--font-weight-semibold);color:var(--color-text-primary)}.dv-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:var(--text-xs)}
+.warning{color:var(--color-fg-warning-primary)}.info{color:var(--color-utility-blue-700)}.badge.info{background:var(--color-utility-blue-50);box-shadow:inset 0 0 0 var(--border-width-default) var(--color-utility-blue-200);color:var(--color-utility-blue-700)}.badge.warning{background:var(--color-utility-warning-50);box-shadow:inset 0 0 0 var(--border-width-default) var(--color-utility-warning-200);color:var(--color-utility-warning-700)}
+.dv-surface.dv-compact{padding:var(--spacing-xl);gap:var(--spacing-lg)}.dv-surface.dv-compact>.dv-body{gap:var(--spacing-lg)}.dv-head-lead{display:flex;gap:var(--spacing-md);min-width:0}.dv-head-icon{display:flex;align-items:center;height:var(--text-title-3--line-height);color:var(--color-text-tertiary)}.widget-head .dv-head-icon [data-comma-icon]{width:var(--spacing-2xl);height:var(--spacing-2xl)}
+.dv-subcard{display:flex;flex-direction:column;min-width:0;padding:var(--spacing-lg) var(--spacing-md);border-radius:var(--radius-xl);background:color-mix(in srgb,var(--color-text-primary) 5%,transparent)}.dv-subcard>:only-child{flex:1}.dv-compact .dv-subcard{padding:var(--spacing-md)}.dv-subcard:has(>.dv-list:only-child){padding-block:var(--spacing-xs)}.dv-compact .dv-subcard:has(>.dv-list:only-child){padding-block:var(--spacing-xxs)}.dv-body>.dv-subcard,.dv-body>.dv-wells,.dv-body>.dv-wide>.dv-subcard,.dv-body>.dv-wide>.dv-wells{margin-inline:calc(var(--spacing-md) * -1)}
+.dv-list{margin:0;padding:0;list-style:none}.dv-list>li:not([hidden])~li:not([hidden]){border-top:.5px solid color-mix(in srgb,var(--color-text-primary) 8%,transparent)}.dv-row{display:flex;align-items:flex-start;gap:var(--spacing-md);width:100%;min-width:0;padding-block:var(--spacing-md);text-align:start}.dv-compact .dv-row{padding-block:var(--spacing-sm)}button.dv-row{min-height:0;padding-inline:0;border:0;border-radius:0;box-shadow:none;background:transparent;color:inherit;font-weight:inherit;white-space:normal}.dv-row-lead{display:flex;align-items:center;flex:none;height:var(--text-sm--line-height);color:var(--color-text-tertiary)}.dv-row-lead [data-comma-icon],.dv-status[data-comma-icon],.widget-head .dv-status[data-comma-icon]{width:var(--spacing-xl);height:var(--spacing-xl)}.dv-row-dot{width:var(--spacing-sm);height:var(--spacing-sm);margin-inline:var(--spacing-xxs);border-radius:999px;background:currentColor}.dv-row-text{display:flex;flex-direction:column;flex:1;min-width:0}.dv-row-title{font-size:var(--text-sm);line-height:var(--text-sm--line-height);font-weight:var(--font-weight-medium);color:var(--color-text-primary)}.dv-compact .dv-row-title{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden}.dv-row-text>small{color:var(--color-text-tertiary)}.dv-compact .dv-row-text>small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dv-plain .dv-row-title{font-weight:var(--font-weight-regular)}.dv-list{counter-reset:dv-step}.dv-list>li{counter-increment:dv-step}.dv-row-no{display:flex;align-items:center;justify-content:center;flex:none;width:var(--spacing-2xl);height:var(--spacing-2xl);border-radius:999px;background:color-mix(in srgb,var(--color-text-primary) 7%,transparent);font-size:var(--text-micro);line-height:var(--text-micro--line-height);font-weight:var(--font-weight-medium);font-variant-numeric:tabular-nums}.dv-row-no::before{content:counter(dv-step)}.dv-row-when{display:flex;align-items:center;flex:none;min-width:var(--spacing-5xl);height:var(--text-sm--line-height);color:var(--color-text-tertiary);font-variant-numeric:tabular-nums}.dv-row-bar{flex:none;align-self:stretch;width:3px;border-radius:999px}.dv-row-end{display:flex;align-items:center;flex:none;gap:var(--spacing-sm);height:var(--text-sm--line-height);color:var(--color-text-tertiary);font-variant-numeric:tabular-nums}
+.dv-head{align-items:flex-start;flex-wrap:nowrap}.dv-head-side{flex-wrap:nowrap;flex-shrink:0;gap:var(--spacing-sm);height:var(--text-title-3--line-height)}.dv-status{color:var(--color-fg-quaternary)}.dv-faces{display:inline-flex;align-items:center;flex:none}.dv-face{display:flex;align-items:center;justify-content:center;flex:none;width:var(--spacing-2xl);height:var(--spacing-2xl);border-radius:999px;font-size:9px;line-height:1;font-style:normal;font-weight:var(--font-weight-semibold);white-space:nowrap;color:var(--color-fg-white)}.dv-pile>.dv-face{box-shadow:0 0 0 1.5px var(--color-bg-popup-secondary)}.dv-pile>.dv-face+.dv-face{margin-inline-start:calc(var(--spacing-xxs) * -1)}.dv-face-more{background:var(--color-bg-quaternary);color:var(--color-text-secondary)}.badge.dv-pill-status{display:inline-flex;align-items:center;gap:var(--spacing-xs)}.dv-pill-status [data-comma-icon]{width:.75rem;height:.75rem}.dv-foot{font-size:var(--text-xs);line-height:var(--text-xs--line-height);color:var(--color-text-quaternary)}
+.dv-text{margin:0;white-space:pre-wrap}.dv-clamp{display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden}.dv-strong{font-weight:var(--font-weight-medium);color:var(--color-text-primary)}.dv-text-title{font-size:var(--text-md);line-height:var(--text-md--line-height);font-weight:var(--font-weight-semibold);color:var(--color-text-primary)}.dv-bold{font-weight:var(--font-weight-semibold);color:var(--color-text-primary)}.dv-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:var(--text-xs)}
 .dv-metric-foot{gap:var(--spacing-sm);padding-top:var(--spacing-xxs)}.dv-delta{border-radius:999px;padding-inline:var(--spacing-sm);font-size:var(--text-xs);line-height:var(--text-xs--line-height);font-weight:var(--font-weight-medium);font-variant-numeric:tabular-nums;background:color-mix(in srgb,currentColor 10%,transparent)}
-.dv-with-badge:not(td){display:inline-flex;align-items:center;gap:var(--spacing-sm)}td.dv-with-badge>.badge{margin-inline-start:var(--spacing-sm)}.dv-kv strong{font-weight:var(--font-weight-medium);font-variant-numeric:tabular-nums}
-.dv-chart{display:flex;flex-direction:column;gap:var(--spacing-lg);min-height:0}.dv-chart-title{font-weight:var(--font-weight-medium)}.dv-plot{display:flex;min-width:0;font-size:var(--text-micro);line-height:var(--text-micro--line-height);font-variant-numeric:tabular-nums}
+.dv-with-badge:not(td){display:inline-flex;align-items:center;gap:var(--spacing-sm)}td.dv-with-badge>.badge{margin-inline-start:var(--spacing-sm)}.dv-kv strong{font-weight:var(--font-weight-medium);font-variant-numeric:tabular-nums}.dv-said>li{flex-direction:column;align-items:flex-start;gap:var(--spacing-xxs)}.dv-said strong{font-weight:var(--font-weight-regular)}
+.dv-micro{font-size:var(--text-micro);line-height:var(--text-micro--line-height);color:var(--color-text-tertiary);font-variant-numeric:tabular-nums}.dv-label{font-size:var(--text-micro);line-height:var(--text-micro--line-height);font-weight:var(--font-weight-medium);letter-spacing:.025em;text-transform:uppercase;color:var(--color-text-tertiary)}.dv-tips{display:flex;align-items:baseline;justify-content:space-between;gap:var(--spacing-md)}.dv-tips>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dv-tips-label{flex:1;text-align:center}
+.dv-chart{display:flex;flex-direction:column;gap:var(--spacing-lg);min-height:0}.dv-chart-title{font-weight:var(--font-weight-medium)}.dv-chart-cap{display:flex;align-items:baseline;gap:var(--spacing-sm)}.dv-plot{display:flex;min-width:0;font-size:var(--text-micro);line-height:var(--text-micro--line-height);font-variant-numeric:tabular-nums}
 .dv-y{position:relative;flex-shrink:0;max-width:35%;height:calc(var(--spacing-10xl) + var(--spacing-xl));text-align:end;color:var(--color-text-quaternary)}.dv-y-sizer{visibility:hidden;display:block;height:0;overflow:hidden;padding-inline-end:var(--spacing-sm);white-space:nowrap}.dv-band{position:absolute;inset:calc(var(--text-xs--line-height) + var(--spacing-xs)) 0 0 0}.dv-y .dv-band>span{position:absolute;right:var(--spacing-sm);transform:translateY(-50%);white-space:nowrap}
 .dv-area{position:relative;flex:1;min-width:0}.dv-canvas{position:relative;height:calc(var(--spacing-10xl) + var(--spacing-xl))}.dv-inset{margin-inline-end:var(--spacing-md)}.dv-grid-line{position:absolute;inset-inline:0;border-top:.75px dashed color-mix(in srgb,var(--color-text-primary) 10%,transparent)}.dv-base{position:absolute;inset-inline:0;bottom:0;border-top:1px solid color-mix(in srgb,var(--color-text-primary) 10%,transparent)}
-.dv-line{position:absolute;inset:0;width:100%;height:100%;overflow:visible}.dv-dot{position:absolute;width:1.125rem;height:1.125rem;transform:translate(-50%,-50%);border-radius:999px;background:color-mix(in srgb,var(--wc-accent) 18%,transparent)}.dv-dot::after{content:"";position:absolute;inset:.3125rem;border-radius:999px;background:var(--wc-accent);box-shadow:0 0 0 2px var(--color-bg-popup-secondary)}
+.dv-line{position:absolute;inset:0;width:100%;height:100%;overflow:visible}.dv-dot{position:absolute;width:1.125rem;height:1.125rem;transform:translate(-50%,-50%);border-radius:999px;background:color-mix(in srgb,var(--wc-point) 18%,transparent)}.dv-dot::after{content:"";position:absolute;inset:.3125rem;border-radius:999px;background:var(--wc-point);box-shadow:0 0 0 2px var(--color-bg-popup-secondary)}
 .dv-bars{position:absolute;inset-block:0;display:flex;align-items:flex-end;justify-content:center;gap:var(--spacing-xxs)}.dv-bar{display:block;border-radius:999px;background:var(--color-text-primary)}.dv-bar-quiet{background:transparent;box-shadow:inset 0 0 0 1.25px color-mix(in srgb,var(--color-text-primary) 22%,transparent)}
-.dv-mark{position:absolute;translate:0 -100%;padding-bottom:var(--spacing-sm);font-size:var(--text-xs);line-height:var(--text-xs--line-height);font-weight:var(--font-weight-semibold);color:var(--color-text-primary);white-space:nowrap}.dv-mark-under{translate:none;padding-block:var(--spacing-sm) 0}.dv-x{position:relative;height:var(--text-micro--line-height);margin-top:var(--spacing-sm);color:var(--color-text-tertiary)}.dv-x>span{position:absolute;top:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dv-x-grid{display:grid;align-items:start;gap:0 var(--spacing-xxs);margin-top:var(--spacing-sm);text-align:center;color:var(--color-text-tertiary)}.dv-x-grid>span{min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;text-overflow:ellipsis}.dv-x-grid>span.dv-x-single{display:block;white-space:nowrap}.dv-hot{color:var(--color-text-primary);font-weight:var(--font-weight-medium)}.dv-key::before{background:var(--wc-key)}
+.dv-mark{position:absolute;translate:0 -100%;padding-bottom:var(--spacing-sm);font-size:var(--text-xs);line-height:var(--text-xs--line-height);font-weight:var(--font-weight-semibold);color:var(--color-text-primary);white-space:nowrap}.dv-mark-under{translate:none;padding-block:var(--spacing-sm) 0}.dv-x{position:relative;height:var(--text-micro--line-height);margin-top:var(--spacing-sm);color:var(--color-text-tertiary)}.dv-x>span{position:absolute;top:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dv-x-grid{display:grid;align-items:start;gap:0 var(--spacing-xxs);margin-top:var(--spacing-sm);text-align:center;color:var(--color-text-tertiary)}.dv-x-grid>span{min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;text-overflow:ellipsis}.dv-x-grid>span.dv-x-single{display:block;white-space:nowrap}.dv-dot-large::after{inset:var(--spacing-xs)}
+.dv-micro-chart{display:flex;flex-direction:column;gap:var(--spacing-xs);min-width:0}.dv-micro-cap{align-items:baseline;gap:var(--spacing-md)}.dv-micro-cap>small:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dv-spark{position:relative;height:var(--spacing-8xl)}.dv-spark-band{position:absolute;inset:.5625rem .375rem}.dv-drop{position:absolute;bottom:-.5625rem;border-inline-start:1px dashed color-mix(in srgb,var(--color-text-primary) 20%,transparent)}.dv-pills{display:grid}.dv-pills>div{display:flex;justify-content:center;gap:var(--spacing-xxs);height:100%}.dv-pills i{display:block;position:relative;height:100%;border-radius:999px}.dv-pills i>i{position:absolute;inset-inline:0;min-height:var(--spacing-xs)}.dv-dots{display:grid;justify-items:center;gap:var(--spacing-xs)}.dv-one{width:100%;aspect-ratio:1;border-radius:999px}.dv-one-on{outline:1.5px solid var(--wc-point);outline-offset:2px}.dv-dots+.dv-micro{padding-block-start:var(--spacing-xxs)}.dv-under{display:grid;text-align:center;white-space:nowrap}
+.dv-gauge{display:flex;flex-direction:column;align-items:center;gap:var(--spacing-xs)}.dv-dial{position:relative}.dv-dial>svg{display:block}.dv-dial-said{position:absolute;inset:0 0 auto;display:flex;flex-direction:column;align-items:center;justify-content:center}.dv-dial-said>strong{font-weight:var(--font-weight-medium);letter-spacing:var(--text-title-2--letter-spacing);white-space:nowrap;font-variant-numeric:tabular-nums}.dv-dial-said>small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dv-dial-foot{inset:auto 0 0}.dv-dial-ends{position:absolute;inset:auto 0 0;padding-inline:8%}.dv-hot{color:var(--color-text-primary);font-weight:var(--font-weight-medium)}.dv-key::before{background:var(--wc-key)}
+[data-type="30"]{font-size:var(--text-display-sm);line-height:var(--text-display-sm--line-height)}[data-type="24"]{font-size:var(--text-title-2);line-height:var(--text-title-2--line-height)}[data-type="20"]{font-size:var(--text-title-3);line-height:var(--text-title-3--line-height)}[data-type="15"]{font-size:var(--text-md);line-height:var(--text-md--line-height)}[data-type="14"]{font-size:var(--text-sm);line-height:var(--text-sm--line-height)}
 .dv-toggle{gap:var(--spacing-md)}.dv-switch{appearance:none;-webkit-appearance:none;position:relative;flex-shrink:0;width:calc(var(--spacing-4xl) + var(--spacing-xs));height:var(--spacing-2xl);margin:0;border-radius:999px;background:var(--color-bg-quaternary);cursor:pointer;transition:background var(--motion-duration-state-change) var(--motion-easing-smooth-out)}.dv-switch::after{content:"";position:absolute;top:var(--spacing-xxs);left:var(--spacing-xxs);width:var(--spacing-xl);height:var(--spacing-xl);border-radius:999px;background:var(--color-bg-popup-secondary);box-shadow:var(--shadow-xs);transition:transform var(--motion-duration-state-change) var(--motion-easing-smooth-out)}.dv-switch:checked{background:var(--color-text-primary)}.dv-switch:checked::after{transform:translateX(var(--spacing-xl))}
-.dv-link{min-height:var(--spacing-5xl)}.dv-head-text{display:flex;flex-direction:column;gap:var(--spacing-xxs);min-width:0}.dv-title{font-size:var(--text-title-3);line-height:var(--text-title-3--line-height);letter-spacing:-0.01em;font-weight:var(--font-weight-semibold);color:var(--color-text-primary)}
+.dv-link{min-height:var(--spacing-5xl)}.dv-head-text{display:flex;flex-direction:column;gap:var(--spacing-xxs);min-width:0}.dv-head-text>.widget-meta{margin-inline-start:0}.dv-title{font-size:var(--text-title-3);line-height:var(--text-title-3--line-height);letter-spacing:-0.01em;font-weight:var(--font-weight-semibold);color:var(--color-text-primary)}
 .dv-region{min-width:0}.dv-body{gap:var(--spacing-lg)}.dv-tight{gap:var(--spacing-sm)}
-.dv-grid{display:grid;gap:var(--spacing-lg) var(--spacing-xl)}.dv-metric{display:flex;flex-direction:column;gap:var(--spacing-xxs);min-width:0}.dv-dense .dv-value{font-size:var(--text-title-2);line-height:var(--text-title-2--line-height)}.dv-value{color:var(--color-text-primary);font-size:var(--text-display-sm);line-height:var(--text-display-sm--line-height);letter-spacing:var(--text-title-2--letter-spacing);font-weight:var(--font-weight-semibold);font-variant-numeric:tabular-nums}
-.dv-tight>progress{height:var(--spacing-xs);accent-color:var(--color-text-primary)}.dv-tight>progress::-webkit-progress-value{background:var(--color-text-primary)}
+.dv-grid{display:grid;gap:var(--spacing-lg) var(--spacing-xl)}.dv-metric-label{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:var(--text-sm);line-height:var(--text-sm--line-height);color:var(--color-text-tertiary)}.dv-even{justify-content:space-between}.dv-value>.unit{margin-inline-start:var(--spacing-xs);white-space:nowrap}.dv-metric{display:flex;flex-direction:column;gap:var(--spacing-xxs);min-width:0}.dv-value{color:var(--color-text-primary);letter-spacing:var(--text-title-2--letter-spacing);font-weight:var(--font-weight-semibold);font-variant-numeric:tabular-nums}
+.dv-tight>progress{height:var(--spacing-xs);accent-color:var(--wc-fill)}.dv-tight>progress::-webkit-progress-value{background:var(--wc-fill)}.dv-bar-head{align-items:baseline;gap:var(--spacing-md)}.dv-bar-head>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dv-bar-head>strong{flex:none;font-weight:var(--font-weight-medium)}.dv-segments{display:flex;gap:var(--spacing-xxs);height:.625rem;overflow:hidden;border-radius:999px}.dv-segments>i{min-width:var(--spacing-xs);border-radius:var(--spacing-xxs)}.dv-steps{display:flex;gap:var(--spacing-xs);height:var(--spacing-md)}.dv-steps>i{flex:1;overflow:hidden;border-radius:999px}.dv-steps>i>i{display:block;height:100%;border-radius:999px}.dv-shares{row-gap:var(--spacing-xxs)}.dv-shares strong{font-weight:var(--font-weight-medium)}
 .dv-tabs{display:inline-flex;align-self:flex-start;flex-wrap:wrap;gap:var(--spacing-xxs);padding:var(--spacing-xxs);border-radius:999px;background:var(--color-bg-quaternary)}.dv-tabs>button{min-height:0;border:0;border-radius:999px;box-shadow:none;background:transparent;color:var(--color-text-tertiary);padding:var(--spacing-xs) var(--spacing-lg)}.dv-tabs>button[aria-selected=true]{background:var(--color-bg-popup-secondary);color:var(--color-text-primary);box-shadow:var(--shadow-xs)}
 .dv-stepper-bar{display:flex;align-items:center;justify-content:space-between;gap:var(--spacing-md)}.dv-stepper-bar>strong{font-size:var(--text-md);font-weight:var(--font-weight-medium)}
 .dv-stepper{flex-wrap:nowrap;gap:var(--spacing-xs)}.dv-stepper>button{width:var(--spacing-4xl);min-width:0;height:var(--spacing-4xl);min-height:0;padding:0;border:0;border-radius:999px;background:color-mix(in srgb,var(--color-text-primary) 6%,transparent);color:var(--color-text-primary)}.dv-stepper>button:last-child{background:var(--color-text-primary);color:var(--color-bg-popup-secondary)}.dv-stepper>button:disabled{opacity:.4}.dv-stepper>strong{font-size:var(--text-title-3);line-height:var(--text-title-3--line-height)}.dv-stepper>strong{min-width:var(--spacing-6xl);text-align:center;font-variant-numeric:tabular-nums}
@@ -2671,11 +3403,11 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th{f
 .dv-diff{white-space:pre-wrap;line-height:1.5rem;color:var(--color-text-secondary)}.dv-diff ins{text-decoration:none;color:var(--color-text-primary);background:color-mix(in srgb,var(--color-fg-success-primary) 13%,transparent);border-radius:var(--radius-xs);box-decoration-break:clone}.dv-diff del{color:color-mix(in srgb,var(--color-text-error-primary) 72%,var(--color-text-tertiary));background:color-mix(in srgb,var(--color-fg-error-primary) 8%,transparent);border-radius:var(--radius-xs);box-decoration-break:clone}
 .dv-legend{display:flex;flex-wrap:wrap;gap:var(--spacing-xs) var(--spacing-lg)}.dv-legend>small{display:inline-flex;align-items:center;gap:var(--spacing-xs)}.dv-legend>small::before{content:"";width:var(--spacing-sm);height:var(--spacing-sm);border-radius:999px}.dv-del-dot::before{background:var(--color-fg-error-primary)}.dv-add-dot::before{background:var(--color-fg-success-primary)}
 .dv-lanes{--wc-lane-x:calc(var(--spacing-9xl) + var(--spacing-md));position:relative;display:flex;flex-direction:column;gap:var(--spacing-md)}.dv-rule{position:absolute;inset-block:0;width:.5px;background:color-mix(in srgb,var(--color-text-primary) 10%,transparent)}.dv-band-on{position:absolute;inset-block:calc(var(--spacing-xs) * -1);border-radius:var(--radius-xs);background:color-mix(in srgb,var(--wc-accent) 10%,transparent)}.dv-lane-on{color:var(--color-text-primary);font-weight:var(--font-weight-medium)}.dv-lanes.dv-unlabelled{--wc-lane-x:0px}.dv-lanes.dv-unlabelled>.dv-range{grid-template-columns:minmax(0,1fr)}.dv-ticks{--wc-lane-x:calc(var(--spacing-9xl) + var(--spacing-md));position:relative;height:var(--text-xs--line-height)}.dv-ticks.dv-unlabelled{--wc-lane-x:0px}.dv-ticks>small{position:absolute;top:0;white-space:nowrap}
-.dv-range{position:relative;display:grid;grid-template-columns:minmax(0,var(--spacing-9xl)) minmax(0,1fr);align-items:center;gap:var(--spacing-md)}.dv-ticks{font-variant-numeric:tabular-nums}.dv-track{position:relative;height:var(--spacing-lg);border-radius:999px;background:color-mix(in srgb,var(--color-text-primary) 5%,transparent)}.dv-fill{position:absolute;inset-block:0;min-width:var(--spacing-lg);border-radius:999px;background:color-mix(in srgb,var(--color-text-primary) 86%,transparent)}[data-comma-scheme=dark] .dv-fill{background:color-mix(in srgb,var(--color-text-primary) 80%,transparent)}.dv-fill.brand{background:var(--wc-accent)}
+.dv-range{position:relative;display:grid;grid-template-columns:minmax(0,var(--spacing-9xl)) minmax(0,1fr);align-items:center;gap:var(--spacing-md)}.dv-ticks{font-variant-numeric:tabular-nums}.dv-track{position:relative;height:var(--spacing-lg);border-radius:999px;background:color-mix(in srgb,var(--color-text-primary) 5%,transparent)}.dv-fill{position:absolute;inset-block:0;min-width:var(--spacing-lg);border-radius:999px;background:color-mix(in srgb,var(--color-text-primary) 86%,transparent)}[data-comma-scheme=dark] .dv-fill{background:color-mix(in srgb,var(--color-text-primary) 80%,transparent)}.dv-fill.brand{background:var(--wc-accent)}.dv-fill.info{background:var(--color-blue-500)}
 :root{--wc-accent:color-mix(in srgb,var(--color-fg-error-primary) 60%,var(--color-fg-warning-primary))}.dv-fill.success{background:var(--color-fg-success-primary)}.dv-fill.warning{background:var(--color-fg-warning-primary)}.dv-fill.error{background:var(--color-fg-error-primary)}
 .dv-svg{display:block;width:100%;height:auto;max-height:calc(var(--spacing-11xl) * 2);overflow:visible;font-variant-numeric:tabular-nums}
 .dv-disclosure{justify-content:space-between;width:100%;min-height:0;border:0;box-shadow:none;background:transparent;padding-inline:0;color:var(--color-text-primary)}
 @media(max-width:420px){.span-2{grid-column:1/-1}.comma-data-table,.comma-data-table tbody{display:block}.comma-data-table thead{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden;white-space:nowrap}.comma-data-table tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--spacing-md);padding:var(--spacing-xl) 0;border-bottom:var(--border-width-default) solid var(--color-border-secondary)}.comma-data-table td{display:flex;flex-direction:column;padding:0;border:0}.comma-data-table td:first-child{grid-column:1/-1;font-weight:var(--font-weight-semibold)}.comma-data-table td:not(:first-child)::before{content:attr(data-comma-label);font-size:var(--text-xs);line-height:var(--text-xs--line-height);color:var(--color-text-tertiary)}}[hidden]{display:none!important}
 `;
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${cardTokenDefaults}${css}${cardCss}</style></head><body><script>const __name = (fn) => fn; (${runtimeBootstrap.toString()})(${JSON.stringify(workerBootstrap.toString())}, ${cardEngine.toString()}, ${dynamicUiLevel})</script></body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${cardTokenDefaults}${css}${cardCss}</style></head><body><script>const __name = (fn) => fn; (${runtimeBootstrap.toString()})(${JSON.stringify(workerBootstrap.toString())}, ${cardEngine.toString()}, ${dynamicUiLevel}, ${viewDrawing.toString()})</script></body></html>`;
 }

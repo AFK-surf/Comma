@@ -22,6 +22,30 @@ fn page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0
   ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, scale~, theme=comma_ui::ui_theme, platform=0, scroll_each_limit=rows_most)
 }
 
+// (the seam beside a page's sidebar: the window bar's button folds it too, by the same name, and the seam is the tall one)
+fn seam_named(t : ui::Tester, panel : String, folded~ : Bool = false) -> Option[(Double, Double, Double, Double)] {
+  let label = msg(if folded { "home_expand_panel" } else { "home_collapse_panel" }, args=[("panel", panel)])
+  for b in t.all(view::Role::Button, label~) {
+    if b.rect.3 > 100.0 {
+      return Some(b.rect)
+    }
+  }
+  None
+}
+
+fn seam_rect(t : ui::Tester, panel : String, folded~ : Bool = false) -> (Double, Double, Double, Double) {
+  match seam_named(t, panel, folded~) {
+    Some(r) => r
+    None => { debug_assert(false, "no seam beside \{panel}, folded: \{folded}"); (0.0, 0.0, 0.0, 0.0) }
+  }
+}
+
+// (the seam pressed: the sidebar folds, or comes back)
+fn seam_press(t : ui::Tester, panel : String, folded~ : Bool = false) -> Unit {
+  let r = seam_rect(t, panel, folded~)
+  t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+}
+
 fn drawn_words(t : ui::Tester) -> Array[String] {
   let out : Array[String] = []
   for d in t.drawn() {
@@ -454,7 +478,7 @@ test "Apps: the search filters as it is typed; New app opens Router Chat with it
   debug_assert(m.router_open(), "Floating Router Chat opened in place")
   let _ = t.drive("tap " + msg("chat_composer_placeholder"))
   t.run_for(100.0)
-  debug_assert(t.field_words() == msg("mini_apps_new_prompt"), "the prompt in Router Chat's composer: \{t.field_words()}")
+  debug_assert(t.field_words() == "New app ", "the New app command pill in Router Chat's composer: \{t.field_words()}")
   t.dispose()
 }
 

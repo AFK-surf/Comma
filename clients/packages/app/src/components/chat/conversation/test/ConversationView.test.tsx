@@ -340,6 +340,90 @@ describe("ConversationView", () => {
     ).toBeVisible();
   });
 
+  it("calls onOpenPage and skips redundant pin when media is already on the loaded whiteboard", async () => {
+    const {
+      clearLoadedWhiteboardMediaKeys,
+      subscribeIncomingWhiteboardImages,
+      syncLoadedWhiteboardMediaKeys,
+      whiteboardMediaSourceKey,
+    } = await import("../../../whiteboard/whiteboardStore");
+    const { defaultConversationBoardId } =
+      await import("../../../whiteboard/engine/schema");
+
+    const attachment = { ...localImageAttachment(0), attachmentIndex: 0 };
+    const taskState = state({
+      conversation: {
+        id: "cnv_wb_rail",
+        group_id: "grp_1",
+        kind: "agent_task",
+        status: "in_progress",
+        title: "Rail Design Task",
+      } as ConversationChannelState["conversation"],
+      messages: [
+        message("msg_rail_img", "assistant", "", {
+          attachments: [attachment],
+        }),
+      ],
+    });
+    const boardId = defaultConversationBoardId("cnv_wb_rail");
+    syncLoadedWhiteboardMediaKeys("grp_1", boardId, [
+      whiteboardMediaSourceKey("msg_rail_img", 0),
+    ]);
+    const incoming: unknown[] = [];
+    const unsub = subscribeIncomingWhiteboardImages("grp_1", boardId, (item) => {
+      incoming.push(item);
+    });
+    const onOpenPage = vi.fn();
+    const actions = createActions();
+    actions.previewLocalFile = vi.fn(async () => ({
+      url: "blob:rail-agent-image",
+      release: vi.fn(),
+    }));
+    try {
+      renderConversation(
+        <ConversationViewWithDraft
+          actions={actions}
+          conversationId="cnv_wb_rail"
+          groupId="grp_1"
+          live
+          onOpenPage={onOpenPage}
+          state={taskState}
+          variant="rail"
+          workspaceId="wsp_1"
+        />,
+        (ui) => (
+          <CommaWebClientSettingsProvider
+            initialSettings={{
+              ...defaultCommaClientSettings,
+              whiteboardEnabled: true,
+            }}
+          >
+            <ChatSidebarProvider>{ui}</ChatSidebarProvider>
+          </CommaWebClientSettingsProvider>
+        )
+      );
+
+      const img = await screen.findByRole("img", { name: attachment.fileName! });
+      fireEvent.contextMenu(img, { clientX: 100, clientY: 100 });
+      fireEvent.click(
+        await screen.findByRole("menuitem", { name: "Open in Whiteboard" })
+      );
+
+      await waitFor(() => expect(onOpenPage).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(incoming).toHaveLength(1));
+      expect(incoming[0]).toMatchObject({
+        focusExistingOnly: true,
+        asset: expect.objectContaining({
+          source_message_id: "msg_rail_img",
+          source_attachment_index: 0,
+        }),
+      });
+    } finally {
+      unsub();
+      clearLoadedWhiteboardMediaKeys("grp_1", boardId);
+    }
+  });
+
   it.each([
     ["runtime", "accepted"],
     ["runtime", "failed"],
@@ -3808,8 +3892,18 @@ describe("ConversationView", () => {
     );
     expect(text).toContain("Selector: main > button");
     expect(options?.files).toEqual([
-      { bytes: new Uint8Array([1]), name: "inspected-element-1.png", size: 1 },
-      { bytes: new Uint8Array([2, 3]), name: "inspected-element-2.png", size: 2 },
+      {
+        bytes: new Uint8Array([1]),
+        name: "inspected-element-1.png",
+        size: 1,
+        type: "image/png",
+      },
+      {
+        bytes: new Uint8Array([2, 3]),
+        name: "inspected-element-2.png",
+        size: 2,
+        type: "image/png",
+      },
     ]);
     expect(document.querySelector('[data-slot="selection-attachment"]')).toBeNull();
   });
@@ -3854,7 +3948,12 @@ describe("ConversationView", () => {
     const [text, options] = vi.mocked(actions.send).mock.calls[0]!;
     expect(decodeUserMessage(text).body).toBe("And this link");
     expect(options?.files).toEqual([
-      { bytes: new Uint8Array([2, 3]), name: "inspected-element.png", size: 2 },
+      {
+        bytes: new Uint8Array([2, 3]),
+        name: "inspected-element.png",
+        size: 2,
+        type: "image/png",
+      },
     ]);
   });
 
@@ -8764,6 +8863,7 @@ describe("Composer", () => {
     ["Computer use", "/computer", "/computer-use "],
     ["Browser use", "/browser", "/browser-use "],
     ["New task", "/new", "/new-task "],
+    ["New app", "/new-app", "/mini-app-builder "],
   ])(
     "lists the built-in %s skill as a tool with its icon",
     async (label, query, sent) => {
@@ -8779,6 +8879,7 @@ describe("Composer", () => {
           expect.stringContaining("Computer use"),
           expect.stringContaining("Browser use"),
           expect.stringContaining("New task"),
+          expect.stringContaining("New app"),
           expect.stringContaining("Weekly Summary"),
           expect.stringContaining("Code Review"),
         ]
@@ -9400,15 +9501,18 @@ const composerSkills: CommaSkill[] = [
   },
 ];
 
-const toolSkills: CommaSkill[] = ["computer-use", "browser-use", "new-task"].map(
-  (skillId) => ({
-    skill_id: skillId,
-    name: skillId,
-    description: `Built-in ${skillId}`,
-    location: `/.runtime/skills/${skillId}/SKILL.md`,
-    source: "builtin",
-  })
-);
+const toolSkills: CommaSkill[] = [
+  "computer-use",
+  "browser-use",
+  "new-task",
+  "mini-app-builder",
+].map((skillId) => ({
+  skill_id: skillId,
+  name: skillId,
+  description: `Built-in ${skillId}`,
+  location: `/.runtime/skills/${skillId}/SKILL.md`,
+  source: "builtin",
+}));
 
 function ComposerHarness({
   mentionSources,

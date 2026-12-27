@@ -748,7 +748,7 @@ test "chat menus: Open in Whiteboard shows only for an agent's picture in a Task
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("whiteboardEnabled", "true"))))
   t.run_shown(300.0)
   debug_assert(m.whiteboard_enabled(), "whiteboardEnabled is now true")
-  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_open")) is Some(_), "flag on shows Task sidebar Open whiteboard button")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_open")) is None, "flag on does not show redundant top-right Open whiteboard button")
   debug_assert(cmn_right_in(t, rect_of_button(t, "user-upload.png")) == cmn_picture_menu(whiteboard=false), "user's picture in Task has no whiteboard item: \{cmn_menu(t)}")
   cmn_shut(t)
   debug_assert(cmn_right_in(t, rect_of_button(t, "agent-gen.png")) == cmn_picture_menu(whiteboard=true), "agent's picture in Task shows Open in Whiteboard: \{cmn_menu(t)}")

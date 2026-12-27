@@ -468,6 +468,12 @@ pub fn TrayMenuHost::hide(self : TrayMenuHost, now_ms : Int64) -> Unit {
   }
 }
 
+///|
+/// Clears the blur/hide re-click debounce window: a click that went to the other tray popover (`TrayChatHost`) was not the one this menu's own blur came with.
+pub fn TrayMenuHost::forget_reclick(self : TrayMenuHost) -> Unit {
+  self.closed_at_ms = -1L
+}
+
 // (its window gone behind its back, its id maybe another window's now: forgotten, never touched again)
 fn TrayMenuHost::forget_gone(self : TrayMenuHost) -> Unit {
   if self.wid > 0 && !(self.ports.is_open)(self.wid) {

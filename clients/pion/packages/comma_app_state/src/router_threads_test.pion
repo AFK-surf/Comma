@@ -199,27 +199,21 @@ test "router threads: a card a folded thread holds opens that thread, by the thr
   debug_assert(!m.rt_reveal_card("a-3"), "told no more: the chat's")
 }
 
-test "router threads: Home's thread rides the trailing rail at 380 or leaves the layout as a drawer; off, Home folds as before" {
-  debug_assert(resolve_thread_rail_folds(rail_folds_open, 1300.0, tasks_first=true, tasks_min_width=home_thread_sidebar_width) == RailFolds::{ greet: false, tasks: false }, "1300: Greeting, the chat and the thread")
-  debug_assert(resolve_thread_rail_folds(rail_folds_open, 1100.0, tasks_first=true, tasks_min_width=home_thread_sidebar_width) == RailFolds::{ greet: true, tasks: false }, "1100: Greeting yields first")
-  debug_assert(resolve_thread_rail_folds(rail_folds_open, 820.0, tasks_first=true, tasks_min_width=home_thread_sidebar_width) == RailFolds::{ greet: false, tasks: true }, "820: the thread a drawer")
-  debug_assert(resolve_thread_rail_folds(rail_folds_open, 821.0, tasks_first=true, tasks_min_width=home_thread_sidebar_width).tasks == false, "821: the chat's floor and the thread fit")
-  // (off: only Greeting can occupy a rail)
+test "router threads: Home's thread stands beside the chat from a route of 821, over it below, whatever the sidebar's width" {
   let off = AppModel::new(route=Route::Home, w=1440.0)
-  let _ = off.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("homeGreetWidth", "420"))))
-  for w in [1000.0, 1050.0, 1100.0, 1300.0] {
-    let _ = off.dispatch(AppAction::Resized(w, 900.0, 1.0))
-    let rw = off.route_width()
-    let before = resolve_rail_folds(rail_folds_open, rw, greet_width=420.0, tasks_collapsed=true, tasks_first=off.right_sidebar_open.get())
-    debug_assert(off.folds.get().greet == before.greet && off.folds.get().tasks, "off at \{w}: Decision Deck stays folded")
-  }
+  debug_assert(off.home_thread_over.get(), "off: no rail for a thread")
   // (the narrow picture's window: the thread a drawer)
   let m = rtt_model()
   let _ = m.dispatch(AppAction::Resized(860.0, 760.0, 1.0))
   let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-1", ThreadIntent::ThreadBrowse, "")))
-  debug_assert(m.route_width() < 821.0 && m.folds.get().tasks, "860: route \{m.route_width()}, a drawer")
+  debug_assert(m.route_width() < 821.0 && m.home_thread_over.get(), "860: route \{m.route_width()}, a drawer")
   let _ = m.dispatch(AppAction::Resized(1440.0, 900.0, 1.0))
-  debug_assert(!m.folds.get().tasks, "1440: the rail")
+  debug_assert(!m.home_thread_over.get(), "1440: the rail")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(sidebar_width_pref, "456"))))
+  let _ = m.dispatch(AppAction::Resized(left_rail_width + 4.0 + 821.0, 900.0, 1.0))
+  debug_assert(m.route_width() == 821.0 && !m.home_thread_over.get(), "821: still the rail, the sidebar giving way")
+  let _ = m.dispatch(AppAction::Resized(left_rail_width + 4.0 + 820.0, 900.0, 1.0))
+  debug_assert(m.home_thread_over.get(), "820: over the chat")
 }
 
 test "router threads: a send goes once, only while its thread's root is read and none of its sends is under way; settled, free again; refused, its words back" {
@@ -312,12 +306,11 @@ test "router threads: Home's thread width — clamped to 320..640 and to the roo
   debug_assert(clamp_home_thread_width(300.0, 640.0) == 320.0 && clamp_home_thread_width(700.0, 640.0) == 640.0, "320..640")
   debug_assert(clamp_home_thread_width(500.4, 640.0) == 500.0 && clamp_home_thread_width(500.0, 400.0) == 400.0, "rounded, within the room")
   debug_assert(clamp_home_thread_width(500.0, 200.0) == 320.0, "a room under the floor: the floor")
-  // (commaHomeThreadDockMaxWidth: the route less the chat's 425, its gutter and an open Greeting's track)
-  debug_assert(home_thread_dock_max_width(1440.0, None) == 640.0, "a wide route: the most")
-  debug_assert(home_thread_dock_max_width(900.0, None) == 459.0, "900, no Greeting: 900 - 425 - 16")
-  debug_assert(home_thread_dock_max_width(1200.0, Some(300.0)) == 443.0, "1200 with a 300 Greeting: 1200 - 441 - 316")
-  debug_assert(home_thread_dock_max_width(1000.0, Some(900.0)) == 320.0, "a Greeting wider than the room: the thread's floor")
-  debug_assert(home_thread_dock_max_width(821.0, None) == 380.0, "the narrowest route a docked thread has: its 380")
+  // (commaHomeThreadDockMaxWidth: the canvas less the chat's 425 and its gutter)
+  debug_assert(home_thread_dock_max_width(1440.0) == 640.0, "a wide canvas: the most")
+  debug_assert(home_thread_dock_max_width(900.0) == 459.0, "900: 900 - 425 - 16")
+  debug_assert(home_thread_dock_max_width(500.0) == 320.0, "no room for it: the thread's floor")
+  debug_assert(home_thread_dock_max_width(821.0) == 380.0, "the narrowest canvas a docked thread has: its 380")
   // (commaHomeThreadDrawerMaxWidth: 32 of the chat beside it, at most 640, a reader's width never under 320)
   debug_assert(home_thread_drawer_max_width(812.0) == 640.0 && home_thread_drawer_max_width(500.0) == 468.0, "the route less 32, at most 640")
   debug_assert(home_thread_drawer_max_width(340.0) == 320.0 && home_thread_drawer_max_width(20.0) == 320.0, "under 352: the reader's floor, 320")
@@ -342,9 +335,4 @@ test "router threads: Home's thread width is kept on this device as homeThreadWi
   debug_assert(m.home_thread_width() == 380.0, "unreadable: 380")
   set("")
   debug_assert(m.home_thread_width() == 380.0, "gone: 380")
-  // (the thread's width never moves Home's folds: the docked thread still holds its 380 floor beside the chat's 393)
-  let _ = m.dispatch(AppAction::Resized(1440.0, 900.0, 1.0))
-  let before = m.folds.get()
-  set("640")
-  debug_assert(m.folds.get() == before, "folds as they were")
 }

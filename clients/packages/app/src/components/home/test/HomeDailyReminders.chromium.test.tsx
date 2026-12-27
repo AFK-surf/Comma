@@ -5,6 +5,8 @@ import { cleanup, render } from "@comma/test-utils/render";
 import type { CSSProperties } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
+import { HomeSpacesScope } from "../../homeSpacesFlag";
+import { SpaceChrome } from "../../shell/SpaceChrome";
 import { HomeDailyReminders } from "../HomeDailyReminders";
 
 afterEach(() => {
@@ -249,4 +251,55 @@ describe("HomeDailyReminders collaboration action trigger", () => {
     expect(actionEl.hasAttribute("data-focus-visible")).toBe(true);
     expect(getComputedStyle(actionsWrapper).opacity).toBe("1");
   });
+
+  it.each([false, true])(
+    "stands out on the Home Spaces sidebar as on its hovered row (dark %s)",
+    async (dark) => {
+      await page.viewport(420, 340);
+      document.documentElement.classList.toggle("dark", dark);
+      document.documentElement.setAttribute(
+        "data-theme",
+        dark ? "Dark mode" : "Light mode"
+      );
+      render(
+        <CommaI18nProvider locale="zh-CN">
+          <HomeSpacesScope enabled>
+            <SpaceChrome
+              className="comma-fp-side"
+              style={
+                {
+                  "--fp-col-bleed": "var(--spacing-lg)",
+                  boxSizing: "border-box",
+                  minHeight: 280,
+                  padding: "24px 28px",
+                  width: 360,
+                } as CSSProperties
+              }
+            >
+              <HomeDailyReminders
+                collaborations={makeCollabs()}
+                currentUserId="u-me"
+                items={[]}
+                onLeaveCollaboration={() => true}
+                onOpenCollaboration={() => undefined}
+                peopleEnabled
+                tasks={[]}
+              />
+            </SpaceChrome>
+          </HomeSpacesScope>
+        </CommaI18nProvider>
+      );
+      const row = page.getByTestId("fp-daily-collab-row").first();
+      const actions = page.getByTestId("fp-daily-collab-actions").first();
+      await userEvent.hover(row);
+      await userEvent.hover(actions);
+      settleAnimations(actions.element() as HTMLElement);
+      settleAnimations(row.element() as HTMLElement);
+      /** How much of the ink a fill lays over what it is on. */
+      const share = (element: Element) =>
+        parseRgba(getComputedStyle(element).backgroundColor)[3];
+      expect(share(row.element())).toBeGreaterThan(0);
+      expect(share(actions.element())).toBeGreaterThan(share(row.element()));
+    }
+  );
 });

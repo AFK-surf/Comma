@@ -1,0 +1,477 @@
+{
+  "invest": {
+    "version": 5,
+    "summary": "$300 a month for 20 years at 7% grows to about $156,300, from $72,000 put in.",
+    "view": {
+      "type": "surface",
+      "title": "Investing $300 a month for 20 years",
+      "subtitle": "20 years × $300 = $72,000 of your own money",
+      "children": [
+        {
+          "type": "grid",
+          "cols": 3,
+          "children": [
+            {
+              "type": "metric",
+              "value": 72000,
+              "unit": "$",
+              "caption": "240 monthly deposits",
+              "label": "Total invested"
+            },
+            {
+              "type": "metric",
+              "value": "156,300",
+              "unit": "$",
+              "caption": "about $84,300 is growth",
+              "label": "At 7% a year"
+            },
+            {
+              "type": "metric",
+              "value": "~86,500",
+              "unit": "$",
+              "caption": "if inflation runs 3%",
+              "label": "In today's money"
+            }
+          ]
+        },
+        {
+          "type": "chart",
+          "chart": "line",
+          "labels": ["1", "4", "8", "12", "16", "20"],
+          "title": "Balance at 7% a year",
+          "unit": "$",
+          "values": [3700, 16600, 38500, 67400, 105500, 156278],
+          "tone": "success"
+        },
+        {
+          "type": "kv",
+          "items": [
+            {
+              "label": "4% (bonds, conservative)",
+              "value": "$110,000"
+            },
+            {
+              "label": "7% (broad stock index)",
+              "value": "$156,300"
+            },
+            {
+              "label": "10% (long-run US stocks)",
+              "value": "$227,800"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "Assumes the return compounds monthly and nothing is withdrawn.",
+          "role": "caption"
+        }
+      ]
+    }
+  },
+  "pancakes": {
+    "version": 5,
+    "summary": "Pancakes for 4: 200 g flour, 2 eggs, 300 ml milk, then five steps in about 20 minutes.",
+    "view": {
+      "type": "surface",
+      "title": "Simple pancakes for 4",
+      "subtitle": "About 20 minutes, makes 8 to 10",
+      "children": [
+        {
+          "type": "grid",
+          "cols": 2,
+          "children": [
+            {
+              "type": "kv",
+              "items": [
+                {
+                  "label": "Plain flour",
+                  "value": "200 g"
+                },
+                {
+                  "label": "Sugar",
+                  "value": "2 tbsp"
+                },
+                {
+                  "label": "Baking powder",
+                  "value": "2 tsp"
+                }
+              ]
+            },
+            {
+              "type": "kv",
+              "items": [
+                {
+                  "label": "Eggs",
+                  "value": "2"
+                },
+                {
+                  "label": "Milk",
+                  "value": "300 ml"
+                },
+                {
+                  "label": "Butter, melted",
+                  "value": "2 tbsp"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "items": [
+            {
+              "title": "Whisk the flour, sugar, baking powder and salt in a large bowl."
+            },
+            {
+              "title": "Beat in the eggs, milk and melted butter until just smooth. A few lumps are fine."
+            },
+            {
+              "title": "Let the batter rest for 5 minutes while the pan heats."
+            },
+            {
+              "title": "Pour small ladles and cook until bubbles appear on top, about 2 minutes."
+            },
+            {
+              "title": "Flip, and cook 1 to 2 minutes more until golden."
+            }
+          ],
+          "marker": "number"
+        }
+      ]
+    }
+  },
+  "kyoto": {
+    "version": 5,
+    "summary": "A one-day walk in central Kyoto: Kiyomizu-dera, Sannenzaka, Nishiki Market, Kennin-ji, Pontocho.",
+    "view": {
+      "type": "surface",
+      "title": "Relaxed central Kyoto walk",
+      "subtitle": "About 6 km, mostly flat, with long breaks",
+      "children": [
+        {
+          "type": "list",
+          "items": [
+            {
+              "lead": "08:30",
+              "title": "Kiyomizu-dera",
+              "subtitle": "Go early for quieter terraces and city views. Give it about 90 minutes.",
+              "tone": "brand"
+            },
+            {
+              "lead": "10:00",
+              "title": "Sannenzaka and Ninenzaka",
+              "subtitle": "Stroll downhill through the lanes, about 1.5 km, then Yasaka Shrine.",
+              "tone": "brand"
+            },
+            {
+              "lead": "12:15",
+              "title": "Nishiki Market",
+              "subtitle": "Graze as you go or pick one sit-down spot.",
+              "tone": "brand"
+            },
+            {
+              "lead": "14:00",
+              "title": "Kennin-ji",
+              "subtitle": "A calm Zen temple close to Gion. A good place to slow down.",
+              "tone": "brand"
+            },
+            {
+              "lead": "18:00",
+              "title": "Pontocho",
+              "subtitle": "Walk the lantern-lit lane, then eat near the river.",
+              "tone": "brand"
+            }
+          ],
+          "marker": "bar"
+        }
+      ],
+      "badge": "one day",
+      "icon": "location",
+      "tone": "brand"
+    }
+  },
+  "heat-pump": {
+    "version": 4,
+    "summary": "热泵把室外的热搬进屋，1 度电换来 3 到 4 度热；电暖气只有 1 度。",
+    "view": {
+      "type": "surface",
+      "title": "热泵为什么比电暖气省电",
+      "subtitle": "它不靠电阻丝发热，而是把外面的热搬进屋",
+      "children": [
+        {
+          "type": "svg",
+          "viewBox": "0 8 320 60",
+          "ariaLabel": "热从室外经压缩机到室内",
+          "shapes": [
+            {
+              "type": "rect",
+              "x": 4,
+              "y": 14,
+              "width": 84,
+              "height": 48,
+              "rx": 10,
+              "fill": true
+            },
+            {
+              "type": "rect",
+              "x": 118,
+              "y": 14,
+              "width": 84,
+              "height": 48,
+              "rx": 10,
+              "fill": true,
+              "tone": "brand"
+            },
+            {
+              "type": "rect",
+              "x": 232,
+              "y": 14,
+              "width": 84,
+              "height": 48,
+              "rx": 10,
+              "fill": true,
+              "tone": "success"
+            },
+            {
+              "type": "line",
+              "x1": 92,
+              "y1": 38,
+              "x2": 114,
+              "y2": 38
+            },
+            {
+              "type": "line",
+              "x1": 206,
+              "y1": 38,
+              "x2": 228,
+              "y2": 38
+            },
+            {
+              "type": "text",
+              "x": 46,
+              "y": 42,
+              "text": "室外空气",
+              "anchor": "middle",
+              "size": 11
+            },
+            {
+              "type": "text",
+              "x": 160,
+              "y": 42,
+              "text": "压缩机",
+              "anchor": "middle",
+              "size": 11
+            },
+            {
+              "type": "text",
+              "x": 274,
+              "y": 42,
+              "text": "室内取暖",
+              "anchor": "middle",
+              "size": 11
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "cols": 2,
+          "children": [
+            {
+              "type": "metric",
+              "value": "1 度电 → 1 度热",
+              "caption": "电直接变热，到顶了",
+              "label": "电暖气"
+            },
+            {
+              "type": "metric",
+              "value": "1 度电 → 3~4 度热",
+              "caption": "多出来的是从外面搬来的",
+              "label": "热泵"
+            }
+          ]
+        },
+        {
+          "type": "kv",
+          "items": [
+            {
+              "label": "什么时候差距变小",
+              "value": "室外温度越低越难搬热，零下 15° 时效率会掉到 2 倍左右，还要除霜。"
+            },
+            {
+              "label": "代价",
+              "value": "机器更贵，空气源在极寒地区常要配辅热。"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "project": {
+    "version": 5,
+    "summary": "设计已完成，前端 70%，后端 45%，测试未开始，1 月 20 日上线。",
+    "view": {
+      "type": "surface",
+      "title": "项目进度",
+      "subtitle": "上线时间：1 月 20 日",
+      "children": [
+        {
+          "type": "progress",
+          "label": "设计",
+          "value": 100,
+          "valueText": "已完成",
+          "tone": "success"
+        },
+        {
+          "type": "progress",
+          "label": "前端",
+          "value": 70,
+          "tone": "brand"
+        },
+        {
+          "type": "progress",
+          "label": "后端",
+          "value": 45,
+          "tone": "info"
+        },
+        {
+          "type": "progress",
+          "label": "测试",
+          "value": 0,
+          "valueText": "未开始"
+        },
+        {
+          "type": "list",
+          "items": [
+            {
+              "title": "定稿页面",
+              "status": "done",
+              "people": ["Mei"],
+              "icon": "figma"
+            },
+            {
+              "title": "接入支付",
+              "status": "active",
+              "people": ["Lin"],
+              "icon": "stripe"
+            },
+            {
+              "title": "修复登录回调",
+              "status": "failed",
+              "people": ["Sam"],
+              "icon": "github"
+            },
+            {
+              "title": "排期测试",
+              "status": "todo",
+              "people": ["Ana"],
+              "icon": "linear"
+            }
+          ]
+        }
+      ],
+      "people": ["Lin", "Mei", "Sam", "Ana"]
+    }
+  },
+  "sleep": {
+    "version": 4,
+    "summary": "Each sleep cycle takes about 90 minutes; deep sleep fades and REM grows through the night.",
+    "view": {
+      "type": "surface",
+      "title": "What happens during a night of sleep",
+      "subtitle": "About 90 minutes a cycle, 4 to 6 times a night",
+      "children": [
+        {
+          "type": "grid",
+          "cols": 4,
+          "children": [
+            {
+              "type": "metric",
+              "value": "90",
+              "unit": "min",
+              "label": "Cycle length"
+            },
+            {
+              "type": "metric",
+              "value": "4–6",
+              "label": "Cycles per night"
+            },
+            {
+              "type": "metric",
+              "value": "20–25",
+              "unit": "%",
+              "label": "REM share"
+            },
+            {
+              "type": "metric",
+              "value": "15–25",
+              "unit": "%",
+              "label": "Deep sleep share"
+            }
+          ]
+        },
+        {
+          "type": "chart",
+          "chart": "bar",
+          "labels": ["Cycle 1", "Cycle 2", "Cycle 3", "Cycle 4", "Cycle 5"],
+          "series": [
+            {
+              "name": "Deep (N3)",
+              "values": [25, 20, 12, 5, 2]
+            },
+            {
+              "name": "REM",
+              "values": [8, 12, 20, 25, 30]
+            }
+          ],
+          "title": "Deep sleep fades, REM grows",
+          "unit": "% of cycle"
+        }
+      ],
+      "icon": "moon"
+    }
+  },
+  "orders": {
+    "version": 5,
+    "summary": "1 到 5 月共 7,500 单，月均 1,500，4 月最高 2,010，2 月最低 980。",
+    "view": {
+      "type": "surface",
+      "title": "1–5 月单量",
+      "subtitle": "共 7,500 单，月均 1,500",
+      "children": [
+        {
+          "type": "grid",
+          "cols": 3,
+          "children": [
+            {
+              "type": "metric",
+              "value": 7500,
+              "unit": "单",
+              "label": "总量"
+            },
+            {
+              "type": "metric",
+              "value": 2010,
+              "unit": "单",
+              "label": "最高 4 月"
+            },
+            {
+              "type": "metric",
+              "value": 980,
+              "unit": "单",
+              "label": "最低 2 月"
+            }
+          ]
+        },
+        {
+          "type": "chart",
+          "chart": "bar",
+          "labels": ["1 月", "2 月", "3 月", "4 月", "5 月"],
+          "title": "月度单量",
+          "unit": "单",
+          "tone": "info",
+          "values": [1200, 980, 1430, 2010, 1880]
+        }
+      ]
+    }
+  }
+}

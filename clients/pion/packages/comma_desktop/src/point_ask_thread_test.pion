@@ -55,9 +55,14 @@ test "point to ask: the round's first question roots its thread with threads off
   let hosts : Array[PointAskHost] = []
   let t = ui::Tester::tree(fn(root) {
     let _ = root.fill()
-    hosts.push(install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default))
+    let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.locked = fn() { false }
+    h.revoked = fn() { false }
+    hosts.push(h)
   })
   t.frame(ms=16.0)
+  app.dispatch(.OpenHomeChat)
+  app.settle()
   let h = hosts[0]
   h.ws = "ws_demo"
   h.home = "r-demo"
@@ -75,6 +80,62 @@ test "point to ask: the round's first question roots its thread with threads off
   // (the round over: its root let go with it)
   h.cancel()
   debug_assert(h.round_root == "" && h.thread_root == "", "cancelled: no root kept")
+  h.shutdown()
+  t.dispose()
+}
+
+test "point to ask: an incremental exact reply upgrades an earlier mixed_done frame to answered and clears notice" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(.TypeEmail("lin@example.com"))
+  b.act(.SubmitEmail)
+  b.act(.TypeCode("424242"))
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT", "/v1/comma/me/desktop-flags", 200, "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "enable flag")
+  app.settle()
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(_c, _) { () })
+  let hosts : Array[PointAskHost] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.locked = fn() { false }
+    h.revoked = fn() { false }
+    hosts.push(h)
+  })
+  t.frame(ms=16.0)
+  app.dispatch(.OpenHomeChat)
+  app.settle()
+  let h = hosts[0]
+  h.account = app.host.core.account_key()
+  h.ws = "ws_demo"
+  h.home = app.host.core.point_home()
+  let rows = match app.host.core.home_chat().chat { Some(chat) => chat.rows; None => [] }
+  let turn = comma_core::PointTurn::new(rows)
+  turn.current_turn_msg_id = "q-1"
+  h.turn = Some(turn)
+  h.ids.push("q-1")
+  h.state.set(comma_app::point_ask_closed_ui.asks("What is this?"))
+  let path = "/v1/comma/groups/g_demo/conversations/r-demo/events"
+  let n1 = app.host.stream_push_all(path, "event: message\ndata: {\"type\":\"message\",\"message\":{\"message_id\":\"a-mixed\",\"seq\":9001,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"Combined reply\"}],\"metadata\":{\"source_message_ids\":[\"q-1\",\"other-home-q\"]}}}\n\n")
+  debug_assert(n1 > 0, "mixed frame pushed to Home stream")
+  h.sync_from_core()
+  let st1 = h.state.untracked()
+  debug_assert(h.drive_status() == "mixed_done", "frame 1 shows mixed_done: \{h.drive_status()}")
+  debug_assert(st1.notice == Some(true), "frame 1 sets mixed notice")
+  debug_assert(st1.last_answer() == "", "frame 1 withholds mixed text")
+  debug_assert(h.turn.is_some(), "frame 1 keeps turn alive for subsequent exact reply")
+  let n2 = app.host.stream_push_all(path, "event: message\ndata: {\"type\":\"message\",\"message\":{\"message_id\":\"a-exact\",\"seq\":9002,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"Exact reply\"}],\"metadata\":{\"source_message_ids\":[\"q-1\"]}}}\n\n")
+  debug_assert(n2 > 0, "exact frame pushed to Home stream")
+  h.sync_from_core()
+  let st2 = h.state.untracked()
+  debug_assert(h.drive_status() == "answered", "frame 2 upgrades to answered: \{h.drive_status()}")
+  debug_assert(st2.notice is None, "frame 2 clears mixed notice")
+  debug_assert(st2.last_answer() == "a-exact", "frame 2 records exact reply id")
+  debug_assert(st2.answer_of("a-exact") == Some("Exact reply"), "frame 2 exposes exact reply text")
+  debug_assert(h.turn.is_none(), "frame 2 finishes turn")
+  h.cancel()
   h.shutdown()
   t.dispose()
 }

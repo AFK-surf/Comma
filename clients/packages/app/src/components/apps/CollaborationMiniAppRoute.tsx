@@ -1,4 +1,5 @@
 import { useCommaMessages } from "@comma/i18n/react";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
 import { MiniAppNotice } from "@comma/ui/components/mini-apps";
 import { useState } from "react";
 import { MiniAppFrame } from "./MiniAppFrame";
@@ -21,6 +22,7 @@ export function CollaborationMiniAppRoute({
   version?: number | undefined;
 }) {
   const messages = useCommaMessages();
+  const homeSpaces = useHomeSpacesEnabled();
   const [gone, setGone] = useState<"unavailable" | "disabled">();
 
   if (gone) {
@@ -41,6 +43,7 @@ export function CollaborationMiniAppRoute({
     >
       <MiniAppFrame
         appId={appId}
+        headerClassName={homeSpaces ? "comma-content-header" : undefined}
         onGone={setGone}
         variant="flush"
         version={version}

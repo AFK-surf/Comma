@@ -356,7 +356,7 @@ import UIKit
         newApp.tap()
         let composer = app.routerComposer
         XCTAssertTrue(composer.waitForExistence(timeout: 10))
-        let filled = expectation(for: NSPredicate(format: "value BEGINSWITH %@", "Build a Comma app that"), evaluatedWith: composer)
+        let filled = expectation(for: NSPredicate(format: "value BEGINSWITH %@", "/mini-app-builder"), evaluatedWith: composer)
         wait(for: [filled], timeout: 5)
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The keyboard comes up to finish the request")
         miniAppScreenshot(app, "New app in the router composer")

@@ -1,0 +1,1234 @@
+// Tests for the macOS menu bar chat panel host integration in `shell.pion` (PR-C, unwired by default):
+// - N1: default `install_shell` leaves `tray_chat` uninstalled, sends every click to old menu, opens no tray-chat window, adds no live graph nodes;
+// - N2: `tray_route` truth table across `mac`, eligibility (signed-in / signed-out / guest), and click kind;
+// - N3: `tray_activate` routes chat vs menu, closes real old menu / chat popover on opposite click, and respects guards;
+// - N5: `tray_chat_callbacks` wires all 8 callbacks to `TrayChatHost` and `Shell`;
+// - N6: panel closes on `enter_quitting`, `follow` entering Login route & workspace switch, `Effect::MenuBarIcon(false)`, `tray_blur`, and `host_closed`;
+// - N7 / N7b: `tray_chat_window_tree` (direct mount & Station 7 `window_kind("tray-chat")`) provides `backdrop_liquid`, mounts expand button, emits hit rects;
+// - N8 / N8b: `tray_call_sync` (direct & Station 6 per-frame) updates mini capsule on macOS and restores icon on call end across all platforms.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_host"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn stc_save_look() -> (comma_i18n::Locale, Option[Bool], Option[comma_tokens::Theme]) {
+  (signals::untracked(fn() { comma_app::locale() }), comma_ui::dark_override(), comma_ui::theme_sample())
+}
+
+fn stc_restore_look(saved : (comma_i18n::Locale, Option[Bool], Option[comma_tokens::Theme])) -> Unit {
+  comma_ui::set_theme(saved.2)
+  comma_ui::set_dark(saved.1)
+  comma_app::set_locale(saved.0)
+}
+
+struct StcFakePorts {
+  calls : signals::Ref[Int]
+  opens : Array[String]
+  closes : Array[Int]
+  vis : Array[(Int, Bool)]
+  hit_rects : Array[Array[(Double, Double, Double, Double)]]
+  tray_updates : Array[hostapi::TrayUpdate]
+  icon_calls : Array[String]
+  wakes : Array[Double]
+  main_fronts : signals::Ref[Int]
+  alive_wid : signals::Ref[Int]
+  next_wid : signals::Ref[Int]
+  open_ok : signals::Ref[Bool]
+  update_ok : signals::Ref[Bool]
+  place : signals::Ref[Option[hostapi::TrayPlace]]
+  use_real_windows : Bool
+}
+
+fn StcFakePorts::new(use_real_windows~ : Bool = false) -> StcFakePorts {
+  StcFakePorts::{
+    calls: signals::ref_new(0),
+    opens: [],
+    closes: [],
+    vis: [],
+    hit_rects: [],
+    tray_updates: [],
+    icon_calls: [],
+    wakes: [],
+    main_fronts: signals::ref_new(0),
+    alive_wid: signals::ref_new(0),
+    next_wid: signals::ref_new(200),
+    open_ok: signals::ref_new(true),
+    update_ok: signals::ref_new(true),
+    place: signals::ref_new(Some(hostapi::TrayPlace::{
+      x: 1200.0,
+      y: 0.0,
+      w: 24.0,
+      h: 24.0,
+      work_x: 0.0,
+      work_y: 25.0,
+      work_w: 1440.0,
+      work_h: 875.0,
+      scale: 2.0,
+      dark: false,
+    })),
+    use_real_windows,
+  }
+}
+
+fn StcFakePorts::ports(self : StcFakePorts) -> TrayChatPorts {
+  TrayChatPorts::{
+    open: fn(spec : String) {
+      self.calls.v += 1
+      self.opens.push(spec)
+      if !self.open_ok.v {
+        return 0
+      }
+      if self.use_real_windows {
+        let wid = ui::window_open_here(spec)
+        self.alive_wid.v = wid
+        wid
+      } else {
+        self.next_wid.v += 1
+        self.alive_wid.v = self.next_wid.v
+        self.alive_wid.v
+      }
+    },
+    set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) {
+      self.calls.v += 1
+    },
+    set_visible: fn(wid : Int, on : Bool) {
+      self.calls.v += 1
+      self.vis.push((wid, on))
+    },
+    focus_no_activate: fn(_wid : Int) {
+      self.calls.v += 1
+    },
+    close: fn(wid : Int) {
+      self.calls.v += 1
+      self.closes.push(wid)
+      if self.use_real_windows {
+        ui::window_close_here(wid)
+      }
+      if self.alive_wid.v == wid {
+        self.alive_wid.v = 0
+      }
+    },
+    is_open: fn(wid : Int) {
+      self.calls.v += 1
+      if self.use_real_windows {
+        tray_chat_shown_as(ui::window_shows(wid))
+      } else {
+        wid > 0 && wid == self.alive_wid.v
+      }
+    },
+    set_hit_rects: fn(_wid : Int, rects : Array[(Double, Double, Double, Double)]) {
+      self.calls.v += 1
+      self.hit_rects.push(rects)
+    },
+    ignores_mouse: fn(_wid : Int, _on : Bool) {
+      self.calls.v += 1
+    },
+    tray_update: fn(u : hostapi::TrayUpdate) {
+      self.calls.v += 1
+      self.tray_updates.push(u)
+      self.update_ok.v
+    },
+    tray_place: fn() {
+      self.calls.v += 1
+      self.place.v
+    },
+    window_focused: fn(wid : Int) {
+      self.calls.v += 1
+      wid > 0 && wid == self.alive_wid.v
+    },
+    bring_main_front: fn() {
+      self.calls.v += 1
+      self.main_fronts.v += 1
+    },
+    call_icon: fn(l : String) {
+      self.calls.v += 1
+      self.icon_calls.push(l)
+      Some(("MINI_PNG", 52.0, true))
+    },
+    wake_after: fn(ms : Double) {
+      self.calls.v += 1
+      self.wakes.push(ms)
+    },
+  }
+}
+
+fn stc_ev(kind : String) -> hostapi::TrayActivate {
+  hostapi::TrayActivate::{
+    kind,
+    x: 1200.0,
+    y: 0.0,
+    w: 24.0,
+    h: 24.0,
+    work_x: 0.0,
+    work_y: 25.0,
+    work_w: 1440.0,
+    work_h: 875.0,
+    scale: 2.0,
+  }
+}
+
+fn stc_make_shell(
+  signed_in : Bool,
+  mono : signals::Ref[Int64],
+  tray_chat? : TrayChatPorts,
+) -> (comma_core::FakeHost, comma_core::CoreSignals, comma_bridge::Bridge, Shell) {
+  let channel = comma_protocol::CommaChannel::Staging
+  let host = comma_core::FakeHost::new(host_info(channel, 11L))
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  })
+  host.start()
+  if signed_in {
+    host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+    host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_u_1\",\"token\":\"tok_u_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+    let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+    let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Alpha\",\"status\":\"ready\"}]}")
+    let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Alpha\"}}")
+  }
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(b, windows=false)
+  let shell = install_shell(b, channel, "", updates, mini, mono_ms=fn() { mono.v }, tray_chat?=tray_chat)
+  let _ = sigs.apply(host.core)
+  b.sync()
+  (host, sigs, b, shell)
+}
+
+fn stc_unwrap_tc(sh : Shell) -> TrayChatHost {
+  match sh.tray_chat {
+    Some(tc) => tc
+    None => {
+      debug_assert(false, "expected tray_chat host to be installed")
+      panic("tray_chat host missing")
+    }
+  }
+}
+
+fn stc_feed_call(m : comma_app_state::AppModel, phase : comma_app_state::DesktopCallPhase, connected_at_ms : Int64) -> Unit {
+  let on = phase != comma_app_state::DesktopCallPhase::CallIdle
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, phase, if on { "ws_1" } else { "" }, if on { "sess-1" } else { "" }, "", "", false, connected_at_ms, [], []),
+  )))
+}
+
+test "shell tray chat N1: default install_shell leaves the host uninstalled (tray_chat None), sends every click to the old menu, opens no tray-chat window; installing adds no live graph nodes" {
+  let saved_look = stc_save_look()
+  // 1. Default install_shell: tray_chat is None, routes stay TrayMenu, call APIs are no-ops.
+  let mono = signals::ref_new(1000L)
+  let (_h0, _s0, b0, sh0) = stc_make_shell(true, mono)
+  debug_assert(sh0.tray_chat is None, "default install_shell must leave tray_chat None")
+  debug_assert(signals::untracked(fn() { b0.model.floating_router_on() }), "signed in non-guest")
+  debug_assert(sh0.tray_route("primary", mac=true) == TrayClickRoute::TrayMenu, "uninstalled primary -> TrayMenu")
+  debug_assert(sh0.tray_route("click", mac=true) == TrayClickRoute::TrayMenu, "uninstalled click -> TrayMenu")
+  debug_assert(sh0.tray_route("secondary", mac=true) == TrayClickRoute::TrayMenu, "uninstalled secondary -> TrayMenu")
+  stc_feed_call(b0.model, comma_app_state::DesktopCallPhase::CallConnected, 500L)
+  debug_assert(sh0.tray_call_said(mac=true) is None, "uninstalled tray_call_said is None")
+  sh0.tray_call_sync(mac=true)
+  stc_feed_call(b0.model, comma_app_state::DesktopCallPhase::CallIdle, 0L)
+
+  // 2. Signal node count: warm up once, then compare uninstalled #1, uninstalled #2, and installed.
+  // Invar signals are lazy (`ensure_signal_slot` allocates on first subscription), so `TrayChatHost::new`
+  // adds 0 live graph nodes at install time; subscribing to its 4 broadcast signals (`open_sig`,
+  // `open_rev_sig`, `placement_sig`, `call_mini_sig`) materializes exactly those 4 signal nodes (+ 1 effect).
+  // Note: the three equal / zero deltas only prove that installing vs not installing has the same net delta
+  // within this process, not a comparison against main.
+  let c0 = signals::live_node_count()
+  let (_hw1, _sw1, _bw1, _shw1) = stc_make_shell(false, mono)
+  let c1 = signals::live_node_count()
+  let (_hw2, _sw2, _bw2, _shw2) = stc_make_shell(false, mono)
+  let c2 = signals::live_node_count()
+  let fp = StcFakePorts::new()
+  let (_hwi, _swi, _bwi, shwi) = stc_make_shell(false, mono, tray_chat=fp.ports())
+  let c3 = signals::live_node_count()
+  let d_un1 = c1 - c0
+  let d_un2 = c2 - c1
+  let d_inst = c3 - c2
+  debug_assert(d_un1 == d_un2, "two uninstalled shells must create identical signal counts: \{d_un1} vs \{d_un2}")
+  debug_assert(d_inst - d_un1 == 0, "TrayChatHost::new creates 4 lazy signals (0 eager live graph nodes), got delta=\{d_inst - d_un1}")
+  let tc_i = stc_unwrap_tc(shwi)
+  let sub_before = signals::live_node_count()
+  let stop_sub = signals::effect(fn() {
+    let _ = tc_i.open_sig.get()
+    let _ = tc_i.open_rev_sig.get()
+    let _ = tc_i.placement_sig.get()
+    let _ = tc_i.call_mini_sig.get()
+  })
+  let sub_delta = signals::live_node_count() - sub_before
+  stop_sub()
+  debug_assert(sub_delta == 5, "subscribing to TrayChatHost's 4 signals must materialize 4 signal nodes + 1 effect = 5, got \{sub_delta}")
+
+  // 3. Uninstalled shell left click on mac=true opens old menu identically to mac=false, with zero tray-chat windows.
+  // Run each shell sequentially so the second `window_kind("tray", ...)` never overwrites the first's maker while open.
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+
+  let (_hm1, _sm1, _bm1, sh_nonmac) = stc_make_shell(true, mono)
+  sh_nonmac.tray_activate(stc_ev("primary"), mac=false)
+  let nonmac_open = sh_nonmac.tray.open
+  let nonmac_wid = sh_nonmac.tray.wid
+  let nonmac_reason = sh_nonmac.tray.last_activate_reason
+  for pair in ui::windows_open_here() {
+    debug_assert(comma_host::spec_what(pair.1) != TRAY_CHAT_WHAT, "uninstalled mac=false shell must never open a tray-chat window")
+  }
+  sh_nonmac.tray.close_panel(mono.v)
+
+  mono.v += 500L
+  let (_hm2, _sm2, _bm2, sh_mac) = stc_make_shell(true, mono)
+  sh_mac.tray_activate(stc_ev("primary"), mac=true)
+  let mac_open = sh_mac.tray.open
+  let mac_wid = sh_mac.tray.wid
+  let mac_reason = sh_mac.tray.last_activate_reason
+  for pair in ui::windows_open_here() {
+    debug_assert(comma_host::spec_what(pair.1) != TRAY_CHAT_WHAT, "uninstalled mac=true shell must never open a tray-chat window")
+  }
+  sh_mac.tray.close_panel(mono.v)
+
+  debug_assert(nonmac_open && nonmac_wid > 0 && nonmac_reason == "opened", "uninstalled mac=false left click opens old menu: open=\{nonmac_open} reason=\{nonmac_reason}")
+  debug_assert(mac_open && mac_wid > 0 && mac_reason == "opened", "uninstalled mac=true left click opens old menu: open=\{mac_open} reason=\{mac_reason}")
+  debug_assert(mac_open == nonmac_open && mac_reason == nonmac_reason, "uninstalled mac=true and mac=false left-click observables must match")
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N2: tray_route truth table across mac, eligibility (signed-in/logged-out/guest), and click kind" {
+  let saved_look = stc_save_look()
+  let mono = signals::ref_new(1000L)
+  let fp_out = StcFakePorts::new()
+  let (_h_out, _s_out, b_out, sh_out) = stc_make_shell(false, mono, tray_chat=fp_out.ports())
+  debug_assert(!signals::untracked(fn() { b_out.model.floating_router_on() }), "logged out is ineligible")
+
+  let fp_in = StcFakePorts::new()
+  let (_h_in, _s_in, b_in, sh_in) = stc_make_shell(true, mono, tray_chat=fp_in.ports())
+  debug_assert(signals::untracked(fn() { b_in.model.floating_router_on() }), "signed in non-guest is eligible")
+
+  let kinds = ["primary", "click", "secondary"]
+  for mac in [true, false] {
+    for kind in kinds {
+      // Logged-out: always TrayMenu
+      debug_assert(sh_out.tray_route(kind, mac~) == TrayClickRoute::TrayMenu, "logged-out mac=\{mac} kind=\{kind} -> TrayMenu")
+      // Signed-in non-guest: TrayChat only when mac && kind != secondary
+      let want = if mac && kind != "secondary" { TrayClickRoute::TrayChat } else { TrayClickRoute::TrayMenu }
+      debug_assert(sh_in.tray_route(kind, mac~) == want, "signed-in mac=\{mac} kind=\{kind} mismatch")
+    }
+  }
+
+  // Guest session: ineligible -> always TrayMenu
+  let _ = b_in.model.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, true, false))))
+  debug_assert(!signals::untracked(fn() { b_in.model.floating_router_on() }), "guest session is ineligible")
+  for mac in [true, false] {
+    for kind in kinds {
+      debug_assert(sh_in.tray_route(kind, mac~) == TrayClickRoute::TrayMenu, "guest mac=\{mac} kind=\{kind} -> TrayMenu")
+    }
+  }
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N3: tray_activate routes chat vs menu, closes real old menu, and respects guards" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+
+  // 1. mac=true left click -> opens chat panel (fake port open delta == 1), old menu stays closed.
+  let open_before = fp.opens.length()
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(fp.opens.length() - open_before == 1, "left click opens chat panel once")
+  debug_assert(tc.open && !sh.tray.open, "chat open and old menu closed")
+  tc.close_panel()
+
+  // 2. Open old menu via real secondary click, then left click -> old menu hides, chat opens.
+  mono.v += 500L
+  sh.tray_activate(stc_ev("secondary"), mac=true)
+  debug_assert(sh.tray.open && sh.tray.wid > 0 && sh.tray.last_activate_reason == "opened", "secondary click really opens old menu: open=\{sh.tray.open} wid=\{sh.tray.wid} reason=\{sh.tray.last_activate_reason}")
+  mono.v += 500L
+  let open_before2 = fp.opens.length()
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(!sh.tray.open, "left click hides previously open old menu")
+  debug_assert(tc.open && fp.opens.length() - open_before2 == 1, "left click opens chat panel after hiding old menu")
+
+  // 3. While chat is open, secondary click -> chat begins close and old menu opens.
+  mono.v += 500L
+  sh.tray_activate(stc_ev("secondary"), mac=true)
+  debug_assert(!tc.open && tc.closing, "secondary click begins closing chat panel")
+  debug_assert(sh.tray.open, "secondary click opens old menu")
+  tc.on_close_finished()
+  sh.tray.close_panel(mono.v)
+
+  // 4. mac=false left click -> old menu opens, zero calls across all 14 chat fake ports.
+  mono.v += 500L
+  let calls_before4 = fp.calls.v
+  sh.tray_activate(stc_ev("primary"), mac=false)
+  debug_assert(sh.tray.open, "mac=false left click opens old menu")
+  debug_assert(fp.calls.v - calls_before4 == 0, "mac=false left click makes zero chat port calls, got \{fp.calls.v - calls_before4}")
+  sh.tray.close_panel(mono.v)
+
+  // 5. in_menu_bar=false guard -> zero calls across all 14 chat fake ports.
+  mono.v += 500L
+  let prefs = signals::untracked(fn() { b.model.desktop.get() })
+  let _ = b.model.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..prefs, in_menu_bar: false }))
+  let calls_before5 = fp.calls.v
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(!tc.open && fp.calls.v - calls_before5 == 0, "in_menu_bar=false guard blocks activate, got calls=\{fp.calls.v - calls_before5}")
+  let _ = b.model.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..prefs, in_menu_bar: true }))
+
+  // 6. quitting guard -> zero calls across all 14 chat fake ports.
+  mono.v += 500L
+  sh.enter_quitting(mac=true)
+  let calls_before6 = fp.calls.v
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(!tc.open && fp.calls.v - calls_before6 == 0, "quitting guard blocks activate, got calls=\{fp.calls.v - calls_before6}")
+
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N5: tray_chat_callbacks wires all 8 callbacks to host and shell" {
+  let saved_look = stc_save_look()
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "panel open for callbacks test")
+  let cb = sh.tray_chat_callbacks(tc)
+
+  // 1. on_tray_update (no call capsule shown -> all 5 non-default fields forwarded verbatim)
+  let u = hostapi::TrayUpdate::new(icon_png="X", template=false, height=18.0, length=40.0, pressed=true)
+  let u_before = fp.tray_updates.length()
+  (cb.on_tray_update)(u)
+  debug_assert(fp.tray_updates.length() - u_before == 1, "on_tray_update forwards TrayUpdate once")
+  let got_u = fp.tray_updates[fp.tray_updates.length() - 1]
+  debug_assert(
+    got_u.icon_png == Some("X") && got_u.template == Some(false) && got_u.height == Some(18.0) && got_u.length == Some(40.0) && got_u.pressed == Some(true),
+    "on_tray_update forwards all 5 non-default TrayUpdate fields",
+  )
+
+  // 2. on_hit_rects
+  let rects = [(10.0, 20.0, 300.0, 400.0)]
+  let r_before = fp.hit_rects.length()
+  (cb.on_hit_rects)(rects)
+  debug_assert(fp.hit_rects.length() - r_before == 1 && fp.hit_rects[fp.hit_rects.length() - 1] == rects, "on_hit_rects forwards exact rects once")
+
+  // 3. on_dismiss (distinct from on_to_main: begins close without bringing main window front)
+  let mf_before_dismiss = fp.main_fronts.v
+  (cb.on_dismiss)()
+  debug_assert(!tc.open && tc.closing, "on_dismiss begins close")
+  debug_assert(fp.main_fronts.v == mf_before_dismiss, "on_dismiss must not bring main window front")
+
+  // 4. on_close_finished
+  let v_before = fp.vis.length()
+  let wid = tc.wid
+  (cb.on_close_finished)()
+  debug_assert(!tc.closing && fp.vis.length() - v_before == 1 && fp.vis[fp.vis.length() - 1] == (wid, false), "on_close_finished finishes close and hides window once")
+
+  // 5. on_to_main
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open, "reopened for on_to_main")
+  let mf_before = fp.main_fronts.v
+  (cb.on_to_main)()
+  debug_assert(fp.main_fronts.v - mf_before == 1 && !tc.open && tc.closing, "on_to_main brings main front once and begins close")
+  (cb.on_close_finished)()
+
+  // 6. call_ran_ms
+  stc_feed_call(b.model, comma_app_state::DesktopCallPhase::CallConnected, 500L)
+  let ran0 = (cb.call_ran_ms)()
+  mono.v += 2500L
+  let ran1 = (cb.call_ran_ms)()
+  debug_assert(ran1 - ran0 == 2500L, "call_ran_ms advances with steady mono clock: ran0=\{ran0} ran1=\{ran1}")
+
+  // 7. call_mini
+  tc.call_mini_sig.set(Some((12.0, 14.0, 52.0)))
+  debug_assert((cb.call_mini)() == Some((12.0, 14.0, 52.0)), "call_mini reads call_mini_sig")
+  tc.call_mini_sig.set(None)
+
+  // 8. on_call_landed (distinct from on_close_finished: swaps PNG with pressed=None, keeps closing=true and window visible)
+  tc.said_by(fn() {
+    match sh.tray_call_said(mac=true) {
+      Some((l, _)) => Some(l)
+      None => None
+    }
+  })
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  tc.begin_close()
+  debug_assert(tc.call_shown is None && tc.closing, "in flight before on_call_landed")
+  let land_before = fp.tray_updates.length()
+  let vis_before_land = fp.vis.length()
+  (cb.on_call_landed)()
+  debug_assert(fp.tray_updates.length() - land_before == 1 && tc.call_shown is Some(_), "on_call_landed commits mini capsule PNG once")
+  debug_assert(tc.closing && fp.vis.length() == vis_before_land, "on_call_landed keeps closing=true and does not hide window")
+  let landed = fp.tray_updates[fp.tray_updates.length() - 1]
+  let want_len = 52.0 + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+  debug_assert(
+    landed.pressed is None && landed.icon_png == Some("MINI_PNG") && landed.length == Some(want_len),
+    "on_call_landed TrayUpdate has pressed=None, icon_png=MINI_PNG, length=\{want_len}",
+  )
+  tc.close_panel()
+  stc_feed_call(b.model, comma_app_state::DesktopCallPhase::CallIdle, 0L)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N6a: enter_quitting closes installed tray_chat panel" {
+  let saved_look = stc_save_look()
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "opened before enter_quitting")
+  let closes_before = fp.closes.length()
+  sh.enter_quitting(mac=true)
+  debug_assert(!tc.open && tc.wid == 0 && fp.closes.length() - closes_before == 1, "enter_quitting closes panel once")
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N6b: follow closes panel on entering Login route and workspace switch" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    sh.follow(root)
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0, fanout_limit=0)
+  t.frame(ms=16.0)
+
+  // Workspace switch closes open panel
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "opened before workspace switch")
+  let c1 = fp.closes.length()
+  b.model.ui.workspace_id.set("ws_2")
+  t.frame(ms=16.0)
+  debug_assert(!tc.open && tc.wid == 0 && fp.closes.length() - c1 == 1, "workspace switch closes panel once")
+
+  // Entering Login route (`Route::Login`) closes open panel
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "opened before entering Login route")
+  let c2 = fp.closes.length()
+  b.model.route.set(comma_app_state::Route::Login)
+  t.frame(ms=16.0)
+  debug_assert(!tc.open && tc.wid == 0 && fp.closes.length() - c2 == 1, "entering Login route closes panel once")
+
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N6c: Effect::MenuBarIcon(false) closes panel" {
+  let saved_look = stc_save_look()
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "opened before MenuBarIcon(false)")
+  let c_before = fp.closes.length()
+  sh.effect(comma_app_state::Effect::MenuBarIcon(false))
+  debug_assert(!tc.open && tc.wid == 0 && fp.closes.length() - c_before == 1, "MenuBarIcon(false) closes panel once")
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N6d: tray_blur begins closing panel" {
+  let saved_look = stc_save_look()
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "opened before tray_blur")
+  let wid = tc.wid
+  mono.v += 100L
+  sh.tray_blur(wid)
+  debug_assert(!tc.open && tc.closing && tc.blur_closed_at_ms == mono.v, "tray_blur begins closing panel and records blur timestamp")
+  tc.close_panel()
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N6e: ui when_window_closed forgets panel via host_closed" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new(use_real_windows=true)
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "opened real beside window before external close")
+  let wid = tc.wid
+  ui::window_close_here(wid)
+  debug_assert(!tc.open && tc.wid == 0, "when_window_closed invokes tc.host_closed and forgets wid")
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N7: tray_chat_window_tree (mounted directly) provides backdrop_liquid, mounts expand button, and emits hit rects" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new(use_real_windows=true)
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  // Set locale/dark after `stc_make_shell` so `b.sync()` does not overwrite them.
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let tc = stc_unwrap_tc(sh)
+  let provided_liquid = signals::ref_new(false)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      sh.tray_chat_window_tree(root)
+      provided_liquid.v = comma_ui::backdrop_liquid.untracked(root) is Some(_)
+    }
+  })
+
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "panel window opened for N7")
+  let wid = tc.wid
+  let rects_before_tree = fp.hit_rects.length()
+  t.frame(ms=16.0)
+  t.run_for(400.0)
+
+  debug_assert(provided_liquid.v, "tray_chat_window_tree must provide Some(backdrop_liquid) on root")
+  let mut found_expand = false
+  ui::as_window(wid, fn() {
+    match t.query(view::Role::Button, label=comma_app::msg("router_chat_expand")) {
+      Some(_) => found_expand = true
+      None => ()
+    }
+  })
+  debug_assert(found_expand, "tray_chat_window_tree must mount the expand button (Role::Button, router_chat_expand)")
+  debug_assert(fp.hit_rects.length() - rects_before_tree >= 1, "real tray_chat_tree must call on_hit_rects at least once, got delta=\{fp.hit_rects.length() - rects_before_tree}")
+
+  tc.close_panel()
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N7b: Station 7 window_kind(\"tray-chat\") mounts panel tree without manual set_window_tree" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+
+  // Start Tester first, then install_shell (Station 7 registers comma_host::window_kind("tray-chat", ...)).
+  // Do NOT call ui::set_window_tree manually.
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new(use_real_windows=true)
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  // Set locale/dark after `stc_make_shell` so `b.sync()` does not overwrite them.
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let tc = stc_unwrap_tc(sh)
+
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "panel window opened for N7b")
+  let wid = tc.wid
+  let rects_before_tree = fp.hit_rects.length()
+  t.frame(ms=16.0)
+  t.run_for(400.0)
+
+  let mut found_expand = false
+  ui::as_window(wid, fn() {
+    match t.query(view::Role::Button, label=comma_app::msg("router_chat_expand")) {
+      Some(_) => found_expand = true
+      None => ()
+    }
+  })
+  debug_assert(found_expand, "Station 7 window_kind(\"tray-chat\") must mount the panel tree with expand button")
+  debug_assert(fp.hit_rects.length() - rects_before_tree >= 1, "Station 7 window_kind(\"tray-chat\") must mount THIS shell's tree (hit_rects delta >= 1)")
+
+  tc.close_panel()
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N8: tray_call_sync updates mini capsule on mac=true, skips on mac=false, and restores on call end" {
+  let saved_look = stc_save_look()
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  stc_feed_call(b.model, comma_app_state::DesktopCallPhase::CallConnected, 500L)
+
+  // mac=false: zero calls across all 14 fake ports
+  let c0 = fp.calls.v
+  sh.tray_call_sync(mac=false)
+  debug_assert(fp.calls.v - c0 == 0 && tc.call_shown is None, "tray_call_sync(mac=false) must make zero port calls, got \{fp.calls.v - c0}")
+
+  // mac=true: updates mini capsule once with exact label, PNG, length, and wake_after
+  let (want_label, want_wait) = match sh.tray_call_said(mac=true) {
+    Some(pair) => pair
+    None => {
+      debug_assert(false, "tray_call_said(mac=true) must be Some for connected call")
+      panic("missing tray_call_said")
+    }
+  }
+  let u1 = fp.tray_updates.length()
+  let icons_before = fp.icon_calls.length()
+  let wakes_before = fp.wakes.length()
+  sh.tray_call_sync(mac=true)
+  debug_assert(fp.tray_updates.length() - u1 == 1 && tc.call_shown is Some(_), "tray_call_sync(mac=true) must emit mini capsule update once")
+  debug_assert(
+    fp.icon_calls.length() - icons_before == 1 && fp.icon_calls[fp.icon_calls.length() - 1] == want_label,
+    "call_icon must receive exact label from tray_call_said: \{want_label}",
+  )
+  if want_wait > 0L {
+    debug_assert(
+      fp.wakes.length() - wakes_before == 1 && fp.wakes[fp.wakes.length() - 1] == want_wait.to_double() + 20.0,
+      "wake_after must be scheduled once at wait_ms + 20.0",
+    )
+  } else {
+    debug_assert(fp.wakes.length() - wakes_before == 0, "wake_after must not be called when wait_ms == 0")
+  }
+  let last = fp.tray_updates[fp.tray_updates.length() - 1]
+  let want_len = 52.0 + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+  debug_assert(
+    last.icon_png == Some("MINI_PNG") && last.template == Some(false) && last.height == Some(comma_app::TRAY_CALL_MINI_H) && last.length == Some(want_len),
+    "mini capsule TrayUpdate must carry exact MINI_PNG, template=false, height=TRAY_CALL_MINI_H, length=\{want_len}",
+  )
+
+  // Call ends -> tray_call_sync(mac=true) restores default icon (icon_png="", template=true, length=0.0) and clears call_shown.
+  stc_feed_call(b.model, comma_app_state::DesktopCallPhase::CallIdle, 0L)
+  let u2 = fp.tray_updates.length()
+  sh.tray_call_sync(mac=true)
+  debug_assert(tc.call_shown is None && fp.tray_updates.length() - u2 == 1, "call end must clear call_shown and emit 1 restore TrayUpdate")
+  let rest = fp.tray_updates[fp.tray_updates.length() - 1]
+  debug_assert(
+    rest.icon_png == Some("") && rest.template == Some(true) && rest.length == Some(0.0),
+    "call end restore TrayUpdate must reset icon_png=\"\", template=true, length=0.0",
+  )
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N8b: Station 6 per-frame tray_call_sync shows mini capsule on macOS and restores icon on call end across all platforms" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  let mac = desktop_os() == DesktopOs::MacOS
+
+  // 1. Feed connected call.
+  stc_feed_call(b.model, comma_app_state::DesktopCallPhase::CallConnected, 500L)
+
+  // 2. On macOS, the next frame itself puts up the mini capsule via Station 6.
+  if mac {
+    let u0 = fp.tray_updates.length()
+    t.frame(ms=16.0)
+    debug_assert(fp.tray_updates.length() - u0 == 1 && tc.call_shown is Some(_), "Station 6 per-frame tray_call_sync must update mini capsule once on macOS")
+    let last = fp.tray_updates[fp.tray_updates.length() - 1]
+    let want_len = 52.0 + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+    debug_assert(
+      last.icon_png == Some("MINI_PNG") && last.template == Some(false) && last.height == Some(comma_app::TRAY_CALL_MINI_H) && last.length == Some(want_len),
+      "Station 6 mini capsule must carry MINI_PNG and exact length",
+    )
+  }
+
+  // 3. All platforms: ensure capsule is shown (no-op on macOS; puts it up on non-macOS).
+  sh.tray_call_sync(mac=true)
+  debug_assert(tc.call_shown is Some(_), "mini capsule must be shown before testing call-end frame restore")
+
+  // 4. All platforms: call ends -> next frame restores icon via Station 6 (tray_call_said -> None on every OS).
+  stc_feed_call(b.model, comma_app_state::DesktopCallPhase::CallIdle, 0L)
+  let u_end = fp.tray_updates.length()
+  t.frame(ms=16.0)
+  debug_assert(fp.tray_updates.length() - u_end == 1 && tc.call_shown is None, "Station 6 per-frame tray_call_sync must emit exactly 1 restore TrayUpdate on call end")
+  let rest = fp.tray_updates[fp.tray_updates.length() - 1]
+  debug_assert(
+    rest.icon_png == Some("") && rest.template == Some(true) && rest.length == Some(0.0) && rest.pressed is None,
+    "Station 6 call-end restore TrayUpdate must reset icon_png=\"\", template=true, length=0.0, pressed=None",
+  )
+
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+// --- E2 hardening tests (H2 T2a/T2b/T2c, H4 T4=N6f) ---
+
+fn stc_run_t2a(second_ms : Int64) -> Unit {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(0L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+
+  // t=0: right click -> old menu opens
+  mono.v = 0L
+  sh.tray_activate(stc_ev("secondary"), mac=true)
+  debug_assert(sh.tray.open, "T2a(t=\{second_ms}): old menu opens at t=0")
+
+  // t=100: left click -> chat panel opens, old menu hides
+  mono.v = 100L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && !sh.tray.open, "T2a(t=\{second_ms}): chat opens and old menu hides at t=100")
+
+  // t=second_ms: right click -> old menu MUST open (not debounced), chat begins closing
+  mono.v = second_ms
+  sh.tray_activate(stc_ev("secondary"), mac=true)
+  debug_assert(
+    sh.tray.open && sh.tray.last_activate_reason != "debounced",
+    "T2a(t=\{second_ms}): right click after switching to chat must open old menu, got open=\{sh.tray.open} reason=\{sh.tray.last_activate_reason}",
+  )
+  debug_assert(!tc.open && tc.closing, "T2a(t=\{second_ms}): chat panel begins closing")
+
+  tc.close_panel()
+  sh.tray.close_panel(mono.v)
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+fn stc_run_t2b(second_ms : Int64) -> Unit {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(0L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+
+  // t=0: left click -> chat panel opens
+  mono.v = 0L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "T2b(t=\{second_ms}): chat opens at t=0")
+
+  // t=100: chat panel blurs, then right click opens old menu
+  mono.v = 100L
+  sh.tray_blur(tc.wid)
+  sh.tray_activate(stc_ev("secondary"), mac=true)
+  debug_assert(sh.tray.open, "T2b(t=\{second_ms}): old menu opens at t=100")
+
+  // t=second_ms: left click -> chat panel MUST open (not debounced), old menu hides
+  mono.v = second_ms
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(
+    tc.open && tc.last_activate_reason != "debounced",
+    "T2b(t=\{second_ms}): left click after switching to menu must open chat panel, got open=\{tc.open} reason=\{tc.last_activate_reason}",
+  )
+  debug_assert(!sh.tray.open, "T2b(t=\{second_ms}): old menu hides")
+
+  tc.close_panel()
+  sh.tray.close_panel(mono.v)
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "E2 H2 T2a (t=200): menu -> chat -> right click at t=200 opens menu" {
+  stc_run_t2a(200L)
+}
+
+test "E2 H2 T2a (t=349): menu -> chat -> right click at t=349 opens menu" {
+  stc_run_t2a(349L)
+}
+
+test "E2 H2 T2a (t=350, guard): menu -> chat -> right click at t=350 opens menu" {
+  stc_run_t2a(350L)
+}
+
+test "E2 H2 T2b (t=200): chat -> blur -> menu -> left click at t=200 opens chat" {
+  stc_run_t2b(200L)
+}
+
+test "E2 H2 T2b (t=349): chat -> blur -> menu -> left click at t=349 opens chat" {
+  stc_run_t2b(349L)
+}
+
+test "E2 H2 T2b (t=350, guard): chat -> blur -> menu -> left click at t=350 opens chat" {
+  stc_run_t2b(350L)
+}
+
+test "E2 H2 T2c (guard): same-kind blur debounce still suppresses t=150 and allows t=350 for both chat and menu" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+
+  // Chat panel same-kind blur debounce (monotonic clock on its own shell)
+  let mono_c = signals::ref_new(0L)
+  let fp_c = StcFakePorts::new()
+  let (_hc, _sc, _bc, sh_c) = stc_make_shell(true, mono_c, tray_chat=fp_c.ports())
+  let tc_c = stc_unwrap_tc(sh_c)
+  mono_c.v = 0L
+  sh_c.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc_c.open && tc_c.wid > 0, "T2c chat: opens at t=0")
+  mono_c.v = 100L
+  sh_c.tray_blur(tc_c.wid)
+  mono_c.v = 150L
+  sh_c.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(!tc_c.open && tc_c.last_activate_reason == "debounced", "T2c chat: t=150 debounced")
+  mono_c.v = 350L
+  sh_c.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc_c.open, "T2c chat: t=350 opens")
+  tc_c.close_panel()
+
+  // Old menu same-kind blur debounce (monotonic clock on its own fresh shell)
+  let mono_m = signals::ref_new(0L)
+  let fp_m = StcFakePorts::new()
+  let (_hm, _sm, _bm, sh_m) = stc_make_shell(true, mono_m, tray_chat=fp_m.ports())
+  mono_m.v = 0L
+  sh_m.tray_activate(stc_ev("secondary"), mac=true)
+  debug_assert(sh_m.tray.open && sh_m.tray.wid > 0, "T2c menu: opens at t=0")
+  mono_m.v = 100L
+  sh_m.tray_blur(sh_m.tray.wid)
+  mono_m.v = 150L
+  sh_m.tray_activate(stc_ev("secondary"), mac=true)
+  debug_assert(!sh_m.tray.open && sh_m.tray.last_activate_reason == "debounced", "T2c menu: t=150 debounced")
+  mono_m.v = 350L
+  sh_m.tray_activate(stc_ev("secondary"), mac=true)
+  debug_assert(sh_m.tray.open, "T2c menu: t=350 opens")
+  sh_m.tray.close_panel(mono_m.v)
+
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+fn stc_is_restore(u : hostapi::TrayUpdate) -> Bool {
+  u.icon_png == Some("") && u.template == Some(true) && u.pressed == Some(false)
+}
+
+test "shell tray chat N6f_guest: follow closes panel when guest flag turns on in place (route and workspace unchanged)" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    root_ref.v = Some(root)
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  match root_ref.v {
+    Some(root) => sh.follow(root)
+    None => panic("N6f_guest: missing root")
+  }
+  t.frame(ms=16.0)
+
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "N6f_guest: opened before guest flag")
+  let wid1 = tc.wid
+  let route_before = signals::untracked(fn() { b.model.route.get() })
+  let ws_before = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+  let c0 = fp.closes.length()
+  let u0 = fp.tray_updates.length()
+  let _ = b.model.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, true, false))))
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { b.model.route.get() }) == route_before && signals::untracked(fn() { b.model.ui.workspace_id.get() }) == ws_before, "N6f_guest: route and workspace_id unchanged")
+  debug_assert(fp.closes.length() - c0 == 1 && fp.closes[fp.closes.length() - 1] == wid1, "N6f_guest: guest flag closes panel wid once")
+  debug_assert(tc.wid == 0 && !tc.open, "N6f_guest: wid cleared and closed")
+  debug_assert(fp.tray_updates.length() - u0 == 1 && stc_is_restore(fp.tray_updates[fp.tray_updates.length() - 1]), "N6f_guest: must emit exactly 1 default icon restore tray_update")
+  mono.v += 500L
+  debug_assert(sh.tray_route("primary", mac=true) == TrayClickRoute::TrayMenu, "N6f_guest: next left click routes to TrayMenu")
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(sh.tray.open && !tc.open, "N6f_guest: next left click opens old menu")
+  sh.tray.close_panel(mono.v)
+
+  // Guard: guest -> non-guest while nothing is open makes 0 calls to tray_chat ports.
+  let calls_before = fp.calls.v
+  let _ = b.model.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, false, false))))
+  t.frame(ms=16.0)
+  debug_assert(fp.calls.v - calls_before == 0, "N6f_guest guard: guest->non-guest while closed makes 0 chat port calls, got \{fp.calls.v - calls_before}")
+
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N6f_login_stage: follow closes panel when login stage leaves SignedIn in place (route and workspace unchanged)" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    root_ref.v = Some(root)
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  match root_ref.v {
+    Some(root) => sh.follow(root)
+    None => panic("N6f_login_stage: missing root")
+  }
+  t.frame(ms=16.0)
+
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "N6f_login_stage: opened before login stage change")
+  let wid2 = tc.wid
+  let route_before = signals::untracked(fn() { b.model.route.get() })
+  let ws_before = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+  let c1 = fp.closes.length()
+  let u1 = fp.tray_updates.length()
+  let _ = b.model.dispatch(comma_app_state::AppAction::ContinueWithGoogle)
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { b.model.route.get() }) == route_before && signals::untracked(fn() { b.model.ui.workspace_id.get() }) == ws_before, "N6f_login_stage: route and workspace_id unchanged")
+  debug_assert(!signals::untracked(fn() { b.model.floating_router_on() }), "N6f_login_stage: floating_router_on turned false")
+  debug_assert(fp.closes.length() - c1 == 1 && fp.closes[fp.closes.length() - 1] == wid2, "N6f_login_stage: login stage change closes panel wid once")
+  debug_assert(tc.wid == 0 && !tc.open, "N6f_login_stage: wid cleared and closed")
+  debug_assert(fp.tray_updates.length() - u1 == 1 && stc_is_restore(fp.tray_updates[fp.tray_updates.length() - 1]), "N6f_login_stage: must emit exactly 1 default icon restore tray_update")
+  mono.v += 500L
+  debug_assert(sh.tray_route("primary", mac=true) == TrayClickRoute::TrayMenu, "N6f_login_stage: next left click routes to TrayMenu")
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(sh.tray.open && !tc.open, "N6f_login_stage: next left click opens old menu")
+  sh.tray.close_panel(mono.v)
+
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N6g: follow closes panel on in-place AccountSwitched (same workspace, still eligible) and next left click opens new panel" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    root_ref.v = Some(root)
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  match root_ref.v {
+    Some(root) => sh.follow(root)
+    None => panic("N6g: missing root")
+  }
+  // Establish initial user_id before opening panel.
+  let _ = b.model.dispatch(comma_app_state::AppAction::AccountSwitched("u_1"))
+  t.frame(ms=16.0)
+
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "N6g: opened panel for u_1")
+  let wid1 = tc.wid
+  let route_before = signals::untracked(fn() { b.model.route.get() })
+  let ws_before = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+  let c0 = fp.closes.length()
+  let u0 = fp.tray_updates.length()
+
+  // Direct account switch in the same workspace: route, workspace_id, and floating_router_on all stay unchanged.
+  let _ = b.model.dispatch(comma_app_state::AppAction::AccountSwitched("u_2"))
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { b.model.route.get() }) == route_before && signals::untracked(fn() { b.model.ui.workspace_id.get() }) == ws_before, "N6g: route and workspace_id unchanged")
+  debug_assert(signals::untracked(fn() { b.model.floating_router_on() }), "N6g: still eligible after AccountSwitched")
+  debug_assert(fp.closes.length() - c0 == 1 && fp.closes[fp.closes.length() - 1] == wid1, "N6g: AccountSwitched closes previous user's panel once")
+  debug_assert(tc.wid == 0 && !tc.open, "N6g: wid cleared and closed")
+  debug_assert(fp.tray_updates.length() - u0 == 1 && stc_is_restore(fp.tray_updates[fp.tray_updates.length() - 1]), "N6g: must emit exactly 1 default icon restore tray_update")
+
+  // Next left click still routes to TrayChat and opens a fresh window (new wid).
+  mono.v += 500L
+  debug_assert(sh.tray_route("primary", mac=true) == TrayClickRoute::TrayChat, "N6g: next left click still routes to TrayChat")
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0 && tc.wid != wid1, "N6g: next left click opens new window for u_2")
+
+  // Re-dispatching the same uid must be a no-op (0 port calls).
+  let calls_before = fp.calls.v
+  let _ = b.model.dispatch(comma_app_state::AppAction::AccountSwitched("u_2"))
+  t.frame(ms=16.0)
+  debug_assert(fp.calls.v - calls_before == 0 && tc.open, "N6g: same uid AccountSwitched makes 0 port calls")
+
+  tc.close_panel()
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat N6h: initial user_id fill keeps panel open, second account closes it, and sign-out resets remembered user_id" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    root_ref.v = Some(root)
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  debug_assert(b.model.user_id.untracked() == "u_1", "N6h: fixture starts with user_id=u_1, got \{b.model.user_id.untracked()}")
+  match root_ref.v {
+    Some(root) => sh.follow(root)
+    None => panic("N6h: missing root")
+  }
+  // Ensure we start eligible with empty user_id (dispatch SignedOut + SignedIn).
+  let _ = b.model.dispatch(comma_app_state::AppAction::SignedOut)
+  let _ = b.model.dispatch(comma_app_state::AppAction::SignedIn)
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { b.model.floating_router_on() }) && b.model.user_id.untracked() == "", "N6h: starts eligible with empty user_id")
+
+  // (1) Open panel while user_id is empty -> initial AccountSwitched("u_7") (distinct from fixture "u_1") keeps panel open.
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "N6h(1): opened panel")
+  let wid1 = tc.wid
+  let calls1 = fp.calls.v
+  let _ = b.model.dispatch(comma_app_state::AppAction::AccountSwitched("u_7"))
+  t.frame(ms=16.0)
+  debug_assert(b.model.user_id.untracked() == "u_7", "N6h(1): user_id updated to u_7")
+  debug_assert(tc.open && tc.wid == wid1 && fp.calls.v - calls1 == 0, "N6h(1): initial user_id fill must keep panel open with 0 port calls, got open=\{tc.open} wid=\{tc.wid} calls=\{fp.calls.v - calls1}")
+
+  // (2) AccountSwitched("u_2") (another known user) closes panel once + 1 restore.
+  let c2 = fp.closes.length()
+  let u2 = fp.tray_updates.length()
+  let _ = b.model.dispatch(comma_app_state::AppAction::AccountSwitched("u_2"))
+  t.frame(ms=16.0)
+  debug_assert(b.model.user_id.untracked() == "u_2", "N6h(2): user_id updated to u_2")
+  debug_assert(fp.closes.length() - c2 == 1 && fp.closes[fp.closes.length() - 1] == wid1 && tc.wid == 0 && !tc.open, "N6h(2): switching u_7 -> u_2 closes panel once")
+  debug_assert(fp.tray_updates.length() - u2 == 1 && stc_is_restore(fp.tray_updates[fp.tray_updates.length() - 1]), "N6h(2): switching u_7 -> u_2 emits 1 restore tray_update")
+
+  // (3) Sign out (clears user_id to "") -> Sign in (eligible, user_id still "") -> open panel -> AccountSwitched("u_3") keeps panel open.
+  let _ = b.model.dispatch(comma_app_state::AppAction::SignedOut)
+  t.frame(ms=16.0)
+  debug_assert(b.model.user_id.untracked() == "", "N6h(3): SignedOut clears user_id to empty")
+  let _ = b.model.dispatch(comma_app_state::AppAction::SignedIn)
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { b.model.floating_router_on() }) && b.model.user_id.untracked() == "", "N6h(3): SignedIn eligible with empty user_id")
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "N6h(3): reopened panel after sign-in")
+  let wid2 = tc.wid
+  let calls3 = fp.calls.v
+  let _ = b.model.dispatch(comma_app_state::AppAction::AccountSwitched("u_3"))
+  t.frame(ms=16.0)
+  debug_assert(b.model.user_id.untracked() == "u_3", "N6h(3): user_id updated to u_3")
+  debug_assert(tc.open && tc.wid == wid2 && fp.calls.v - calls3 == 0, "N6h(3): initial user_id fill after sign-out must keep panel open with 0 port calls, got calls=\{fp.calls.v - calls3}")
+
+  // (4) Switch u_3 -> u_4 closes once, reopen, then switch back u_4 -> u_3 closes once (pins updating `was` on non-empty -> non-empty).
+  let c4a = fp.closes.length()
+  let _ = b.model.dispatch(comma_app_state::AppAction::AccountSwitched("u_4"))
+  t.frame(ms=16.0)
+  debug_assert(b.model.user_id.untracked() == "u_4", "N6h(4a): user_id updated to u_4")
+  debug_assert(fp.closes.length() - c4a == 1 && !tc.open && tc.wid == 0, "N6h(4a): switching u_3 -> u_4 closes panel once")
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "N6h(4b): reopened panel for u_4")
+  let c4b = fp.closes.length()
+  let _ = b.model.dispatch(comma_app_state::AppAction::AccountSwitched("u_3"))
+  t.frame(ms=16.0)
+  debug_assert(b.model.user_id.untracked() == "u_3", "N6h(4b): user_id updated back to u_3")
+  debug_assert(fp.closes.length() - c4b == 1 && !tc.open && tc.wid == 0, "N6h(4b): switching u_4 -> u_3 closes panel once")
+
+  tc.close_panel()
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "E2 H2 K-a: failed opposite chat open still clears menu blur debounce so right click at t=150 opens menu" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(0L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+
+  mono.v = 0L
+  sh.tray_activate(stc_ev("secondary"), mac=true)
+  debug_assert(sh.tray.open && sh.tray.wid > 0, "K-a: menu opens at t=0")
+  mono.v = 100L
+  sh.tray_blur(sh.tray.wid)
+  debug_assert(!sh.tray.open, "K-a: menu blurred at t=100")
+
+  // t=120: left click goes to chat panel, which fails to open (open returns 0 -> open_failed).
+  fp.open_ok.v = false
+  mono.v = 120L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(!tc.open && tc.last_activate_reason == "open_failed", "K-a: chat open_failed at t=120")
+
+  // t=150: right click must open menu (not debounced).
+  mono.v = 150L
+  sh.tray_activate(stc_ev("secondary"), mac=true)
+  debug_assert(sh.tray.open && sh.tray.last_activate_reason != "debounced", "K-a: right click at t=150 must open menu, got open=\{sh.tray.open} reason=\{sh.tray.last_activate_reason}")
+
+  sh.tray.close_panel(mono.v)
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "E2 H2 K-b: failed opposite menu open still clears chat blur debounce so left click at t=150 opens chat" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(0L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+
+  mono.v = 0L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "K-b: chat opens at t=0")
+  mono.v = 100L
+  sh.tray_blur(tc.wid)
+  debug_assert(!tc.open && tc.closing, "K-b: chat blurred at t=100")
+
+  // t=120: right click goes to menu, whose window open fails (host window_open_id returns 0 -> open_failed).
+  let live_host = hostapi::host()
+  hostapi::set_host(hostapi::Host::{ ..live_host, window_open_id: fn(_what : String) { 0 } })
+  mono.v = 120L
+  sh.tray_activate(stc_ev("secondary"), mac=true)
+  hostapi::set_host(live_host)
+  debug_assert(!sh.tray.open && sh.tray.last_activate_reason == "open_failed", "K-b: menu open_failed at t=120, got reason=\{sh.tray.last_activate_reason}")
+
+  // t=150: left click must open chat panel (not debounced).
+  mono.v = 150L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.last_activate_reason != "debounced", "K-b: left click at t=150 must open chat, got open=\{tc.open} reason=\{tc.last_activate_reason}")
+
+  tc.close_panel()
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}

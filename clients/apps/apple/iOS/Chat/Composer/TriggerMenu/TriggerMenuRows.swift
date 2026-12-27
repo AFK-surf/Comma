@@ -128,6 +128,10 @@ struct TriggerMenuRow: View {
             CentralIcon("central-sparkles-two", size: 18, relativeTo: .body).foregroundStyle(CommaTheme.sidebarIcon)
         case .skill:
             CentralIcon("central-3d-box-top", size: 18, relativeTo: .body).foregroundStyle(CommaTheme.sidebarIcon)
+        case .tool(_, let iconName, _):
+            Image(iconName).renderingMode(.template).resizable().scaledToFit()
+                .frame(width: 18, height: 18)
+                .foregroundStyle(CommaTheme.sidebarIcon)
         case .effort, .command:
             EmptyView()
         }

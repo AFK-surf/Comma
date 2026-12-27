@@ -26,7 +26,8 @@
   "scripts": {
     "generate:css": "tsx ./scripts/generate-css.ts",
     "generate:invar-glyphs": "node ./scripts/generate-invar-glyphs.mjs",
-    "export:provider-marks": "tsx ./scripts/export-provider-marks.tsx"
+    "export:provider-marks": "tsx ./scripts/export-provider-marks.tsx",
+    "export:view-logos": "tsx ./scripts/export-view-logos.tsx"
   },
   "dependencies": {
     "@central-icons-react/round-filled-radius-2-stroke-2": "^1.2.68",

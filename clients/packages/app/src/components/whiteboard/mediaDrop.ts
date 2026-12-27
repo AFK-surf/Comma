@@ -64,6 +64,224 @@ export function classifyWhiteboardFile(file: {
   return "unsupported";
 }
 
+export type DetectedImageMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+/**
+ * Single source of truth for identifying an image's real MIME type from its
+ * binary magic bytes (PNG, JPEG, WebP, GIF) so upload names and Content-Types
+ * never disagree with the payload header.
+ */
+export function detectImageMimeFromBytes(bytes: Uint8Array): DetectedImageMime | null {
+  if (bytes.byteLength >= 4) {
+    // PNG: 89 50 4E 47
+    if (
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47
+    ) {
+      return "image/png";
+    }
+    // JPEG: FF D8 FF
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return "image/jpeg";
+    }
+    // GIF: GIF8
+    if (
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38
+    ) {
+      return "image/gif";
+    }
+  }
+  // WebP: RIFF....WEBP
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+const IMAGE_MIME_EXT: Record<DetectedImageMime, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+
+/**
+ * Normalizes an upload filename so its extension matches `mime` and empty or
+ * extensionless clipboard filenames (e.g. `""`, `"image"`) receive a valid name.
+ */
+export function normalizeImageUploadName(rawName: string, mime: string): string {
+  const normalizedMime = mime.trim().toLowerCase();
+  const ext =
+    normalizedMime in IMAGE_MIME_EXT
+      ? IMAGE_MIME_EXT[normalizedMime as DetectedImageMime]
+      : "png";
+  const cleaned = rawName
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, "_")
+    .replace(/\.[a-z0-9]{1,8}$/i, "")
+    .trim();
+  const base = cleaned || "image";
+  return `${base}.${ext}`;
+}
+
+/**
+ * Detects an image Blob's real MIME type from its leading magic bytes, falling
+ * back to `fallback` (or `blob.type` / `"image/png"`) only when unrecognized.
+ */
+export async function detectBlobImageMime(
+  blob: Blob,
+  fallback?: string
+): Promise<string> {
+  try {
+    const header = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+    const detected = detectImageMimeFromBytes(header);
+    if (detected) return detected;
+  } catch {
+    /* Fall back to declared MIME on synthetic/unreadable test blobs. */
+  }
+  const declared = (fallback || blob.type || "").trim().toLowerCase();
+  if (declared.startsWith("image/")) return declared;
+  return "image/png";
+}
+
+/** PNGs larger than 1.5 MB (e.g. macOS Retina screenshots) are candidates for lossless-grade WebP compression. */
+export const RETINA_PNG_COMPRESS_THRESHOLD_BYTES = 1_500_000;
+const RETINA_PNG_COMPRESS_MAX_RATIO = 0.65;
+
+/**
+ * Compresses large (>1.5 MB) PNG images to WebP (quality 0.92, preserving alpha
+ * and sharp text). Adopts the WebP output ONLY when the browser truly emits
+ * `image/webp` and shrinks payload size by at least 35% (`< size * 0.65`).
+ * Otherwise returns the original bytes untouched.
+ */
+export async function maybeCompressRetinaPng(
+  blob: Blob,
+  mime: string,
+  encodeWebpOverride?: (blob: Blob) => Promise<Blob | null>
+): Promise<{ blob: Blob; mime: string }> {
+  if (mime !== "image/png" || blob.size <= RETINA_PNG_COMPRESS_THRESHOLD_BYTES) {
+    return { blob, mime };
+  }
+  try {
+    let encoded: Blob | null = null;
+    if (encodeWebpOverride) {
+      encoded = await encodeWebpOverride(blob);
+    } else if (typeof createImageBitmap === "function") {
+      const bitmap = await createImageBitmap(blob);
+      try {
+        if (typeof OffscreenCanvas !== "undefined") {
+          const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            ctx.drawImage(bitmap, 0, 0);
+            encoded = await canvas.convertToBlob({ type: "image/webp", quality: 0.92 });
+          }
+        } else if (typeof document !== "undefined") {
+          const canvas = document.createElement("canvas");
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          const ctx = canvas.getContext("2d");
+          if (
+            ctx &&
+            typeof canvas.toBlob === "function" &&
+            canvas.width > 0 &&
+            canvas.height > 0
+          ) {
+            ctx.drawImage(bitmap, 0, 0);
+            encoded = await new Promise<Blob | null>((resolve) =>
+              canvas.toBlob((out) => resolve(out), "image/webp", 0.92)
+            );
+          }
+        }
+      } finally {
+        bitmap.close();
+      }
+    }
+    if (
+      encoded &&
+      encoded.type === "image/webp" &&
+      encoded.size > 0 &&
+      encoded.size < blob.size * RETINA_PNG_COMPRESS_MAX_RATIO
+    ) {
+      return { blob: encoded, mime: "image/webp" };
+    }
+  } catch {
+    /* Fall back cleanly to original PNG bytes. */
+  }
+  return { blob, mime };
+}
+
+/** Computes lowercase hex SHA-256 of `bytes`, or `null` when SubtleCrypto is unavailable. */
+export async function sha256Hex(bytes: Uint8Array): Promise<string | null> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return null;
+  try {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const digest = await subtle.digest("SHA-256", copy.buffer);
+    const view = new Uint8Array(digest);
+    let hex = "";
+    for (let i = 0; i < view.length; i += 1) {
+      hex += view[i]!.toString(16).padStart(2, "0");
+    }
+    return hex;
+  } catch {
+    return null;
+  }
+}
+
+const SESSION_UPLOAD_CACHE_MAX = 256;
+
+/** Bounded 256-entry LRU cache mapping scoped content hashes to uploaded `/uploads/...` paths. */
+export class SessionUploadHashCache {
+  private readonly entries = new Map<string, string>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = SESSION_UPLOAD_CACHE_MAX) {
+    this.maxEntries = maxEntries;
+  }
+
+  get(key: string): string | undefined {
+    const hit = this.entries.get(key);
+    if (hit === undefined) return undefined;
+    // Refresh LRU recency
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    return hit;
+  }
+
+  set(key: string, path: string): void {
+    if (!key || !path) return;
+    if (this.entries.has(key)) this.entries.delete(key);
+    this.entries.set(key, path);
+    if (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest !== undefined) this.entries.delete(oldest);
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
+export const whiteboardSessionUploadCache = new SessionUploadHashCache();
+
 export function inferVideoMimeType(fileName: string, mimeType?: string): string {
   const trimmed = (mimeType ?? "").trim();
   if (VIDEO_MIME.test(trimmed)) return trimmed;

@@ -489,6 +489,7 @@ test "P1-6 & P1-7: split_layers routes silently to image-ops, video hides quick_
       source_conversation_id: "task_p1_67",
       source_message_id: "",
       source_attachment_index: 0,
+      source_blob_uuid: "",
     },
     comma_board::BoardVideoMeta::new(5000),
     1000L,
@@ -808,6 +809,7 @@ test "R2 P1-12: cold-start open_or_focus_media_in_board queues until wb_load and
       source_conversation_id: conv,
       source_message_id: "msg_v1",
       source_attachment_index: 0,
+      source_blob_uuid: "",
     },
     comma_board::BoardVideoMeta::new(5000),
     500L,
@@ -910,4 +912,196 @@ test "P1-3 & P2-1 & P2-2: AI cursor avatar loads via MoreCmd::LoadMedia with ini
   debug_assert(wb_virtual_rect_on_screen(eng, vr_in, 960.0, 640.0), "in-viewport virtual placeholder visible")
   debug_assert(!wb_virtual_rect_on_screen(eng, vr_out, 960.0, 640.0), "off-viewport virtual placeholder culled")
   debug_assert(!wb_virtual_rect_on_screen(eng, vr_tiny, 960.0, 640.0), "<4pt virtual placeholder culled")
+}
+
+test "Carbon R2 P0-2: wb_download_filename and all 3 whiteboard download paths emit file:/uploads/... with extensions" {
+  // 1) Pure filename extension inference (aligned with Electron inferDownloadExtension)
+  debug_assert(wb_download_filename("Hero Shot", "/uploads/0123456789012345678901-hero.png", "image/png") == "Hero Shot.png", "infers .png from file_path")
+  debug_assert(wb_download_filename("Hero Shot.webp", "/uploads/0123456789012345678901-hero.png", "image/png") == "Hero Shot.webp", "keeps existing extension")
+  debug_assert(wb_download_filename("Clip", "/uploads/0123456789012345678901-raw", "video/quicktime") == "Clip.mov", "falls back to mime_type for .mov")
+  debug_assert(wb_download_filename("v1.2 final", "/uploads/0123456789012345678901-demo.mp4", "video/mp4") == "v1.2 final.mp4", "non-extension dot still appends .mp4")
+  debug_assert(wb_download_filename("", "/uploads/0123456789012345678901-a.jpg", "image/jpeg") == "whiteboard-asset.jpg", "empty title falls back to whiteboard-asset.jpg")
+
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+
+  let img_path = "/uploads/0123456789012345678901-hero.png"
+  let vid_path = "/uploads/0123456789012345678901-demo.mp4"
+  let exp_path = "/uploads/0123456789012345678901-exported.mp4"
+  let slot = m.board_slot("wb_dl", title="DL")
+  let img_node = comma_board::BoardNode::new_image(
+    "n_img", "Hero Banner", 80.0, 80.0, 240.0, 160.0, 240, 160, 0,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: img_path, mime_type: "image/png" },
+    1000L,
+  )
+  let vid_node = comma_board::BoardNode::new_video(
+    "n_vid", "Launch Demo", 400.0, 80.0, 240.0, 160.0, 240, 160, 1,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: vid_path, mime_type: "video/mp4" },
+    comma_board::BoardVideoMeta::{
+      duration_ms: 10000,
+      poster_path: None,
+      trim_start_ms: None,
+      trim_end_ms: None,
+      playback_rate: 1.0,
+      loop_play: false,
+      muted: false,
+    },
+    1000L,
+  )
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: [img_node, vid_node] }
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.engine.selected = ["n_img"]
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_dl", w=960.0, h=640.0)
+  let _ = t.advance(16.0)
+
+  // Path 1: uncropped image Download
+  wb_tap_button(t, msg("whiteboard_download"))
+  let _ = t.advance(16.0)
+
+  // Path 2: unedited video Download
+  slot.engine.selected = ["n_vid"]
+  slot.bump_chrome()
+  t.run_for(50.0)
+  wb_tap_button(t, msg("whiteboard_download"))
+  t.run_for(50.0)
+
+  // Path 3: edited video server export completion Download
+  let cur_exp = signals::untracked(fn() { m.more.whiteboard.exported_downloads.get() }).copy()
+  cur_exp.push(("wb_dl", "Launch Demo", exp_path))
+  m.more.whiteboard.exported_downloads.set(cur_exp)
+  let _ = t.advance(16.0)
+  t.dispose()
+
+  let downloads : Array[(String, String)] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::DownloadChatFile(key, name)) => downloads.push((key, name))
+      _ => ()
+    }
+  }
+  let mut dl_desc = ""
+  for d in downloads { dl_desc = dl_desc + "(" + d.0 + "," + d.1 + ") " }
+  debug_assert(downloads.length() == 3, "expected 3 DownloadChatFile emissions, got \{downloads.length()}: \{dl_desc}")
+  debug_assert(downloads[0] == ("file:" + img_path, "Hero Banner.png"), "image download key+ext: \{downloads[0].0} / \{downloads[0].1}")
+  debug_assert(downloads[1] == ("file:" + vid_path, "Launch Demo.mp4"), "unedited video download key+ext: \{downloads[1].0} / \{downloads[1].1}")
+  debug_assert(downloads[2] == ("file:" + exp_path, "Launch Demo-clip.mp4"), "exported video download key+ext: \{downloads[2].0} / \{downloads[2].1}")
+}
+
+test "Carbon R2 P2-1: read-only mode hides write controls in dock & toolbars while keeping download, send, fit, and zoom" {
+  let m = comma_app_state::AppModel::new()
+  let slot = m.board_slot("wb_ro", title="RO")
+  slot.collab.conn_state = comma_board::CollabConnState::ReadOnlyEnded
+  let img_node = comma_board::BoardNode::new_image(
+    "n_img", "Poster", 80.0, 80.0, 240.0, 160.0, 240, 160, 0,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/0123456789012345678901-poster.png", mime_type: "image/png" },
+    1000L,
+  )
+  let vid_node = comma_board::BoardNode::new_video(
+    "n_vid", "Clip", 400.0, 80.0, 240.0, 160.0, 240, 160, 1,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/0123456789012345678901-clip.mp4", mime_type: "video/mp4" },
+    comma_board::BoardVideoMeta::{
+      duration_ms: 10000,
+      poster_path: None,
+      trim_start_ms: None,
+      trim_end_ms: None,
+      playback_rate: 1.0,
+      loop_play: false,
+      muted: false,
+    },
+    1000L,
+  )
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: [img_node, vid_node] }
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.engine.selected = ["n_img"]
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_ro", w=960.0, h=640.0)
+  let _ = t.advance(16.0)
+
+  // Dock: background picker, grid toggle, undo/redo hidden; fit view kept.
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_bg_title")) is None, "bg color picker hidden in read-only")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_grid_show")) is None, "grid toggle hidden in read-only")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_grid_hide")) is None, "grid hide hidden in read-only")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_undo")) is None, "undo hidden in read-only")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_fit_view")) is Some(_), "fit view stays visible in read-only")
+
+  // Image toolbar: write tools hidden; download & send to chat stay visible.
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_quick_edit")) is None, "quick edit hidden in read-only")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_crop")) is None, "crop hidden in read-only")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_download")) is Some(_), "download stays visible in read-only")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_send_to_chat")) is Some(_), "send to chat stays visible in read-only")
+
+  // Video toolbar: video editor & extract frame hidden; download & send to chat stay visible.
+  slot.engine.selected = ["n_vid"]
+  slot.bump_chrome()
+  let _ = t.advance(16.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_video_editor")) is None, "video editor hidden in read-only")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_video_extract_frame")) is None, "extract frame hidden in read-only")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_download")) is Some(_), "video download stays visible in read-only")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_send_to_chat")) is Some(_), "video send stays visible in read-only")
+  t.dispose()
+}
+
+test "Carbon R2 P1-3: Send to Chat in collaborative task uploads board picture via UploadCarried instead of raw HaveUploaded" {
+  let thread = "t_collab_wb"
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(thread)),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: thread, title: "Collab Task" }],
+    threads=[(thread, [])],
+  )
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Together([thread]))))
+
+  let host_path = "/uploads/0123456789012345678901-shot.png"
+  let png_bytes = png_of(2, 2, fn(_x : Int, _y : Int) { 0x10B981 })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(
+    "file:" + host_path,
+    comma_app_state::MediaState::MediaHere(png_bytes, "image/png"),
+  ))))
+  m.stage_board_selection(comma_app_state::DraftBoardSelection::{
+    thread,
+    board_id: "wb_t_collab_wb",
+    board_title: "Collab Board",
+    node_id: "n_1",
+    title: "Mockup",
+    file_path: host_path,
+    media_key: host_path,
+    natural_w: 2,
+    natural_h: 2,
+    crop: comma_board::BoardCrop::full(),
+    crop_pending: false,
+  })
+
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(200.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.run_for(50.0)
+  t.type_text("Please check this")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  t.dispose()
+
+  let mut saw_upload_carried = false
+  let mut saw_have_uploaded = false
+  let mut saw_queue_send_context = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::UploadCarried(th, files)) =>
+        if th == thread && files.length() == 1 && files[0].2 == png_bytes {
+          saw_upload_carried = true
+        }
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::HaveUploaded(_)) =>
+        saw_have_uploaded = true
+      comma_app_state::Effect::SendAfterUploads(th, words, files) =>
+        if th == thread && files.length() == 1 && words.contains("<whiteboard_selection") && words.contains("n_1") && words.contains(host_path) {
+          saw_queue_send_context = true
+        }
+      _ => ()
+    }
+  }
+  debug_assert(saw_upload_carried, "collaborative task uploads whiteboard selection bytes via UploadCarried")
+  debug_assert(!saw_have_uploaded, "collaborative task must NOT reuse raw host path via HaveUploaded")
+  debug_assert(saw_queue_send_context, "SendAfterUploads preserves <whiteboard_selection_context> with node_id")
 }

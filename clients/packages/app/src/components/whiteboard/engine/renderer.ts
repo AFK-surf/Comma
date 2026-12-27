@@ -10,6 +10,7 @@
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import { isReducedMotionEnabled } from "@comma/ui/tokens";
 import { easeSmoothOut, viewportWorldBounds, worldToScreen } from "./camera";
+import { computeFailedCardLabelLayout } from "./geometry";
 import type { WhiteboardEngine } from "./fsm";
 import { selectLodTier, type LodEntry, type LodImageCache } from "./lodCache";
 import {
@@ -18,6 +19,7 @@ import {
   formatVideoTime,
   isDarkCanvasBackground,
   isFullCrop,
+  isLocalUploadPlaceholder,
   resolveCanvasBackground,
   type WhiteboardNode,
 } from "./schema";
@@ -383,20 +385,47 @@ export class WhiteboardRenderer {
     this.requestDraw();
   }
 
+  private syncBackingStoreSize(): void {
+    if (!this.canvas) return;
+    const targetW = Math.round(this.width * this.dpr);
+    const targetH = Math.round(this.height * this.dpr);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
+  }
+
   resize(width: number, height: number, dpr = 1): void {
     if (width <= 0 || height <= 0) return;
+    const nextDpr = Math.max(1, Math.min(4, dpr));
+    const targetW = Math.round(width * nextDpr);
+    const targetH = Math.round(height * nextDpr);
+    if (
+      this.width === width &&
+      this.height === height &&
+      this.dpr === nextDpr &&
+      (!this.canvas ||
+        (this.canvas.width === targetW && this.canvas.height === targetH))
+    ) {
+      return;
+    }
     this.width = width;
     this.height = height;
-    this.dpr = Math.max(1, Math.min(4, dpr));
-    if (this.canvas) {
-      const targetW = Math.round(this.width * this.dpr);
-      const targetH = Math.round(this.height * this.dpr);
-      if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
-        this.canvas.width = targetW;
-        this.canvas.height = targetH;
-      }
-    }
+    this.dpr = nextDpr;
     this.engine.setViewportSize(width, height);
+    if (this.ctx) {
+      this.cancelFrame?.();
+      this.cancelFrame = null;
+      this.renderFrame(uiClock.now(), uiClock.monotonic());
+      if (
+        this.engine.isAnimating() ||
+        this.landedAtMs !== null ||
+        this.isVideoPlaying?.()
+      ) {
+        this.requestDraw();
+      }
+      return;
+    }
     this.requestDraw();
   }
 
@@ -444,6 +473,7 @@ export class WhiteboardRenderer {
     const ctx = this.ctx;
     if (!ctx) return;
 
+    this.syncBackingStoreSize();
     this.frameSkeletonNowMs = skeletonNowMs;
     this.engine.tick(nowMs);
     this.renderedFrameCount += 1;
@@ -660,10 +690,10 @@ export class WhiteboardRenderer {
           ctx.scale(birthScale, birthScale);
           ctx.translate(-cx, -cy);
         }
-        this.drawPendingTaskCard(ctx, node, sx, sy, sw, sh, cam.zoom, nowMs, palette);
+        this.drawPendingTaskCard(ctx, node, sx, sy, sw, sh, cam, nowMs, palette);
         ctx.restore();
       } else {
-        this.drawPendingTaskCard(ctx, node, sx, sy, sw, sh, cam.zoom, nowMs, palette);
+        this.drawPendingTaskCard(ctx, node, sx, sy, sw, sh, cam, nowMs, palette);
       }
       return;
     }
@@ -884,12 +914,16 @@ export class WhiteboardRenderer {
     sy: number,
     sw: number,
     sh: number,
-    zoom: number,
+    cam: { x: number; y: number; zoom: number },
     nowMs: number,
     palette: ThemePalette
   ): void {
-    const radius = Math.max(2, Math.min(12, 12 * zoom));
+    const radius = Math.max(2, Math.min(12, 12 * cam.zoom));
     if (node.pending_task!.status !== "failed") {
+      if (isLocalUploadPlaceholder(node)) {
+        this.drawUploadLoadingCard(ctx, node, sx, sy, sw, sh, radius, nowMs);
+        return;
+      }
       this.drawSkeletonCard(
         ctx,
         node,
@@ -922,16 +956,101 @@ export class WhiteboardRenderer {
     ctx.strokeStyle = palette.failedBorder;
     ctx.lineWidth = 0.5;
     ctx.stroke();
-    if (sw >= 72 && sh >= 32) {
+
+    const labelLayout = computeFailedCardLabelLayout(sw, sh);
+    if (labelLayout.visible) {
       ctx.font = LABEL_FONT;
       ctx.textBaseline = "middle";
       ctx.textAlign = "center";
       ctx.fillStyle = palette.failedText;
       ctx.fillText(
-        truncateText(ctx, this.pendingLabel(node), sw - 32),
+        truncateText(ctx, this.pendingLabel(node), Math.max(24, sw - 20)),
         sx + sw * 0.5,
-        sy + sh * 0.5 + 0.5
+        sy + labelLayout.textZoneH * 0.5 + 0.5
       );
+    }
+    ctx.restore();
+  }
+
+  /**
+   * Standard neutral upload loading card for drag-and-drop / clipboard paste:
+   * - If the local preview image is already decoded in `lodCache`, draws the
+   *   real image immediately at its true aspect ratio under a light scrim + thin spinner.
+   * - Otherwise draws a subtle neutral card with a 1px border + centered thin spinner.
+   * Never uses the AI image-generation skeleton shader.
+   */
+  private drawUploadLoadingCard(
+    ctx: CanvasRenderingContext2D,
+    node: WhiteboardNode,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    radius: number,
+    nowMs: number
+  ): void {
+    const previewKey = node.asset.file_path || node.id;
+    const desiredTier = selectLodTier(sw, sh, this.dpr);
+    const previewEntry = this.lodCache.getBest(previewKey, desiredTier);
+    if (!previewEntry && !this.lodCache.hasTier(previewKey, desiredTier)) {
+      const localBlob = this.lodCache.getBlob(previewKey);
+      if (localBlob) {
+        this.lodCache.requestTier(
+          previewKey,
+          desiredTier,
+          async () => localBlob,
+          () => this.requestDraw()
+        );
+      }
+    }
+
+    ctx.save();
+    if (previewEntry) {
+      ctx.drawImage(previewEntry.image, sx, sy, sw, sh);
+      ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
+      ctx.fillRect(sx, sy, sw, sh);
+    } else {
+      roundRectPath(ctx, sx, sy, sw, sh, radius);
+      ctx.fillStyle = this.frameIsDark ? "#232528" : "#F5F5F7";
+      ctx.fill();
+      roundRectPath(
+        ctx,
+        sx + 0.5,
+        sy + 0.5,
+        Math.max(0, sw - 1),
+        Math.max(0, sh - 1),
+        radius
+      );
+      ctx.strokeStyle = this.frameIsDark
+        ? "rgba(255, 255, 255, 0.10)"
+        : "rgba(0, 0, 0, 0.08)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    if (sw >= 32 && sh >= 32) {
+      const cx = sx + sw * 0.5;
+      const cy = sy + sh * 0.5;
+      const r = Math.max(7, Math.min(11, Math.min(sw, sh) * 0.09));
+      const angle = ((nowMs % 900) / 900) * Math.PI * 2;
+      ctx.lineWidth = 1.75;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.strokeStyle = previewEntry
+        ? "rgba(255, 255, 255, 0.28)"
+        : this.frameIsDark
+          ? "rgba(255, 255, 255, 0.14)"
+          : "rgba(0, 0, 0, 0.10)";
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, angle, angle + Math.PI * 1.35);
+      ctx.strokeStyle = previewEntry
+        ? "rgba(255, 255, 255, 0.92)"
+        : this.frameIsDark
+          ? "rgba(255, 255, 255, 0.65)"
+          : "rgba(0, 0, 0, 0.45)";
+      ctx.stroke();
     }
     ctx.restore();
   }
@@ -1095,19 +1214,30 @@ export class WhiteboardRenderer {
     ctx.strokeRect(bx, by, bw, bh);
 
     // 4 square corner handles (8x8 screen px, white fill, 1.5px #0D99FF stroke, 1.5px radius)
-    const half = HANDLE_SIZE * 0.5;
-    const corners: Array<[number, number]> = [
-      [bx, by],
-      [bx + bw, by],
-      [bx, by + bh],
-      [bx + bw, by + bh],
+    // Hovered or actively dragged handle gets subtle Figma-style +2px emphasis.
+    const highlightedHandle =
+      selected.length === 1
+        ? (this.engine.getActiveResizeHandle() ?? this.engine.getHoveredResizeHandle())
+        : null;
+    const singleId = selected.length === 1 ? selected[0]!.id : null;
+    const corners: Array<["nw" | "ne" | "sw" | "se", number, number]> = [
+      ["nw", bx, by],
+      ["ne", bx + bw, by],
+      ["sw", bx, by + bh],
+      ["se", bx + bw, by + bh],
     ];
-    for (const [cx, cy] of corners) {
-      roundRectPath(ctx, cx - half, cy - half, HANDLE_SIZE, HANDLE_SIZE, HANDLE_RADIUS);
+    for (const [handleKey, cx, cy] of corners) {
+      const emphasized =
+        highlightedHandle !== null &&
+        highlightedHandle.nodeId === singleId &&
+        highlightedHandle.handle === handleKey;
+      const size = emphasized ? HANDLE_SIZE + 2 : HANDLE_SIZE;
+      const half = size * 0.5;
+      roundRectPath(ctx, cx - half, cy - half, size, size, HANDLE_RADIUS);
       ctx.fillStyle = "#FFFFFF";
       ctx.fill();
       ctx.strokeStyle = SELECTION_BLUE;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = emphasized ? 2 : 1.5;
       ctx.stroke();
     }
 
@@ -1205,18 +1335,23 @@ export class WhiteboardRenderer {
     ctx.strokeRect(cx, cy, cw, ch);
 
     // Corner handles
-    const handlePts: Array<[number, number]> = [
-      [cx, cy],
-      [cx + cw, cy],
-      [cx, cy + ch],
-      [cx + cw, cy + ch],
+    const activeCropHandle =
+      this.engine.getCropSession()?.activeHandle ?? this.engine.getHoveredCropHandle();
+    const handlePts: Array<["nw" | "ne" | "sw" | "se", number, number]> = [
+      ["nw", cx, cy],
+      ["ne", cx + cw, cy],
+      ["sw", cx, cy + ch],
+      ["se", cx + cw, cy + ch],
     ];
-    for (const [hx, hy] of handlePts) {
-      roundRectPath(ctx, hx - 4, hy - 4, 8, 8, 1.5);
+    for (const [handleKey, hx, hy] of handlePts) {
+      const emphasized = activeCropHandle === handleKey;
+      const size = emphasized ? HANDLE_SIZE + 2 : HANDLE_SIZE;
+      const half = size * 0.5;
+      roundRectPath(ctx, hx - half, hy - half, size, size, HANDLE_RADIUS);
       ctx.fillStyle = "#FFFFFF";
       ctx.fill();
       ctx.strokeStyle = SELECTION_BLUE;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = emphasized ? 2 : 1.5;
       ctx.stroke();
     }
     ctx.restore();

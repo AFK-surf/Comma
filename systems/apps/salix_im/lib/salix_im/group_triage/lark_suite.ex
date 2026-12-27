@@ -778,54 +778,6 @@ defmodule SalixIM.GroupTriage.LarkSuite do
     _kind, _reason -> true
   end
 
-  @doc false
-  def operator_audience(batch, connect, opts) do
-    sender_ids =
-      batch.messages_json
-      |> List.wrap()
-      |> Enum.map(fn msg -> if is_map(msg), do: text(msg["sender_id"]), else: "" end)
-
-    if sender_ids == [] or Enum.any?(sender_ids, &(&1 == "")) do
-      :unknown
-    else
-      results =
-        sender_ids
-        |> Enum.uniq()
-        |> Enum.map(&classify_operator_sender(batch, connect, &1, opts))
-
-      cond do
-        :external in results -> :external
-        Enum.all?(results, &(&1 == :internal_only)) -> :internal_only
-        true -> :unknown
-      end
-    end
-  rescue
-    _exception -> :unknown
-  catch
-    _kind, _reason -> :unknown
-  end
-
-  defp classify_operator_sender(batch, connect, open_id, opts) do
-    if is_function(Keyword.get(opts, :provider_call), 5) do
-      case call(batch, connect, "get_user", %{"user_id" => open_id}, opts) do
-        {:ok, %{"user" => %{} = user}} ->
-          SalixIM.OperatorAudience.classify_lark_user_record(user, "open_id", open_id, connect)
-
-        {:error, :external} ->
-          :external
-
-        _other ->
-          :unknown
-      end
-    else
-      SalixIM.OperatorAudience.classify_lark_person(connect, "open_id", open_id, opts)
-    end
-  end
-
-  @doc false
-  def provider_call(batch, connect, operation, params, opts),
-    do: call(batch, connect, operation, params, opts)
-
   @impl true
   def escalate(batch, connect, decision, opts) do
     delegator = Keyword.get(opts, :task_delegator, __MODULE__.TaskDelegator)

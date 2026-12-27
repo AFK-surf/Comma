@@ -67,6 +67,7 @@ fn wb_test_node(id : String, title : String, x : Double, y : Double, w : Double,
       source_conversation_id: "home",
       source_message_id: "m1",
       source_attachment_index: 0,
+      source_blob_uuid: "",
     },
     crop: comma_board::BoardCrop::full(),
     video: None,
@@ -457,11 +458,17 @@ test "whiteboard: wb_load fails orphaned running placeholder without in-flight r
   }
   debug_assert(m.more.whiteboard.pending_tasks.get().length() == 0, "no phantom watch created on reload")
 
-  // Mount panel -> failed card shows Retry and Delete (and no Open task) -> click Retry -> reuses parent in-place!
+  // Mount panel -> cold-loaded unselected failed card stays quiet (no toast); selecting it opens whiteboard toast with Retry (and no Delete button) -> Retry reuses parent in-place!
   let t = wb_mount_panel(m, "wb_reload")
   t.run_for(120.0)
-  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is Some(_), "failed card shows Retry")
-  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_delete_node")) is Some(_), "failed card shows Delete")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is None, "cold-loaded unselected failed card does not auto-pop toast")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_delete_node")) is None, "cold-loaded unselected failed card hides Delete toast button")
+  slot.engine.selected = ["ph_run"]
+  slot.bump_chrome()
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is Some(_), "selecting failed card shows Retry in whiteboard toast")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_dismiss")) is Some(_), "selecting failed card shows Dismiss in whiteboard toast")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_delete_node")) is None, "failed toast omits Delete button")
   cmds.clear()
   wb_tap_button(t, msg("whiteboard_retry"))
   t.run_for(100.0)
@@ -476,7 +483,9 @@ test "whiteboard: wb_load fails orphaned running placeholder without in-flight r
   }
   debug_assert(retry_req != "", "Retry emits BoardImageOp with parent source file_path")
 
-  // Fail the retried op -> click Delete on failed card -> placeholder removed!
+  // Fail the retried op live (even when unselected) -> toast auto-pops with Retry + Dismiss (no Delete) -> deleting card via engine closes toast!
+  slot.engine.selected = []
+  slot.bump_chrome()
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
     op: "wb_image_op",
     task: "wb_reload",
@@ -488,9 +497,15 @@ test "whiteboard: wb_load fails orphaned running placeholder without in-flight r
     words: "",
   })))))
   t.run_for(120.0)
-  wb_tap_button(t, msg("whiteboard_delete_node"))
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is Some(_), "live failure auto-pops toast with Retry")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_delete_node")) is None, "live failed toast omits Delete button")
+  slot.engine.selected = ["ph_run"]
+  let removed_reload = slot.engine.delete_selected_ids(m.ask_now())
+  debug_assert(removed_reload == ["ph_run"], "deleting selected failed card removes placeholder")
+  slot.bump_chrome()
   t.run_for(120.0)
-  debug_assert(slot.engine.doc.nodes.length() == 1 && slot.engine.find_node("ph_run") is None, "Delete on failed card removes placeholder")
+  debug_assert(slot.engine.doc.nodes.length() == 1 && slot.engine.find_node("ph_run") is None, "placeholder removed")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is None, "toast closes after failed card is deleted")
   t.dispose()
 }
 
@@ -2018,5 +2033,513 @@ test "whiteboard: video editor speed menu opens via comma_ui menu_node, checks a
   t.tree_frames_from_now()
   t.run_for(2000.0)
   debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "after selecting 1.5x, laid==0 and idle_2s==0 (laid=\{wb_laid_total(t)})")
+  t.dispose()
+}
+
+test "whiteboard staging fix 1 & 2: Home sidebar Task opens whiteboard by navigating to Route::Chat(task) and strictly deduplicates by (source_message_id, source_attachment_index)" {
+  let (m, cmds) = wb_test_model()
+  // Start on Home with SideTab::Task("t_home_side") open in the right sidebar
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let _ = m.dispatch(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t_home_side")))
+  debug_assert(wb_route_task_id(m) == "", "main route is Home")
+  debug_assert(wb_active_task_id(m) == "t_home_side", "wb_active_task_id resolves active sidebar SideTab::Task on Home")
+
+  // Opening media from that sidebar Task navigates main route to Route::Chat("t_home_side") + opens SideTab::Board
+  let bid = comma_app_state::default_conversation_board_id("t_home_side")
+  let slot = m.board_slot(bid, title="Whiteboard", conversation_id="t_home_side")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.viewport_w = 800.0
+  slot.viewport_h = 600.0
+  let p1 = "/uploads/aaaaaaaaaaaaaaaaaaaaaa-shot.png"
+  let ret_bid = m.open_or_focus_media_in_board("t_home_side", "shot.png", p1, "att:m1:0", "image/png", 800, 600, "m1", 0, false, 0, 1000L)
+  debug_assert(ret_bid == bid, "uses task default board id")
+  debug_assert(m.route.get() == comma_app_state::Route::Chat("t_home_side"), "navigated to Route::Chat(task)")
+  debug_assert(m.right_sidebar_open.get(), "right sidebar open beside Task")
+  debug_assert(m.sidebar_view().active() == "board:" + bid, "SideTab::Board active in Task sidebar")
+  debug_assert(slot.engine.doc.nodes.length() == 1, "inserted 1 card")
+
+  // Bug 2: Calling open_or_focus_media_in_board or add_image_to_board again with empty file_path but same (m1, 0)
+  // must skip PinBoardFile and never add a duplicate card!
+  cmds.clear()
+  let _ = m.open_or_focus_media_in_board("t_home_side", "shot.png", "", "att:m1:0-other", "image/png", 800, 600, "m1", 0, false, 0, 2000L)
+  let _ = m.add_image_to_board("t_home_side", "shot.png", "", "att:m1:0-third", "image/png", 800, 600, "m1", 0, 3000L)
+  let mut saw_pin = false
+  for c in cmds {
+    if c is comma_app_state::WorkCmd::PinBoardFile(_, _, _, _) {
+      saw_pin = true
+    }
+  }
+  debug_assert(!saw_pin, "no redundant PinBoardFile for already-present (source_message_id, source_attachment_index)")
+  debug_assert(slot.engine.doc.nodes.length() == 1, "strict idempotency: still exactly 1 card")
+}
+
+test "whiteboard staging fix 3, 4 & 5: Quick edit has no default gray fill, 2D picker indicator drags from outer corner/end, and corner/crop handles update cursor + highlight with laid==0" {
+  let (m, _cmds) = wb_test_model()
+  let slot = m.board_slot("wb_ux", title="UX Board", conversation_id="t_ux")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let n1 = wb_test_node("n1", "hero.png", 200.0, 200.0, 240.0, 180.0)
+  let _ = slot.engine.add_node(n1, select=true, 1000L)
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, camera: comma_board::BoardCamera::{ x: 0.0, y: 0.0, zoom: 1.0 } }
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_ux", w=960.0, h=640.0)
+  t.run_for(300.0)
+  t.check_looks(false)
+
+  // Bug 3: Quick edit button is present and starts closed (not active); hovering shows clear feedback
+  let qe_btn = t.get(view::Role::Button, label=msg("whiteboard_quick_edit"))
+  debug_assert(qe_btn.rect.2 > 20.0, "Quick edit button visible")
+
+  // Bug 5: Hovering selected node's TopLeft corner sets ResizeX, TopRight sets ResizeY, empty canvas resets Arrow, all with laid==0
+  let canvas = t.get(view::Role::Group, label="whiteboard-canvas:wb_ux").rect
+  t.tree_frames_from_now()
+  t.move_to(canvas.0 + 200.0, canvas.1 + 200.0)
+  t.frame()
+  debug_assert(slot.engine.hovered_handle == Some(comma_board::CornerHandle::TopLeft), "TopLeft hovered")
+  debug_assert(t.cursor() == view::Cursor::ResizeX, "TopLeft cursor is ResizeX")
+  t.move_to(canvas.0 + 440.0, canvas.1 + 200.0)
+  t.frame()
+  debug_assert(slot.engine.hovered_handle == Some(comma_board::CornerHandle::TopRight), "TopRight hovered")
+  debug_assert(t.cursor() == view::Cursor::ResizeY, "TopRight cursor is ResizeY")
+  t.move_to(canvas.0 + 30.0, canvas.1 + 30.0)
+  t.frame()
+  debug_assert(slot.engine.hovered_handle is None, "empty canvas clears hovered_handle")
+  debug_assert(t.cursor() == view::Cursor::Arrow, "empty canvas cursor is Arrow")
+  debug_assert(wb_laid_total(t) == 0, "handle hover cursor + highlight lays nothing out: \{wb_laid_total(t)}")
+
+  // Bug 4: 2D color picker SV plane & Hue rail can be dragged starting from outer half of knob at corners & ends
+  wb_tap_button(t, msg("whiteboard_bg_title"))
+  t.run_for(300.0)
+  let plane = t.get(view::Role::Group, label="whiteboard-bg-plane").rect
+  let hue = t.get(view::Role::Group, label="whiteboard-bg-hue").rect
+  // Start drag on outer top-left of knob (plane.0 - 4, plane.1 - 4) -> drag to center of plane
+  t.press_at(plane.0 - 4.0, plane.1 - 4.0)
+  t.frame()
+  t.tree_frames_from_now()
+  t.move_to(plane.0 + plane.2 * 0.5, plane.1 + plane.3 * 0.5)
+  t.frame()
+  debug_assert(wb_laid_total(t) == 0, "SV outer-corner drag lays nothing out")
+  t.release(plane.0 + plane.2 * 0.5, plane.1 + plane.3 * 0.5)
+  t.run_for(150.0)
+  let bg_sv = slot.engine.doc.canvas.background
+  debug_assert(comma_board::is_canvas_hex(bg_sv), "outer-corner SV drag committed hex color: \{bg_sv}")
+  let (_, s1, v1) = comma_board::color_to_hsv(comma_board::resolve_canvas_bg(bg_sv, false))
+  debug_assert((s1 - 0.5).abs() < 0.05 && (v1 - 0.5).abs() < 0.05, "outer-corner SV drag reached center: s=\{s1} v=\{v1}")
+
+  // Start drag on outer left end of hue knob (hue.0 - 4, hue.1 + hue.3 * 0.5) -> drag to 2/3 of rail (240 deg blue)
+  t.press_at(hue.0 - 4.0, hue.1 + hue.3 * 0.5)
+  t.frame()
+  t.move_to(hue.0 + hue.2 * 2.0 / 3.0, hue.1 + hue.3 * 0.5)
+  t.frame()
+  t.release(hue.0 + hue.2 * 2.0 / 3.0, hue.1 + hue.3 * 0.5)
+  t.run_for(150.0)
+  let bg_h = slot.engine.doc.canvas.background
+  let (h2, _, _) = comma_board::color_to_hsv(comma_board::resolve_canvas_bg(bg_h, false))
+  debug_assert((h2 - 240.0).abs() < 4.0, "outer-end Hue drag reached 240 deg: h=\{h2}")
+  t.dispose()
+}
+
+test "whiteboard staging fix 6: newly opened image lands at current viewport center without jumping camera" {
+  let (m, _cmds) = wb_test_model()
+  let bid = comma_app_state::default_conversation_board_id("t_vp")
+  let slot = m.board_slot(bid, title="VP Board", conversation_id="t_vp")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  // Pan camera far from origin so viewport center is at world (900, 600)
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, camera: comma_board::BoardCamera::{ x: -500.0, y: -300.0, zoom: 1.0 } }
+  slot.viewport_w = 800.0
+  slot.viewport_h = 600.0
+  let p1 = "/uploads/aaaaaaaaaaaaaaaaaaaaaa-vp.png"
+  let _ = m.open_or_focus_media_in_board("t_vp", "vp.png", p1, "att:mvp:0", "image/png", 800, 600, "mvp", 0, false, 0, 1000L)
+  debug_assert(slot.engine.doc.nodes.length() == 1, "1 node inserted")
+  let n = slot.engine.doc.nodes[0]
+  let cx = n.x + n.w * 0.5
+  let cy = n.y + n.h * 0.5
+  debug_assert((cx - 900.0).abs() < 0.5 && (cy - 600.0).abs() < 0.5, "new node centered at viewport world center (900, 600), got (\{cx}, \{cy})")
+  // Verify ensure_pair_in_view keeps camera completely still because node is already centered in viewport
+  debug_assert(!slot.engine.ensure_pair_in_view(n.id, n.id, 800.0, 600.0, 1000.0), "camera stays still for newly centered node")
+}
+
+test "whiteboard staging p0-1: image magic normalization, selection context agent guidance, and Send-to-Chat auto-return loop" {
+  // 1) Magic normalization: JPEG bytes misnamed as .png -> .jpg + image/jpeg; GIF8 -> .gif; empty -> fallback
+  let jpg_bytes = Bytes::new(4)
+  jpg_bytes[0] = (0xFF).to_byte()
+  jpg_bytes[1] = (0xD8).to_byte()
+  jpg_bytes[2] = (0xFF).to_byte()
+  jpg_bytes[3] = (0xE0).to_byte()
+  let gif_bytes = Bytes::new(6)
+  gif_bytes[0] = (0x47).to_byte()
+  gif_bytes[1] = (0x49).to_byte()
+  gif_bytes[2] = (0x46).to_byte()
+  gif_bytes[3] = (0x38).to_byte()
+  gif_bytes[4] = (0x39).to_byte()
+  gif_bytes[5] = (0x61).to_byte()
+  let (jn, jm) = comma_app_state::normalize_image_upload("photo.png", "image/png", jpg_bytes)
+  debug_assert(jn == "photo.jpg" && jm == "image/jpeg", "JPEG misnamed .png normalized: \{jn} \{jm}")
+  let (gn, gm) = comma_app_state::normalize_image_upload("", "", gif_bytes, fallback_stem="pasted-image")
+  debug_assert(gn == "pasted-image.gif" && gm == "image/gif", "GIF empty name normalized: \{gn} \{gm}")
+
+  // 2) compose_with_board_selections includes explicit Agent visual-reference guidance
+  let sels : Array[comma_app_state::DraftBoardSelection] = [
+    comma_app_state::DraftBoardSelection::{
+      thread: "t_loop",
+      board_id: "wb_t_loop",
+      board_title: "Board",
+      node_id: "n_src",
+      title: "hero.jpg",
+      file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-hero.jpg",
+      media_key: "file:/uploads/aaaaaaaaaaaaaaaaaaaaaa-hero.jpg",
+      natural_w: 800,
+      natural_h: 600,
+      crop: comma_board::BoardCrop::full(),
+      crop_pending: false,
+    },
+  ]
+  let composed = comma_app_state::compose_with_board_selections("Make it watercolor", sels)
+  debug_assert(composed.contains("<whiteboard_selection_context"), "contains selection context")
+  debug_assert(composed.contains("visual reference"), "contains explicit agent editing guidance")
+
+  // 3) Send-to-Chat auto-return loop: historical assistant message is NOT replayed, new assistant image auto-lands right of source_node_id
+  let (m, _cmds) = wb_test_model()
+  let old_msg = comma_app_state::Message::{ id: "m_old", from: "Worker", at_ms: 900L, parts: [comma_app_state::Part::Said("old")] }
+  let new_msg = comma_app_state::Message::{ id: "m_new", from: "Worker", at_ms: 2000L, parts: [comma_app_state::Part::Said("done")] }
+  m.threads.set([("t_loop", [old_msg])])
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t_loop")))
+  let bid = comma_app_state::default_conversation_board_id("t_loop")
+  m.open_board(bid, "Loop Board", conversation_id="t_loop")
+  let slot = m.board_slot(bid)
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let src = wb_test_node("n_src", "hero.jpg", 100.0, 120.0, 320.0, 240.0)
+  let _ = slot.engine.add_node(src, select=true, 1000L)
+  m.note_board_sent_to_chat(bid, "n_src", "t_loop")
+
+  // Deliver ChatFiles for both old_msg (before watermark) and new_msg (after watermark)
+  m.threads.set([("t_loop", [old_msg, new_msg])])
+  let p_old = "/uploads/aaaaaaaaaaaaaaaaaaaaaa-old.png"
+  let p_new = "/uploads/bbbbbbbbbbbbbbbbbbbbbb-new.png"
+  let f_old = comma_app_state::ChatFile::{ message: "m_old", index: 0, name: "old.png", mime: "image/png", kind: "image", path: p_old, size: 1024L, local: false, hosted: false }
+  let f_new = comma_app_state::ChatFile::{ message: "m_new", index: 0, name: "new.png", mime: "image/png", kind: "image", path: p_new, size: 2048L, local: false, hosted: false }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([f_old, f_new]))))
+  // Repeated ChatFiles feed must remain strictly idempotent
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([f_old, f_new]))))
+  debug_assert(slot.engine.doc.nodes.length() == 2, "old message skipped, new message auto-landed once: \{slot.engine.doc.nodes.length()}")
+  let landed = slot.engine.doc.nodes[1]
+  debug_assert(landed.asset.file_path == p_new, "landed new assistant image")
+  debug_assert(landed.lineage.parent_node_id == Some("n_src"), "lineage parent_node_id linked to source_node_id")
+  debug_assert(landed.x >= src.x + src.w, "placed to the right of source_node_id: x=\{landed.x}")
+}
+
+test "whiteboard staging p0-2: local drop/paste placeholder never persists to .cboard.json, uses 0ms preview & no AI reveal wave" {
+  let (m, cmds) = wb_test_model()
+  let bid = "wb_drop_inv"
+  let slot = m.board_slot(bid, title="Drop Board", conversation_id="t_drop")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.base_doc = slot.engine.doc
+  let jpg_bytes = Bytes::new(6)
+  jpg_bytes[0] = (0xFF).to_byte()
+  jpg_bytes[1] = (0xD8).to_byte()
+  jpg_bytes[2] = (0xFF).to_byte()
+  jpg_bytes[3] = (0xE0).to_byte()
+  jpg_bytes[4] = (0x00).to_byte()
+  jpg_bytes[5] = (0x10).to_byte()
+
+  cmds.clear()
+  let nid = m.drop_media_to_board(bid, "clip.png", "image", "image/png", jpg_bytes, 640, 480, 0, 100.0, 100.0, false, 1000L)
+  debug_assert(slot.local_previews.contains(nid), "optimistic 0ms local preview stored immediately")
+  let n0 = match slot.engine.find_node(nid) {
+    Some(n) => n
+    None => { debug_assert(false, "dropped node exists"); wb_test_node("x", "x", 0.0, 0.0, 10.0, 10.0) }
+  }
+  debug_assert(comma_app_state::is_transient_local_drop_node(n0), "marked as transient local drop node")
+  debug_assert(n0.title == "clip.jpg", "filename normalized to .jpg by magic: \{n0.title}")
+  debug_assert(!m.can_retry_board_node(bid, nid), "local drop node never offers AI retry")
+
+  // save_board while only transient local drop placeholder exists -> ZERO SaveBoard PUT!
+  let mut up_key = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::UploadBoardFileStream(k, _, _, _, _) => up_key = k
+      _ => ()
+    }
+  }
+  debug_assert(up_key != "", "zero-disk streaming upload dispatched")
+  cmds.clear()
+  m.save_board(bid)
+  debug_assert(!wb_saw_save(cmds, bid), "transient wb-drop- placeholder must NOT trigger SaveBoard PUT")
+
+  // Complete upload -> seamless handoff via stand_ins, NO AI prism reveal anim, real /uploads/... persisted
+  let real_path = "/uploads/cccccccccccccccccccccc-clip.jpg"
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_upload",
+    task: "t_drop",
+    key: up_key,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("path", real_path), ("mime_type", "image/jpeg")],
+    words: "",
+  })))))
+  debug_assert(!slot.local_previews.contains(nid), "local_previews cleaned up")
+  debug_assert(slot.stand_ins.contains(real_path), "seamless stand_in registered for zero-flicker handoff")
+  debug_assert(!slot.engine.has_reveal_anim(nid), "local drop upload does NOT play AI prism reveal wave")
+  debug_assert(wb_saw_save(cmds, bid), "atomic SaveBoard PUT triggered once real /uploads/... path arrives")
+
+  // Session-level SHA-256 content-hash dedup: dropping the same bytes again reuses `real_path` in 0ms / 0 uploads!
+  cmds.clear()
+  let nid2 = m.drop_media_to_board(bid, "clip2.png", "image", "image/png", jpg_bytes, 640, 480, 0, 500.0, 100.0, false, 2000L)
+  let mut saw_second_upload = false
+  for c in cmds {
+    if c is comma_app_state::WorkCmd::UploadBoardFile(_, _, _, _) || c is comma_app_state::WorkCmd::UploadBoardFileStream(_, _, _, _, _) {
+      saw_second_upload = true
+    }
+  }
+  debug_assert(!saw_second_upload, "same-session SHA-256 hit emits ZERO upload requests")
+  let n2_path = match slot.engine.find_node(nid2) { Some(n) => n.asset.file_path; None => "" }
+  debug_assert(n2_path == real_path, "reused cached /uploads/... path immediately")
+}
+
+test "whiteboard staging p1-3: deleting reference node keeps in-flight edit alive, supports in-memory retry, hides dead retry after reload" {
+  let (m, _cmds) = wb_test_model()
+  let bid = "wb_ref_del"
+  let slot = m.board_slot(bid, title="Ref Board", conversation_id="t_ref")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let src = wb_test_node("n_ref", "ref.png", 80.0, 80.0, 240.0, 180.0)
+  let _ = slot.engine.add_node(src, select=true, 1000L)
+
+  // Start AI edit from n_ref
+  let pid = match m.start_board_edit_task(bid, "n_ref", "remove_bg", "", 1100L) {
+    Some(id) => id
+    None => { debug_assert(false, "edit task started"); "" }
+  }
+  debug_assert(m.more.whiteboard.pending_tasks.get().length() == 1, "edit watch active")
+
+  // Delete reference node n_ref while edit is in flight -> must NOT cancel or delete pid!
+  slot.engine.selected = ["n_ref"]
+  let removed = slot.engine.delete_selected_ids(1200L)
+  m.remove_board_task_watches(bid, removed)
+  debug_assert(slot.engine.find_node("n_ref") is None, "reference node deleted")
+  debug_assert(slot.engine.find_node(pid) is Some(_), "in-flight placeholder preserved")
+  debug_assert(m.more.whiteboard.pending_tasks.get().length() == 1, "in-flight watch preserved")
+
+  // Simulate edit failure -> can_retry_board_node is still true via in-memory failed_edit_sources
+  let task_id = m.more.whiteboard.pending_tasks.get()[0].task_id
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_image_op",
+    task: bid,
+    key: task_id,
+    ok: false,
+    code: "err",
+    status: 500,
+    says: [],
+    words: "",
+  })))))
+  debug_assert(m.can_retry_board_node(bid, pid), "can still retry via in-memory source path after reference deleted")
+  debug_assert(m.retry_board_edit_task(bid, pid, 1300L), "retry succeeds using retained source path")
+
+  // Simulate reload (clear in-memory failed_edit_sources while reference stays deleted) -> Retry hidden
+  slot.failed_edit_sources.clear()
+  debug_assert(!m.can_retry_board_node(bid, pid), "Retry hidden when both reference node and memory source are gone")
+  debug_assert(!m.retry_board_edit_task(bid, pid, 1400L), "retry cleanly returns false without dead error")
+}
+
+test "whiteboard: failed generation toast floats centred above bottom dock across 1x/28%/9% zoom with Retry/Delete/Dismiss, live trigger, read-only/crop gating, and full-height checker" {
+  // 0) Adaptive wb_checker_rects fills tall 780x1688 card all the way to bottom without white truncation.
+  let tall_rects = wb_checker_rects(780.0, 1688.0)
+  let mut max_checker_x = 0.0
+  let mut max_checker_y = 0.0
+  let mut checker_cells = 0
+  for i in 1..<tall_rects.length() {
+    let r = tall_rects[i]
+    checker_cells += 1
+    if r.x + r.w > max_checker_x { max_checker_x = r.x + r.w }
+    if r.y + r.h > max_checker_y { max_checker_y = r.y + r.h }
+  }
+  debug_assert(checker_cells > 0, "checker emits alternating tiles")
+  debug_assert(max_checker_x >= 780.0 - 30.0 && max_checker_y >= 1688.0 - 30.0, "tall card checker reaches bottom: max_y=\{max_checker_y}")
+  let last_r = tall_rects[tall_rects.length() - 1]
+  debug_assert(last_r.y + last_r.h >= 1688.0 - 0.01, "last checker tile reaches bottom >= 1688.0: \{last_r.y + last_r.h}")
+
+  let (m, cmds) = wb_test_model()
+  let bid = "wb_failed_toast"
+  let slot = m.board_slot(bid, title="Failed Toast Board", conversation_id="t_toast")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let src = wb_test_node("src_z", "poster.png", 40.0, 60.0, 260.0, 200.0)
+  let failed = comma_board::BoardNode::{
+    ..wb_test_node("ph_fail", "poster.png · Upscale", 320.0, 60.0, 780.0, 1688.0),
+    asset: comma_board::BoardAsset::{ ..src.asset, file_path: "" },
+    lineage: comma_board::BoardLineage::{ parent_node_id: Some("src_z"), source_task_id: Some("t_toast"), action: Some("upscale"), prompt: None },
+    pending_task: Some(comma_board::PendingTask::{ task_id: "wb-op-toast-1", action: "upscale", status: "failed", prompt: None, error: Some("timeout") }),
+    updated_at_ms: 1000L,
+  }
+  let _ = slot.engine.add_node(src, select=false, 1000L)
+  let _ = slot.engine.add_node(failed, select=false, 1001L)
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, bid, w=720.0, h=560.0)
+  t.run_for(150.0)
+  t.assert_ui_craft()
+
+  // 1) Cold load with unselected failed card: toast stays hidden (no Retry / Delete / Dismiss buttons).
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is None, "cold load unselected hides Retry")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_delete_node")) is None, "cold load unselected hides Delete")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_dismiss")) is None, "cold load unselected hides Dismiss")
+
+  let canvas_rect = t.get(view::Role::Group, label="whiteboard-canvas:" + bid).rect
+  let dock_top = canvas_rect.1 + canvas_rect.3 - wb_hud_foot - wb_dock_height
+  let expected_toast_bottom = dock_top - comma_tokens::space_lg
+
+  // 2) Select failed card -> toast appears centred directly above dock (12pt clear), with labeled Retry and Dismiss (no Delete button).
+  slot.engine.selected = ["ph_fail"]
+  slot.bump_chrome()
+  t.run_for(120.0)
+  t.assert_ui_craft()
+  debug_assert(
+    t.query(view::Role::Toolbar, label=msg("whiteboard_toolbar_aria")) is None,
+    "selecting only a failed card hides floating edit toolbar",
+  )
+
+  let assert_toast_above_dock = fn(stage : String) {
+    let retry_r = t.get(view::Role::Button, label=msg("whiteboard_retry")).rect
+    let dis_r = t.get(view::Role::Button, label=msg("whiteboard_dismiss")).rect
+    debug_assert(
+      t.query(view::Role::Button, label=msg("whiteboard_delete_node")) is None,
+      "\{stage}: failed toast must not render a Delete button",
+    )
+    // Labeled Retry button is wider than icon-only Dismiss (28pt).
+    debug_assert(retry_r.2 > dis_r.2 + 12.0, "\{stage}: Retry is a labeled button (w=\{retry_r.2} vs dismiss \{dis_r.2})")
+    // Toast bar (40pt tall, buttons 28pt tall centered with 6pt vertical inset) clears dock top by 12pt.
+    let bar_bottom = retry_r.1 + retry_r.3 + 6.0
+    debug_assert(
+      (bar_bottom - expected_toast_bottom).abs() <= 2.0,
+      "\{stage}: toast sits 12pt above dock (bar_bottom=\{bar_bottom}, expected=\{expected_toast_bottom}, dock_top=\{dock_top})",
+    )
+    debug_assert(bar_bottom <= dock_top - comma_tokens::space_lg + 2.0, "\{stage}: toast never overlaps bottom dock")
+    // Horizontally within canvas bounds.
+    debug_assert(
+      retry_r.0 > canvas_rect.0 + comma_tokens::space_lg && dis_r.0 + dis_r.2 < canvas_rect.0 + canvas_rect.2 - comma_tokens::space_lg,
+      "\{stage}: toast stays within horizontal canvas margins",
+    )
+  }
+  assert_toast_above_dock("1x zoom")
+
+  // Mixed selection with a ready card shows the floating edit toolbar while keeping toast visible.
+  slot.engine.selected = ["ph_fail", "src_z"]
+  slot.bump_chrome()
+  t.run_for(120.0)
+  debug_assert(
+    t.query(view::Role::Toolbar, label=msg("whiteboard_toolbar_aria")) is Some(_),
+    "mixed selection with a ready card shows floating edit toolbar",
+  )
+  slot.engine.selected = ["ph_fail"]
+  slot.bump_chrome()
+  t.run_for(120.0)
+
+  // 3) Zoom out to 28% and 9% via Cmd+wheel -> laid == 0, idle_2s == 0, assert_ui_craft clean, toast remains centred above dock!
+  t.check_looks(false)
+  let cx = canvas_rect.0 + canvas_rect.2 * 0.5
+  let cy = canvas_rect.1 + canvas_rect.3 * 0.5
+  t.tree_frames_from_now()
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, camera: comma_board::BoardCamera::{ x: 80.0, y: 40.0, zoom: 0.28 } }
+  slot.bump_paint()
+  t.frame()
+  debug_assert(wb_laid_total(t) == 0, "zooming to 28% keeps laid == 0, got \{wb_laid_total(t)}")
+  assert_toast_above_dock("28% zoom")
+  t.assert_ui_craft()
+
+  t.tree_frames_from_now()
+  let mut zi = 0
+  while zi < 12 {
+    t.wheel_with(cx, cy, 0.0, 30.0, ui::mod_cmd)
+    t.frame()
+    zi = zi + 1
+  }
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, camera: comma_board::BoardCamera::{ x: 100.0, y: 40.0, zoom: 0.09 } }
+  slot.bump_paint()
+  t.frame()
+  debug_assert(wb_laid_total(t) == 0, "zooming to 9% keeps laid == 0, got \{wb_laid_total(t)}")
+  assert_toast_above_dock("9% zoom")
+  t.assert_ui_craft()
+
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "idle_2s must be 0 with failed toast shown (laid=\{wb_laid_total(t)})")
+
+  // 4) Read-only mode suppresses toast; returning to writable restores it.
+  slot.collab.conn_state = comma_board::CollabConnState::ReadOnlyEnded
+  slot.bump_chrome()
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is None, "read-only mode suppresses failed toast")
+  slot.collab.conn_state = comma_board::CollabConnState::Connected
+  slot.bump_chrome()
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is Some(_), "writable mode restores failed toast")
+
+  // 5) Dismiss closes toast while keeping the failed card on canvas.
+  wb_tap_button(t, msg("whiteboard_dismiss"))
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is None, "Dismiss hides failed toast")
+  debug_assert(slot.engine.find_node("ph_fail") is Some(_), "Dismiss preserves failed card")
+
+  // Deselecting and re-selecting clears dismissed_sel_key so toast reopens.
+  slot.engine.selected = []
+  slot.bump_chrome()
+  t.run_for(100.0)
+  slot.engine.selected = ["ph_fail"]
+  slot.bump_chrome()
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is Some(_), "re-selecting failed card reopens toast")
+
+  // 6) Clicking Retry triggers BoardImageOp and closes toast (card becomes running).
+  cmds.clear()
+  wb_tap_button(t, msg("whiteboard_retry"))
+  t.run_for(120.0)
+  let mut retried_req = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp("wb_failed_toast", "ph_fail", req_id, _, "upscale", "src_z", _, _, _) => retried_req = req_id
+      _ => ()
+    }
+  }
+  debug_assert(retried_req != "", "Retry emits BoardImageOp")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is None, "toast hides while retried card is running")
+
+  // 7) Live transition running -> failed pops toast automatically EVEN WHEN UNSELECTED!
+  slot.engine.selected = []
+  slot.bump_chrome()
+  t.run_for(100.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_image_op",
+    task: bid,
+    key: retried_req,
+    ok: false,
+    code: "timeout",
+    status: 504,
+    says: [],
+    words: "",
+  })))))
+  t.run_for(120.0)
+  debug_assert(slot.engine.selected.length() == 0, "failed card stays unselected")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is Some(_), "live running->failed auto-pops toast even when unselected")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_dismiss")) is Some(_), "live toast shows Dismiss")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_delete_node")) is None, "live toast omits Delete button")
+
+  // 8) Crop mode suppresses live failed toast (crop bar occupies the slot above dock); cancelling crop restores it.
+  debug_assert(slot.engine.enter_crop("src_z"), "enter crop on src_z")
+  slot.bump_chrome()
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is None, "crop mode suppresses live failed toast")
+  slot.engine.cancel_crop()
+  slot.bump_chrome()
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is Some(_), "exiting crop restores live failed toast")
+
+  // 9) Selecting and deleting the failed card via engine delete path removes the card and closes the toast.
+  slot.engine.selected = ["ph_fail"]
+  let removed_fail = slot.engine.delete_selected_ids(m.ask_now())
+  debug_assert(removed_fail == ["ph_fail"], "delete_selected_ids removes ph_fail")
+  m.remove_board_task_watches(bid, removed_fail)
+  slot.bump_chrome()
+  t.run_for(120.0)
+  debug_assert(slot.engine.find_node("ph_fail") is None, "Delete removes failed card")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is None, "toast closes after failed card is deleted")
   t.dispose()
 }

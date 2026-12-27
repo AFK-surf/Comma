@@ -4,5 +4,6 @@ export {
   meetingRecorderLayout,
   type MeetingRecorderLayoutKey,
 } from "./meeting-recorder";
+export { shellInk, shellLayout, type ShellInkKey, type ShellLayoutKey } from "./shell";
 export { taskWorkspaceLayout, type TaskWorkspaceLayoutKey } from "./task-workspace";
 export { toastLayout, type ToastLayoutKey } from "./toast";

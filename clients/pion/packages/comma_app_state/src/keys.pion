@@ -17,6 +17,8 @@ pub enum Shortcut {
   NewTask
   HistoryBack
   HistoryForward
+  // The page's own sidebar folded or brought back (`toggle-page-sidebar`).
+  TogglePageSidebar
   ToggleRightSidebar
   // The floating Comma Router opened or closed (`toggle-comma-chat`).
   ToggleCommaChat
@@ -73,6 +75,7 @@ fn chord_of(s : Shortcut) -> Option[(String, Bool)] {
     Shortcut::NewTask => Some(("KeyN", false))
     Shortcut::HistoryBack => Some(("BracketLeft", false))
     Shortcut::HistoryForward => Some(("BracketRight", false))
+    Shortcut::TogglePageSidebar => Some(("KeyB", false))
     Shortcut::ToggleRightSidebar => Some(("KeyB", true))
     Shortcut::ToggleCommaChat => Some(("KeyJ", false))
     _ => None
@@ -97,7 +100,7 @@ pub fn shortcuts() -> Array[Shortcut] {
   [
     Shortcut::GoSettings, Shortcut::GoCommaAssistant, Shortcut::GoSearch, Shortcut::GoInbox, Shortcut::GoDrive, Shortcut::GoTasks,
     Shortcut::GoPlugins, Shortcut::NewTask, Shortcut::HistoryBack, Shortcut::HistoryForward,
-    Shortcut::ToggleRightSidebar, Shortcut::ToggleCommaChat,
+    Shortcut::TogglePageSidebar, Shortcut::ToggleRightSidebar, Shortcut::ToggleCommaChat,
   ]
 }
 
@@ -152,6 +155,7 @@ pub fn Shortcut::slug(self : Shortcut) -> String {
     Shortcut::NewTask => "new-task"
     Shortcut::HistoryBack => "history-back"
     Shortcut::HistoryForward => "history-forward"
+    Shortcut::TogglePageSidebar => "toggle-page-sidebar"
     Shortcut::ToggleRightSidebar => "toggle-right-sidebar"
     Shortcut::ToggleCommaChat => "toggle-comma-chat"
     Shortcut::Escape => "escape"

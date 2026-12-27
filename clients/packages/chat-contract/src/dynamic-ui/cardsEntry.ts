@@ -3,3 +3,4 @@ export { cardEngine, type CardEngine, type CardEnv, type CardOutgoing } from "./
 export { cardCss } from "./cardStyles";
 export * from "./cardTypes";
 export { cardIconDefaults } from "./cardIconDefaults";
+export { viewLogos } from "./viewLogos";

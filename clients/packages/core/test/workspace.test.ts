@@ -339,6 +339,33 @@ describe("the workspace the app works in", () => {
     expect(list().workspaces[0]?.id).toBe("next");
     expect(list().proactivityEnabled).toBeUndefined();
     expect(list().pointToAskEnabled).toBe(true);
+    expect(list().homeSpacesEnabled).toBeUndefined();
+  });
+
+  it("tracks home_spaces_enabled (default off) and updates via workspace.updateDesktopFlags", async () => {
+    const t = setup();
+    t.api.on("GET", LIST, { data: [ws("own")], home_spaces_enabled: false });
+    const list = t.watch({ topic: "workspaces" }) as unknown as () => WorkspacesValue;
+    await t.time.pass(100);
+    expect(list().homeSpacesEnabled).toBeUndefined();
+
+    t.api.on("PUT", FLAGS, ({ body }) =>
+      json(200, {
+        ok: true,
+        proactivity_enabled: false,
+        point_to_ask_enabled: true,
+        home_spaces_enabled:
+          (body as { home_spaces_enabled?: boolean }).home_spaces_enabled === true,
+      })
+    );
+
+    await t.client.call("workspace.updateDesktopFlags", { home_spaces_enabled: true });
+    await t.time.pass(50);
+    expect(list().homeSpacesEnabled).toBe(true);
+
+    await t.client.call("workspace.updateDesktopFlags", { home_spaces_enabled: false });
+    await t.time.pass(50);
+    expect(list().homeSpacesEnabled).toBeUndefined();
   });
 
   it("keeps Point to Ask enabled when ready regardless of Proactivity or wire flag", async () => {

@@ -33,6 +33,7 @@ import { useNearViewportActivation } from "./useNearViewportActivation";
 
 export function MessageAttachments({
   attachments,
+  compactQuote = false,
   fromAgent = false,
   imagePairs,
   messageId,
@@ -40,6 +41,8 @@ export function MessageAttachments({
   section = "all",
 }: {
   attachments: ChatAttachment[];
+  /** Compact quote-style thumbnail presentation for images sent from a whiteboard selection. */
+  compactQuote?: boolean | undefined;
   /** The message is an agent's: its images may open in its Task's board. */
   fromAgent?: boolean | undefined;
   /** Images the message shows as the before and after of one change, compared in place of two separate pictures. */
@@ -265,6 +268,7 @@ export function MessageAttachments({
     <div
       aria-label={messagesApi.chat_attachments_label()}
       className="comma-chat-attachments"
+      data-quote-compact={compactQuote ? "true" : undefined}
       onErrorCapture={handlePreviewImageError}
       ref={previewElementRef}
     >
@@ -324,6 +328,7 @@ export function MessageAttachments({
                   <MessageInlineVideo
                     active={imageGroupActivated}
                     beginAttempt={beginAttempt}
+                    fromAgent={fromAgent}
                     key={`video:${position}`}
                     mediaType={mediaType}
                     onUnavailable={handleVideoUnavailable}

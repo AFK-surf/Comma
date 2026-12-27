@@ -307,3 +307,15 @@ test "reply thread: its root is the picked message's as the conversation says it
   debug_assert(m.reply_thread_root("t1") == Some("gone"), "a root not held")
   debug_assert(m.dispatch(AppAction::SendTo("t1", "Three")) == [Effect::SendReply("t1", "Three", "m9")], "answers the message it was opened from")
 }
+
+test "ChooseSuggestionDirect emits SendDirect and clears suggestions without SendMessage" {
+  let m = fu_model()
+  let _ = m.dispatch(AppAction::SuggestionsLoaded("home", "r m1", [sug("a"), sug("b")]))
+  debug_assert(m.suggestions_of("home").length() == 2, "two suggestions loaded")
+  debug_assert(m.dispatch(AppAction::ChooseSuggestionDirect("home", "missing", "tray-chat-0")) == [], "unknown suggestion does nothing")
+  debug_assert(m.suggestions_of("home").length() == 2, "unknown suggestion leaves list intact")
+  let fx = m.dispatch(AppAction::ChooseSuggestionDirect("home", "a", "tray-chat-99"))
+  debug_assert(fx == [Effect::SendDirect("home", "P a", "tray-chat-99", "")], "emits only SendDirect")
+  debug_assert(m.suggestions_of("home").length() == 0, "suggestions cleared")
+  debug_assert(m.direct_send_state("tray-chat-99") == Some((0, "")), "direct send state tracked as pending")
+}

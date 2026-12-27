@@ -379,16 +379,21 @@ pub fn share_payload_of(words : String, picked : String) -> Option[SharePayload]
 /// paragraph apart, a list's items and a code block's lines a line apart.
 pub fn message_plain_words(msg_ : comma_app_state::Message) -> String {
   let out : Array[String] = []
-  for p in msg_.parts {
-    match p {
-      comma_app_state::Part::Said(w) => out.push(w)
-      comma_app_state::Part::Markdown(src) => {
-        let blocks : Array[String] = []
-        sh_plain_chat(comma_ui::parse_chat_markdown(src), blocks)
-        out.push(blocks.join("\n\n"))
+  for i, p in msg_.parts {
+    let src = match p {
+      comma_app_state::Part::Said(w) => { out.push(w); continue }
+      comma_app_state::Part::Markdown(w) => w
+      comma_app_state::Part::TaskMention(_, _, _) => {
+        if i > 0 && msg_.parts[i - 1] is comma_app_state::Part::TaskMention(_, _, _) { continue }
+        let (s, md) = task_sentence(msg_, i)
+        if !md { out.push(s); continue }
+        s
       }
-      _ => ()
+      _ => continue
     }
+    let blocks : Array[String] = []
+    sh_plain_chat(comma_ui::parse_chat_markdown(src), blocks)
+    out.push(blocks.join("\n\n"))
   }
   out.join("\n\n")
 }

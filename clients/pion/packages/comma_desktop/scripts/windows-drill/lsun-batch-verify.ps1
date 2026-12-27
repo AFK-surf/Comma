@@ -1,9 +1,9 @@
-# Everything that waits for a real Windows computer, tried on a person's own one in one go while they are away from it: at
+﻿# Everything that waits for a real Windows computer, tried on a person's own one in one go while they are away from it: at
 # most 15 minutes, and nothing of theirs changed. What came of it is one receipt.json, with a summary in Chinese beside it.
 #
 #   pwsh -File lsun-batch-verify.ps1
 #     -CandidatePackage <surf.comma.desktop-<v>-prod-full.nupkg> [-CandidateSha256 <64 hex>] [-CandidateVersion <v>] [-CandidateSha <commit>]
-#     -MainZip <Comma-windows-x86_64.zip> -MainZipSha256 <64 hex> -MainSha <commit>
+#     -MainZip <Comma-Staging-1103-x64-win.zip> -MainZipSha256 <64 hex> -MainSha <commit>
 #     [-Python <python.exe>] [-Stub <stub_api.py>] [-Synch <synch.exe>] [-Tester <name>] [-Machine <name>] [-LimitMinutes 15]
 #   ... -CheckKit      the inputs alone are read and checked: nothing is unpacked, started or changed
 #
@@ -24,6 +24,8 @@
 #   - Velopack's own log is in the person's known folder whatever the environment says: kept, and put back as it was.
 # The person's data folders, registry entries and shortcuts are read (names, sizes, times) before and after, and a change is
 # a failure. Where the person's Comma runs, part 1 is left out and that comparison is not made, and both are said.
+# E1 ignores only the shared HKCU\Software\Microsoft\Windows\CurrentVersion\Run container itself.
+# Changes to any Run value, subkey or Comma-owned key (even an empty one) still fail the comparison.
 # In the end every program this run started is ended: those in its folder or started by it, each by its process id.
 # A picture is of Comma's own window alone, never of the screen.
 # It ends within -LimitMinutes whatever goes wrong: every part, the last quit and the cleanup are given what is left and no
@@ -33,9 +35,9 @@
 # lsun-batch-verify-check.ps1.
 param(
   [string]$CandidatePackage = "",
-  [string]$CandidateSha256 = "508d5552171e45e5c51d99097afe41db503b877c7f9ead83b932c4318d5cc993",
-  [string]$CandidateVersion = "2.0.0-pion.6",
-  [string]$CandidateSha = "d4f97622e3",
+  [string]$CandidateSha256 = "c7e7d4f27d598fe802e58997ad26b43ad6ce35c87ea8320f21d6e6f4eb5c8ef3",
+  [string]$CandidateVersion = "2.0.0-pion.8",
+  [string]$CandidateSha = "3e580a84ad4d9dd39f08f724f80a816a5ad0b776",
   [string]$MainZip = "",
   [string]$MainZipSha256 = "",
   [string]$MainSha = "",
@@ -96,6 +98,39 @@ $Checklist = @(
 
 # A path's last name, Windows names none of some programs: "" of "".
 function Leaf-Of([string]$Path) { ($Path -split '[\\/]')[-1] }
+
+# Expand Windows 8.3 short paths (e.g. RUNNER~1) so Test-Inside matches long process and firewall paths.
+# Safe no-op fallback on non-Windows or if P/Invoke / GetLongPathNameW is unavailable.
+function Resolve-LongPath([string]$Path) {
+  if (-not $Path) { return $Path }
+  $full = try { [System.IO.Path]::GetFullPath($Path) } catch { $Path }
+  if (-not $IsWindows) { return $full }
+  try {
+    if (-not ("LsunLongPath" -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class LsunLongPath {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+  public static string Resolve(string path) {
+    if (string.IsNullOrEmpty(path)) return path;
+    uint needed = GetLongPathNameW(path, null, 0);
+    if (needed == 0) return path;
+    var buf = new StringBuilder((int)needed);
+    uint written = GetLongPathNameW(path, buf, needed);
+    if (written == 0 || written >= needed) return path;
+    return buf.ToString(0, (int)written);
+  }
+}
+'@
+    }
+    $long = [LsunLongPath]::Resolve($full)
+    if ($long) { return $long }
+  } catch { }
+  $full
+}
 
 # ---- what is asked of the computer (stand-ins in lsun-batch-verify-check.ps1) ----
 function Now() { [datetime]::UtcNow }
@@ -182,8 +217,11 @@ function Start-Info([string]$File, [string[]]$Arguments, [hashtable]$Env) {
   $psi
 }
 # The scripted API, listening: its port, 0 where it does not say one within 20 s.
-function Start-Stub([hashtable]$Env, [int]$WaitMs = 20000) {
-  $p = Start-Program (Start-Info $Python @("-I", "-u", $Stub) $Env)
+function Start-Stub([hashtable]$Env, [int]$WaitMs = 20000, [string[]]$StubArgs = @()) {
+  $info = Start-Info $Python (@("-I", "-B", "-u", $Stub) + $StubArgs) $Env
+  # winvm_stub.py exits on EOF if the parent disappears.
+  $info.RedirectStandardInput = $true
+  $p = Start-Program $info
   $null = $p.StandardError.ReadToEndAsync()
   $line = $p.StandardOutput.ReadLineAsync()
   if ($line.Wait($WaitMs) -and "$($line.Result)" -match '^PORT (\d+)$') { return [int]$Matches[1] }
@@ -227,11 +265,14 @@ public static class LsunShot {
   } finally { $g.Dispose(); $bmp.Dispose() }
   @{ file = "$Name.png"; flat = $colors.Count -lt 4 }
 }
-# A registry key of the person's whole, as lines `path|name=value`; none where it is not there.
+# The shared Run container can appear on a fresh desktop. Keep every value and subkey,
+# and the existence of each Comma key even when it is empty.
+$SharedRunKey = "Software\Microsoft\Windows\CurrentVersion\Run"
 function Registry-Lines([string]$Key) {
   if (-not (Test-Path -LiteralPath "HKCU:\$Key")) { return @() }
-  foreach ($k in @(Get-Item -LiteralPath "HKCU:\$Key") + @(Get-ChildItem -LiteralPath "HKCU:\$Key" -Recurse)) {
-    "$($k.Name)|"
+  $root = Get-Item -LiteralPath "HKCU:\$Key"
+  foreach ($k in @($root) + @(Get-ChildItem -LiteralPath "HKCU:\$Key" -Recurse)) {
+    if ($Key -ne $SharedRunKey -or $k.PSPath -ne $root.PSPath) { "$($k.Name)|" }
     foreach ($n in $k.GetValueNames()) { "$($k.Name)|$n=$(@($k.GetValue($n, $null, 'DoNotExpandEnvironmentNames')) -join ',')" }
   }
 }
@@ -266,10 +307,21 @@ function Own-Traces() {
   foreach ($k in @(Own-Keys)) { "registry: $k" }
   if (Test-Path -LiteralPath $FirewallRules) {
     $rules = Get-Item -LiteralPath $FirewallRules
+    $details = [System.Collections.Generic.List[string]]::new()
     @(foreach ($n in $rules.GetValueNames()) {
-        # (a rule of another program's that names no path one can read is passed over)
-        try { if ("$($rules.GetValue($n))" -match '\|App=([^|]+)\|' -and (Test-Inside ([Environment]::ExpandEnvironmentVariables($Matches[1])) $script:Work)) { "firewall rule: $(Leaf-Of $Matches[1])" } } catch { }
+        $raw = "$($rules.GetValue($n))"
+        if ($raw -notmatch '\|App=([^|]+)(\||$)') { continue }
+        $app = [Environment]::ExpandEnvironmentVariables($Matches[1].Trim('"'))
+        # Other applications' rules can contain paths Windows cannot parse.
+        try { if (-not (Test-Inside $app $script:Work)) { continue } } catch { continue }
+        $fields = @{}
+        foreach ($part in $raw -split '\|') {
+          if ($part -match '^(Name|Dir|Action)=(.*)$') { $fields[$Matches[1]] = $Matches[2] }
+        }
+        $details.Add("Rule=$n`tName=$($fields['Name'])`tDirection=$($fields['Dir'])`tAction=$($fields['Action'])`tApp=$app")
+        "firewall rule: $(Leaf-Of $app)"
       }) | Select-Object -Unique
+    if ($details.Count) { Keep-Text "firewall-traces.txt" (($details -join "`n") + "`n") }
   }
 }
 
@@ -289,7 +341,11 @@ function Add-Step([string]$Id, [string]$Group, [string]$Name, $Auto, [string[]]$
   Say "[$($status.ToUpperInvariant())] $Id $Name$(if ($Blocked) { "：$Blocked" })"
 }
 # (ok $null: not there to see)
-function Seen([string]$Check, $Ok, [string]$Detail = "") { [ordered]@{ check = $Check; ok = $Ok; detail = (Redact $Detail) } }
+function Seen([string]$Check, $Ok, [string]$Detail = "", [string]$Key = "") {
+  $item = [ordered]@{ check = $Check; ok = $Ok; detail = (Redact $Detail) }
+  if ($Key) { $item.key = $Key }
+  $item
+}
 function Left-Seconds() { [int]($script:Deadline - (Now)).TotalSeconds }
 
 # ---- the person's own things ----
@@ -299,7 +355,7 @@ function Real-Folders() {
     (Join-Path $local "Programs\Comma"), (Join-Path $roaming "@comma"), (Join-Path $roaming "@comma-staging"))
 }
 $RealKeys = @("Software\surf.comma.desktop", "Software\surf.comma.desktop.pion", "Software\Classes\comma", "Software\Classes\AppUserModelId\surf.comma.desktop",
-  "Software\Microsoft\Windows\CurrentVersion\Uninstall\surf.comma.desktop", "Software\Microsoft\Windows\CurrentVersion\Run")
+  "Software\Microsoft\Windows\CurrentVersion\Uninstall\surf.comma.desktop", $SharedRunKey)
 # Sizes and times of the files, the registry's lines and the shortcuts that are called Comma: nothing of theirs is opened.
 # Not read to the end within $Seconds: it throws, and $ReadLate is set.
 function Real-State([int]$Seconds) {
@@ -311,7 +367,12 @@ function Real-State([int]$Seconds) {
     if (-not (Test-Path -LiteralPath $d)) { continue }
     Get-ChildItem -LiteralPath $d -Recurse -File -Force -ErrorAction Stop | ForEach-Object { & $take $_ }
   }
-  foreach ($k in $RealKeys) { foreach ($l in @(Registry-Lines $k)) { $s["registry: $l"] = "" } }
+  foreach ($k in $RealKeys) {
+    foreach ($l in @(Registry-Lines $k)) {
+      # Hashtable keys ignore case. Preserve the Run command for case-sensitive argument changes.
+      $s["registry: $l"] = if ($k -eq $SharedRunKey) { $l } else { "" }
+    }
+  }
   foreach ($d in @((Known-Folder "Desktop"), (Known-Folder "Programs"))) {
     if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
     Get-ChildItem -LiteralPath $d -Recurse -File -Force -Filter "Comma*.lnk" -ErrorAction Stop | ForEach-Object { & $take $_ }
@@ -365,9 +426,9 @@ function Own-Env() {
     TEMP = (Join-Path $script:Work "Temp"); TMP = (Join-Path $script:Work "Temp"); INVAR_APP_ID = $script:RunId2; INVAR_DOWNLOADS_DIR = (Join-Path $script:Work "home")
   }
 }
-# An install of this run's own, of the package itself: its Update.exe, its program under a lower version for the apply to
-# replace, and Velopack's mark of an app nobody installed.
-function New-Install([string]$Package, [string]$Root) {
+# For an apply, seed a lower version and its Update.exe. For the hand check, extract only the verified application
+# folder: without Update.exe or sq.version, velo_find_install cannot start the packaged updater.
+function New-Install([string]$Package, [string]$Root, [string]$AppPrefix = "") {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $current = Join-Path $Root "current"
   $null = New-Item -ItemType Directory -Force -Path $current
@@ -376,19 +437,28 @@ function New-Install([string]$Package, [string]$Root) {
   try {
     foreach ($e in $zip.Entries) {
       $name = [uri]::UnescapeDataString($e.FullName) -replace '\\', '/'
-      $to = if ($name -cmatch '^lib/[^/]+/Squirrel\.exe$') { Join-Path $Root "Update.exe" }
+      $to = if ($AppPrefix) {
+          if (-not $name.StartsWith($AppPrefix, [StringComparison]::Ordinal) -or $name.EndsWith("/")) { continue }
+          $path = $name.Substring($AppPrefix.Length)
+          if ($path -match '^(Squirrel\.exe|sq\.version)$|_ExecutionStub\.exe$') { continue }
+          if ($path -match '(^|/)(\.{1,2}|)(/|$)|:') { throw "invalid application path: $name" }
+          Join-Path $current $path
+        }
+        elseif ($name -cmatch '^lib/[^/]+/Squirrel\.exe$') { Join-Path $Root "Update.exe" }
         elseif ($name -cmatch '^lib/[^/]+/(.+[^/])$' -and $name -cnotlike "*_ExecutionStub.exe") { Join-Path $current $Matches[1] }
         elseif ($name -clike "*.nuspec" -and $name -cnotlike "*/*") { Join-Path $current "sq.version" }
         else { continue }
       if (-not (Test-Inside $to $Root)) { throw "the package names a file outside its folder: $name" }
       $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to)
-      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $to, $true)
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $to, (-not $AppPrefix))
     }
   } finally { $zip.Dispose() }
+  if ($AppPrefix) { return }
   $q = Join-Path $current "sq.version"
   $spec = [xml][System.IO.File]::ReadAllText($q)
   $spec.package.metadata.version = "0.0.1"
-  $spec.Save($q)
+  # Save(path) adds a BOM when the nuspec declares utf-8. Keep sq.version readable as plain UTF-8.
+  [System.IO.File]::WriteAllText($q, $spec.OuterXml, [System.Text.UTF8Encoding]::new($false))
   if (-not (Test-Path -LiteralPath (Join-Path $Root "Update.exe") -PathType Leaf)) { throw "the package holds no Update.exe" }
 }
 # hand-verify.ps1's own lines of the steps named, as things seen.
@@ -413,7 +483,7 @@ function Quit-Last() {
 function Test-Candidate() {
   $blocked = ""; $said = ""; $first = @(); $final = @(); $receipt = ""
   $busy = @(Person-Procs)
-  if ($busy.Count) { $blocked = "本机的 Comma 正在运行（$((Own-Names $busy) -join ', ')），为不打扰它，候选版没有启动" }
+  if ($busy.Count) { $blocked = "本机的 Comma 或 Comma Staging 正在运行（$((Own-Names $busy) -join ', ')），为不打扰它，候选版没有启动" }
   elseif ((Left-Seconds) -lt 400) { $blocked = "剩余时间不足（$(Left-Seconds) 秒）" }
   if (-not $blocked) {
     $script:InstallRoot = Join-Path $script:Work "Local\surf.comma.desktop"
@@ -571,13 +641,20 @@ function Write-Receipt([string]$HandReceipt, $Ended, $Left, $Traces, [datetime]$
     hand_verify_receipt = $HandReceipt
     screenshots = @($script:Shots); ended_by_force = @($Ended); leftover_procs = @($Left); leftover_traces = @($Traces)
   }
+  if ($Machine -ceq "cloud_windows_vm") {
+    $r.env = $Machine
+    $r.hand_verify_receipt = $HandReceipt -creplace '^REAL_WINDOWS_RECEIPT=', 'CLOUD_WINDOWS_VM_RECEIPT='
+  }
   Keep-Text "receipt.json" ($r | ConvertTo-Json -Depth 8)
   $word = @{ pass = "通过"; partial = "部分通过"; fail = "未通过"; person = "要人点"; blocked = "没跑成" }
-  $lines = @("真 Windows 批量核验：$($word[$r.result])（$($r.os)，用时 $($r.seconds) 秒）",
+  $where = if ($Machine -ceq "cloud_windows_vm") { "云端 Windows VM 批跑彩排" } else { "真 Windows 批量核验" }
+  $lines = @("${where}：$($word[$r.result])（$($r.os)，用时 $($r.seconds) 秒）",
     "候选 $CandidateVersion（$CandidateSha）十步：全自动完成 $($r.steps_auto)，自动做了一部分 $($r.steps_partial)，其余要人点。", "主干构建 $MainSha：") +
     @($script:Steps | Where-Object { $_.group -cne "candidate" } | ForEach-Object { "  $($_.id) $($_.name)：$($word[$_.status])$(if ($_.blocked) { "（$($_.blocked)）" })" }) +
     @($script:Steps | ForEach-Object { $s = $_; $s.auto | Where-Object { $_.ok -eq $false } | ForEach-Object { "  ✗ $($s.id) $($_.check) $($_.detail)" } }) +
     @("残留进程：$(if (@($Left).Count) { @($Left) -join ', ' } else { '无' })；残留痕迹：$(if (@($Traces).Count) { @($Traces) -join ', ' } else { '无' })")
+  if ($Machine -ceq "cloud_windows_vm") { $lines += "Staging own $(Leaf-Of $MainZip) SHA-256 $($r.main_zip_sha256)" }
+  if ($Traces -like "firewall rule:*") { $lines += "防火墙规则明细（只读）：receipt/firewall-traces.txt" }
   Keep-Text "summary.txt" (($lines -join "`n") + "`n")
   $lines | ForEach-Object { Say $_ }
   $r.result
@@ -588,16 +665,17 @@ function Invoke-LsunBatch() {
   $from = Now
   Check-Inputs
   if ($CheckKit) { Say "kit ok: candidate $CandidateVersion, main $MainSha, python $(if ($Python) { 'found' } else { 'NOT found: the smoke test will not run' })"; return "kit" }
+  Say "第一段批量检查期间，请保持 Comma 和 Comma Staging 退出，包括托盘进程。"
   $script:Deadline = $from.AddMinutes($LimitMinutes).AddSeconds(-$CleanupReserveS)
   $stamp = $from.ToString("yyyyMMddTHHmmss", [cultureinfo]::InvariantCulture)
   $script:RunId2 = "surf.comma.lsunverify.$stamp"
-  $script:Work = Join-Path ([System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())) "comma-lsun-verify-$stamp"
+  $script:Work = Join-Path (Resolve-LongPath ([System.IO.Path]::GetTempPath())) "comma-lsun-verify-$stamp"
   if (Test-Path -LiteralPath $script:Work) { throw "$($script:Work) is there already" }
   foreach ($d in @("receipt", "Local", "Roaming", "home", "Temp")) { $null = New-Item -ItemType Directory -Force -Path (Join-Path $script:Work $d) }
   Start-Limit ([int]($from.AddMinutes($LimitMinutes).AddSeconds(-$LimitSlackS) - (Now)).TotalSeconds)
   $hand = ""; $ended = @(); $left = @(); $traces = @()
   $busy = @(Person-Procs).Count -gt 0
-  $unread = if ($busy) { "本机的 Comma 正在运行，它自己会写，没法比" } else { "" }
+  $unread = if ($busy) { "本机的 Comma 或 Comma Staging 正在运行，数据可能变化，无法比较" } else { "" }
   $before = if ($busy) { $null } else { try { Real-State $ReadBeforeS } catch { $unread = "没读全，没有比：$($_.Exception.Message)"; $null } }
   $veloFolder = Test-Path -LiteralPath (Join-Path (Known-Folder "LocalApplicationData") "velopack")
   $velo = if ($busy) { $null } else { Velopack-Kept }
@@ -617,11 +695,15 @@ function Invoke-LsunBatch() {
     $traces += @(try { Own-Traces } catch { "not read: $($_.Exception.Message)" })
     foreach ($d in @(Get-ChildItem -LiteralPath $script:Work -Force | Where-Object { $_.Name -cne "receipt" })) { try { Remove-Item -LiteralPath $d.FullName -Recurse -Force } catch { $traces += "folder: $($d.Name)" } }
     $check = "本机 Comma 的数据、注册表与快捷方式前后一致"
-    $same = if ($null -eq $before) { Seen $check $null $unread } else {
-      try { $diff = @(Listing-Changes $before (Real-State $ReadAfterS)); Seen $check ($diff.Count -eq 0) "$($before.Count) 项$(if ($diff.Count) { "，变了 $($diff.Count)：$(($diff | Select-Object -First 3) -join '；')" })" }
-      catch { Seen $check $(if ($script:ReadLate) { $null } else { $false }) $_.Exception.Message }
+    $same = if ($null -eq $before) { Seen $check $null $unread "state_diff" } else {
+      try { $diff = @(Listing-Changes $before (Real-State $ReadAfterS)); Seen $check ($diff.Count -eq 0) "$($before.Count) 项$(if ($diff.Count) { "，变了 $($diff.Count)：$(($diff | Select-Object -First 3) -join '；')" })" "state_diff" }
+      catch { Seen $check $(if ($script:ReadLate) { $null } else { $false }) $_.Exception.Message "state_diff" }
     }
-    Add-Step "E1" "environment" "不碰本机、不留东西" @($same, (Seen "没有残留进程与窗口" ($left.Count -eq 0) ($left -join ", ")), (Seen "没有残留文件与注册表项" ($traces.Count -eq 0) ($traces -join ", ")))
+    Add-Step "E1" "environment" "不碰本机、不留东西" @(
+      $same,
+      (Seen "没有残留进程与窗口" ($left.Count -eq 0) ($left -join ", ") "processes"),
+      (Seen "没有残留文件与注册表项" ($traces.Count -eq 0) ($traces -join ", ") "files_registry")
+    )
     $script:Result = Write-Receipt $hand $ended $left $traces $from
     Stop-Limit
     Say "receipt: $(Join-Path $script:Work "receipt")"

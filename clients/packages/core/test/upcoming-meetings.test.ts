@@ -139,4 +139,48 @@ describe("Upcoming calendar meetings", () => {
     expect(shown().error).toBe(true);
     expect(shown().meetings).toHaveLength(1);
   });
+
+  it("maps optional attendees (capped at 4) and defaults to empty array when omitted", async () => {
+    const t = setup();
+    t.api.on("GET", upcomingPath, {
+      calendar_connected: true,
+      meetings: [
+        {
+          id: "gcal-att",
+          title: "Design Review",
+          start_at: "2026-12-08T10:00:00Z",
+          end_at: "2026-12-08T10:30:00Z",
+          attendee_count: 6,
+          attendees: [
+            { name: "Alice", email: "alice@example.com" },
+            { name: "Bob", email: "bob@example.com" },
+            { email: "carol@example.com" },
+            { name: "Dave", email: "dave@example.com" },
+            { name: "Eve", email: "eve@example.com" },
+          ],
+          source_toolkit: "googlecalendar",
+        },
+        {
+          id: "gcal-legacy",
+          title: "Legacy Payload",
+          start_at: "2026-12-08T11:00:00Z",
+          end_at: "2026-12-08T11:30:00Z",
+          attendee_count: 2,
+          source_toolkit: "googlecalendar",
+        },
+      ],
+    });
+
+    const shown = t.watch<UpcomingMeetingsValue>({ topic: "upcomingMeetings" });
+    await t.time.pass(100);
+    expect(shown().meetings).toHaveLength(2);
+    expect(shown().meetings[0]!.attendeeCount).toBe(6);
+    expect(shown().meetings[0]!.attendees).toEqual([
+      { name: "Alice", email: "alice@example.com" },
+      { name: "Bob", email: "bob@example.com" },
+      { email: "carol@example.com" },
+      { name: "Dave", email: "dave@example.com" },
+    ]);
+    expect(shown().meetings[1]!.attendees).toEqual([]);
+  });
 });

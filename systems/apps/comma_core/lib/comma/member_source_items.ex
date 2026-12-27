@@ -2149,7 +2149,7 @@ defmodule Comma.MemberSourceItems do
       %{} = facts ->
         Map.drop(
           facts,
-          ~w(attendeeCount attendeesSummary meetingUrl meetingPlatform organizerSelf)
+          ~w(attendeeCount attendeesSummary attendees meetingUrl meetingPlatform organizerSelf)
         )
 
       other ->
@@ -2257,7 +2257,7 @@ defmodule Comma.MemberSourceItems do
     modifiedTime start end channelName status isCancelled responseStatus
     identifier number dueDate priority groupDm attendeeCount allDay isAllDay
   )
-  @droppable_fact_keys ~w(userNames channelNames botUserIds attendeesSummary)
+  @droppable_fact_keys ~w(userNames channelNames botUserIds attendees attendeesSummary)
 
   # Truncate context per-field so structured metadata (`scope`, `attachments`,
   # `status`, `truncated`) never collapses into a sliced JSON blob.

@@ -86,6 +86,23 @@ it("preserves the installed menu while route commands and focus change", () => {
   expect(host.setMenu).toHaveBeenCalledTimes(2);
 });
 
+it("offers the left sidebar only while the shell publishes it", () => {
+  installApplicationMenu({
+    isMainFocused: () => true,
+    dispatch: vi.fn(),
+    openMain: vi.fn(),
+  });
+  const leftSidebar = () =>
+    host.setMenu.mock.lastCall![0].getMenuItemById("toggle-page-sidebar");
+  applicationMenuProvider.update({ locale: "en", items: [] });
+  expect(leftSidebar().visible).toBe(false);
+  applicationMenuProvider.update({
+    locale: "en",
+    items: [{ id: "toggle-page-sidebar", enabled: true, checked: true }],
+  });
+  expect(leftSidebar()).toMatchObject({ visible: true, enabled: true, checked: true });
+});
+
 const settingsPresentation = (accelerator: string) => ({
   locale: "en" as const,
   items: [{ id: "go-settings" as const, enabled: true, accelerator }],

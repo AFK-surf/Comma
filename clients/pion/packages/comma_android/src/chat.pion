@@ -98,12 +98,27 @@ fn turn_row(r : view::View, phone : Phone, turn : () -> Option[Turn], named : Bo
     }
   }
   let parts = fn() { match turn() { Some(t) => keyed_parts(t.message.parts); None => [] } }
+  let existing_apps = fn() {
+    let out : Array[String] = []
+    match turn() {
+      Some(t) => {
+        for p in t.message.parts {
+          match p {
+            comma_app_state::Part::Card(comma_app_state::Card::MiniApp(a)) => out.push(a.app_id)
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    out
+  }
   r.each(parts, fn(p : (String, comma_app_state::Part)) -> String { p.0 }, fn(pv : view::View, p : signals::Signal[(String, comma_app_state::Part)]) -> Unit {
     let part = fn() { p.get().1 }
     if mine {
       my_part(pv, phone, part)
     } else {
-      their_part(pv, phone, part)
+      their_part(pv, phone, part, existing_apps~)
     }
   }, at_once=true)
 }
@@ -176,7 +191,7 @@ fn task_title(phone : Phone, id : String) -> String {
 }
 
 ///| What an agent said: plain words on the canvas, its cards and the tasks it names standing between them.
-fn their_part(v : view::View, phone : Phone, part : () -> comma_app_state::Part) -> Unit {
+fn their_part(v : view::View, phone : Phone, part : () -> comma_app_state::Part, existing_apps~ : () -> Array[String] = fn() { [] }) -> Unit {
   let m = phone.model
   match signals::untracked(part) {
     comma_app_state::Part::Markdown(_) => {
@@ -210,7 +225,7 @@ fn their_part(v : view::View, phone : Phone, part : () -> comma_app_state::Part)
         }
       }
     }
-    comma_app_state::Part::TaskCard(id) => task_link(v, phone, id)
+    comma_app_state::Part::TaskCard(id) => task_link(v, phone, id, existing_apps~)
     comma_app_state::Part::Card(_) => {
       v.switch_by(fn() { match part() { comma_app_state::Part::Card(c) => Some(c); _ => None } }, fn(cv : view::View, c : Option[comma_app_state::Card]) -> Unit {
         match c {
@@ -231,7 +246,7 @@ fn their_part(v : view::View, phone : Phone, part : () -> comma_app_state::Part)
 }
 
 ///| A task named in a chat, as its row, opening its page.
-fn task_link(v : view::View, phone : Phone, id : String) -> Unit {
+fn task_link(v : view::View, phone : Phone, id : String, existing_apps~ : () -> Array[String] = fn() { [] }) -> Unit {
   let m = phone.model
   let kept : signals::Signal[Option[comma_app_state::TaskItem]] = signals::signal(None)
   v.reacts(fn() { comma_app_state::find_task(m.tasks.get(), id) }, fn(t : Option[comma_app_state::TaskItem]) { if t != None { kept.set(t) } })
@@ -241,6 +256,34 @@ fn task_link(v : view::View, phone : Phone, id : String) -> Unit {
       let _ = mobile_ui::WellGroup(p, label=fn() { comma_app::msg("chat_task") }, children=fn(w) {
         let _ = TaskRow(w, task=fn() { kept.get().unwrap_or(first) }, on_press=fn() { phone.open_task(id) })
       })
+    })
+    c.switch_by(fn() { (comma_app_state::task_mini_app(m.more.task_mini_apps.get(), id), kept.get().unwrap_or(first).state, existing_apps()) }, fn(ma_slot : view::View, state : (Option[comma_app_state::TaskMiniApp], comma_app_state::TaskState, Array[String])) {
+      let (ma_opt, task_state, seen) = state
+      match ma_opt {
+        Some(ma) if !seen.contains(ma.app_id) =>
+          if ma.latest_version > 0L {
+            let cg = if ma.is_collab { ma.group_id } else { "" }
+            let ct = if ma.is_collab { id } else { "" }
+            let _ = mobile_ui::PageInset(ma_slot, side=mobile_ui::InsetSide::Flush, above=mobile_tokens::sp_4, below=mobile_tokens::sp_4, children=fn(p : view::View) -> Unit {
+              mini_app_card(p, m, comma_app_state::MiniAppCard::{
+                id: "mini-app-task:" + id + ":" + ma.app_id + ":" + ma.latest_version.to_string(),
+                app_id: ma.app_id,
+                version: ma.latest_version,
+                name: ma.name,
+                summary: "",
+                conversation_id: id,
+                group_id: ma.group_id,
+                review_version: ma.review_version,
+                collab_group: cg,
+                collab_task: ct,
+                gone: "",
+              })
+            })
+          } else if task_state == comma_app_state::TaskState::InProgress {
+            mini_app_building_card(ma_slot, ma.name, fn() { phone.open_task(id) }, status=fn() { comma_app::task_step_of(m, id) })
+          }
+        _ => ()
+      }
     })
   }, at_once=true)
 }

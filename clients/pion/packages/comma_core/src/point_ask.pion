@@ -116,6 +116,7 @@ pub fn PointTurn::answer(self : PointTurn, rows : Array[ChatRow], session : Arra
   let id = self.current_turn_msg_id
   if id == "" { return PointAnswer::Waiting }
   let mut saw_unknown = false
+  let mut saw_mixed = false
   let mut draft : Option[comma_protocol::AssistantDraft] = None
   for row in rows {
     match row {
@@ -123,7 +124,9 @@ pub fn PointTurn::answer(self : PointTurn, rows : Array[ChatRow], session : Arra
         let ids = m.source_message_ids()
         if ids.length() == 0 { saw_unknown = true; continue }
         if !ids.contains(id) { continue }
-        for src in ids { if !session.contains(src) { return PointAnswer::Mixed } }
+        let mut is_mixed = false
+        for src in ids { if !session.contains(src) { is_mixed = true; break } }
+        if is_mixed { saw_mixed = true; continue }
         return PointAnswer::Answer(m.message_id, m.visible_text())
       }
       ChatRow::Draft(d) if d.source_message_ids.contains(id) && draft.is_none() => {
@@ -132,6 +135,7 @@ pub fn PointTurn::answer(self : PointTurn, rows : Array[ChatRow], session : Arra
       _ => ()
     }
   }
+  if saw_mixed { return PointAnswer::Mixed }
   if saw_unknown { return PointAnswer::Unknown }
   let act = match activity {
     Some(a) if a.source_message_ids.contains(id) => Some(a)

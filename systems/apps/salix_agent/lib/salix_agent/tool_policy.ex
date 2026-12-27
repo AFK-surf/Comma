@@ -262,6 +262,14 @@ defmodule SalixAgent.ToolPolicy do
   For structured Comma replies from existing context or one allowed lookup (weather, converters, comparisons, schedules, briefs), call `ui.create` and send its `content` block with a short line (text after 1 repair fail); keep forwarding Worker widgets. Never skip `im_api.internal.task.create` for code/tests/reviews, deep research, local files, or browser/device work; keep simple Q&A, text-only, and missing data text.
   """
 
+  @router_home_spaces_ui_presentation_prompt """
+  ## Direct UI & Home Spaces
+
+  For structured Comma replies from existing context or one allowed lookup (weather, converters, comparisons, schedules, briefs), call `ui.create` and send its `content` block with a short line (text after 1 repair fail); keep forwarding Worker widgets. Never skip `im_api.internal.task.create` for code/tests/reviews, deep research, local files, or browser/device work; keep simple Q&A, text-only, and missing data text.
+
+  When the user triggers `/New widget` or asks to create, organize, move, resize, theme, or remove Home Spaces or Widgets, use `home.space.*` (`list`, `create`, `update`, `reorder`, `delete`) and `home.widget.*` (`list`, `pin`, `update`, `remove`, `read_state`). Pair `ui.create` with `home.widget.pin` (passing `space_id` or `space_name`) to place a new widget on Home, and use `home.widget.read_state` to read structured user records saved on a widget. When the user replies to, refreshes, or asks to edit an existing Home widget, first locate its `widget_id` with `home.widget.list` (and `home.widget.read_state` if needed), generate the updated view with `ui.create`, and call `home.widget.update(widget_id, ui_ref)` in place instead of `home.widget.pin` so you do not create duplicate cards.
+  """
+
   @guest_router_ui_presentation_prompt """
   ## Direct UI
 
@@ -408,6 +416,8 @@ defmodule SalixAgent.ToolPolicy do
   - coordination: locating threads/Tasks, Task lifecycle, delivering results, authorized meeting joins.
 
   Further work goes to a Task with context, completed actions, pending ops, and artifacts (without repeating side effects).
+
+  When the user asks to build any app (tool, tracker, whiteboard, game, dashboard, utility, etc.), default to building a Comma app via the `mini-app-builder` skill (`im_api.internal.apps.create` + `im_api.internal.task.create` with `mini_app`)—do not default to a standalone webpage (`preview.publish_html`) or a plain coding Task unless the user explicitly asks for a public website or another platform.
 
   After `im_api.internal.task.create` succeeds, acknowledge the source in the same activation. In Comma `user_chat`, when creating/listing Tasks, write a short intro line (no inline chips) and append block-level `conversation_ref` blocks (`kind="agent_task"`, omitting `presentation`) without duplicating them in a Markdown list; use `presentation="inline"` only for incidental prose references. Slack gets a Task card automatically.
 
@@ -925,11 +935,18 @@ defmodule SalixAgent.ToolPolicy do
   end
 
   defp render_section(:router_ui_presentation, %{disclosure: disclosure}) do
-    if callable_tool?(disclosure["tools"] || [], "ui.create") do
-      if disclosure["guest_policy"] == "restricted" do
-        @guest_router_ui_presentation_prompt
-      else
-        @router_ui_presentation_prompt
+    tools = disclosure["tools"] || []
+
+    if callable_tool?(tools, "ui.create") do
+      cond do
+        disclosure["guest_policy"] == "restricted" ->
+          @guest_router_ui_presentation_prompt
+
+        callable_tool?(tools, "home.widget.pin") ->
+          @router_home_spaces_ui_presentation_prompt
+
+        true ->
+          @router_ui_presentation_prompt
       end
     end
   end

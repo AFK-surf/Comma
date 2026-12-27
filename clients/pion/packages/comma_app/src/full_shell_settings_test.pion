@@ -598,16 +598,17 @@ test "comma_ui review fixes: the picker's filter trimmed in any case, the lightb
   t.dispose()
 }
 
-test "Home's folds state updates in the same frame the right sidebar opens and closes (#6407)" {
+test "Home: the Chat Sidebar opening over a window too narrow for three leaves the chat alone in the same frame, and closing gives the sidebar back (#6407)" {
   let m = comma_app_state::AppModel::new(w=1100.0, tasks=[])
   let t = fs_page(m, w=1100.0)
-  debug_assert(!m.folds.get().greet, "not auto-folded at 1100")
+  let greets = fn() { t.query(view::Role::Group, label=msg("home_greet_panel")) is Some(_) }
+  debug_assert(greets(), "beside the chat at 1100")
   m.act(comma_app_state::AppAction::ToggleRightSidebar)
   t.run_for(16.0)
-  debug_assert(m.folds.get().greet, "auto-fold flag set at once")
+  debug_assert(!greets(), "gone at once")
   m.act(comma_app_state::AppAction::ToggleRightSidebar)
   t.run_for(16.0)
-  debug_assert(!m.folds.get().greet, "auto-fold flag cleared at once")
+  debug_assert(greets(), "back at once")
   t.dispose()
 }
 

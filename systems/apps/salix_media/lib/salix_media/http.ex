@@ -91,53 +91,149 @@ defmodule SalixMedia.HTTP do
     end
   end
 
+  @doc """
+  POST `parts` as RFC 2046 `multipart/form-data` to a path or absolute URL.
+
+  Each part is either a text field `{name, value}` or a binary file field
+  `{name, filename, content_type, bytes}`. Returns `{:ok, decoded_body}` on
+  2xx, `{:error, {:http, status, body}}` on other statuses, and
+  `{:error, {:transport, reason}}` on transport failure.
+  """
+  @spec post_multipart(
+          String.t(),
+          [{String.t(), String.t()} | {String.t(), String.t(), String.t(), binary()}],
+          keyword()
+        ) :: {:ok, map()} | {:error, term()}
+  def post_multipart(path, parts, opts \\ []) when is_list(parts) do
+    provider = Keyword.get(opts, :provider) || provider_config(opts[:config] || [])
+    {boundary, payload} = build_multipart_body(parts)
+
+    with {:ok, url} <- request_url(path, provider) do
+      headers =
+        [{"content-type", "multipart/form-data; boundary=" <> boundary}] ++
+          auth_headers(provider, Keyword.get(opts, :auth, :bearer)) ++ extra_headers(provider)
+
+      send_post_http(path, url, headers, [body: payload], opts)
+    end
+  end
+
   defp post_http(path, body, opts) do
     provider = Keyword.get(opts, :provider) || provider_config(opts[:config] || [])
-    max_bytes = opts[:max_response_bytes]
-    redact? = opts[:redact_logs] == true or is_integer(max_bytes)
 
     with {:ok, url} <- request_url(path, provider) do
       headers =
         [{"content-type", "application/json"}] ++
           auth_headers(provider, Keyword.get(opts, :auth, :bearer)) ++ extra_headers(provider)
 
-      req_opts = [
-        json: body,
-        headers: headers,
-        receive_timeout: opts[:receive_timeout] || 120_000,
-        retry: Keyword.get(opts, :retry, :transient),
-        redirect: Keyword.get(opts, :redirect, true)
-      ]
-
-      req_opts =
-        if is_integer(max_bytes),
-          do: Keyword.merge(req_opts, decode_body: false, into: bounded_into(max_bytes)),
-          else: req_opts
-
-      case Req.post(url, req_opts) do
-        {:ok, %{status: status} = resp} when status in 200..299 ->
-          cond do
-            is_integer(max_bytes) and Req.Response.get_private(resp, :bounded_overflow, false) ->
-              {:error, :response_too_large}
-
-            is_integer(max_bytes) ->
-              Jason.decode(Req.Response.get_private(resp, :bounded_body, ""))
-
-            true ->
-              {:ok, resp.body}
-          end
-
-        {:ok, %{status: status, body: resp}} ->
-          unless redact?, do: Logger.error("salix_media #{path} #{status}: #{inspect(resp)}")
-          {:error, {:http, status, if(redact?, do: :redacted, else: resp)}}
-
-        {:error, reason} ->
-          unless redact?,
-            do: Logger.error("salix_media #{path} transport error: #{inspect(reason)}")
-
-          {:error, {:transport, reason}}
-      end
+      send_post_http(path, url, headers, [json: body], opts)
     end
+  end
+
+  defp send_post_http(path, url, headers, body_opt, opts) do
+    max_bytes = opts[:max_response_bytes]
+    redact? = opts[:redact_logs] == true or is_integer(max_bytes)
+
+    req_opts =
+      body_opt ++
+        [
+          headers: headers,
+          receive_timeout: opts[:receive_timeout] || 120_000,
+          retry: Keyword.get(opts, :retry, :transient),
+          redirect: Keyword.get(opts, :redirect, true)
+        ]
+
+    req_opts =
+      if is_integer(max_bytes),
+        do: Keyword.merge(req_opts, decode_body: false, into: bounded_into(max_bytes)),
+        else: req_opts
+
+    case Req.post(url, req_opts) do
+      {:ok, %{status: status} = resp} when status in 200..299 ->
+        cond do
+          is_integer(max_bytes) and Req.Response.get_private(resp, :bounded_overflow, false) ->
+            {:error, :response_too_large}
+
+          is_integer(max_bytes) ->
+            Jason.decode(Req.Response.get_private(resp, :bounded_body, ""))
+
+          true ->
+            {:ok, resp.body}
+        end
+
+      {:ok, %{status: status, body: resp}} ->
+        unless redact?, do: Logger.error("salix_media #{path} #{status}: #{inspect(resp)}")
+        {:error, {:http, status, if(redact?, do: :redacted, else: resp)}}
+
+      {:error, reason} ->
+        unless redact?,
+          do: Logger.error("salix_media #{path} transport error: #{inspect(reason)}")
+
+        {:error, {:transport, reason}}
+    end
+  end
+
+  @multipart_boundary_base "----SalixMediaMultipartBoundary7MA4YWxkTrZu0gW"
+
+  defp build_multipart_body(parts) do
+    boundary = pick_multipart_boundary(parts, @multipart_boundary_base, 0)
+
+    chunks =
+      Enum.map(parts, fn
+        {name, filename, content_type, bytes} ->
+          [
+            "--",
+            boundary,
+            "\r\nContent-Disposition: form-data; name=\"",
+            sanitize_header_param(name),
+            "\"; filename=\"",
+            sanitize_header_param(filename),
+            "\"\r\nContent-Type: ",
+            sanitize_header_value(content_type),
+            "\r\n\r\n",
+            bytes,
+            "\r\n"
+          ]
+
+        {name, value} ->
+          [
+            "--",
+            boundary,
+            "\r\nContent-Disposition: form-data; name=\"",
+            sanitize_header_param(name),
+            "\"\r\n\r\n",
+            to_string(value),
+            "\r\n"
+          ]
+      end)
+
+    {boundary, IO.iodata_to_binary([chunks, "--", boundary, "--\r\n"])}
+  end
+
+  defp pick_multipart_boundary(parts, candidate, attempt) do
+    collision? =
+      Enum.any?(parts, fn
+        {_name, _filename, _ct, bytes} when is_binary(bytes) -> String.contains?(bytes, candidate)
+        {_name, value} -> String.contains?(to_string(value), candidate)
+      end)
+
+    if collision? do
+      next = @multipart_boundary_base <> "_" <> Integer.to_string(attempt + 1)
+      pick_multipart_boundary(parts, next, attempt + 1)
+    else
+      candidate
+    end
+  end
+
+  defp sanitize_header_param(value) do
+    value
+    |> to_string()
+    |> String.replace(~r/[\r\n"]+/, "_")
+  end
+
+  defp sanitize_header_value(value) do
+    value
+    |> to_string()
+    |> String.replace(~r/[\r\n]+/, "")
   end
 
   defp bounded_into(max_bytes) do

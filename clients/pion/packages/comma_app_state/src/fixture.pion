@@ -51,7 +51,8 @@ pub enum Part {
   AttachedText(String, String)
   // An agent's Markdown (bubbles of its blocks).
   Markdown(String)
-  // A line of words with a task chip in it: the words before it, the task's id, the words after it.
+  // Consecutive mentions form one bubble. Each carries the words up to its chip and the Task id (empty for
+  // an unavailable inline reference). Only the last carries the trailing words.
   TaskMention(String, String, String)
   // A task's card.
   TaskCard(String)
@@ -67,9 +68,8 @@ pub enum Part {
   // Raw body retained for whole-message Copy (matching Electron `display.body`), never rendered as it is: the bubble
   // draws the mentions it names (comma_app user_mentions.pion).
   CopyBody(String)
-  // An agent's words, piece by piece (true: an element's own plain text, no Markdown), where an element that shows as text stands among them (a device setup
-  // offer's name): what Copy and a reply's excerpt take, never rendered. The Markdown before it draws the same words; the
-  // first value is that Markdown without the elements, what a forward takes (forwardMessage.ts `message.text`).
+  // An agent's Markdown interleaved with plain labels (true) for inline Tasks and setup offers.
+  // Copy and reply take the pieces. Forward takes the first value, text without elements.
   Pieces(String, Array[(String, Bool)])
 }
 
@@ -762,6 +762,29 @@ pub fn task_meta(metas : Array[TaskMeta], id : String) -> Option[TaskMeta] {
   for x in metas {
     if x.id == id {
       return Some(x)
+    }
+  }
+  None
+}
+
+///|
+/// The Comma Mini App a build Task creates or updates (`latest_version == 0L` while still building).
+#derive(Eq)
+pub struct TaskMiniApp {
+  app_id : String
+  name : String
+  latest_version : Int64
+  group_id : String
+  is_collab : Bool
+  review_version : Int64
+}
+
+///|
+/// The Comma Mini App a Task builds, of `pairs` `(task_id, mini_app)`.
+pub fn task_mini_app(pairs : Array[(String, TaskMiniApp)], id : String) -> Option[TaskMiniApp] {
+  for x in pairs {
+    if x.0 == id {
+      return Some(x.1)
     }
   }
   None

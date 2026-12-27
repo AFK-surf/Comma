@@ -226,7 +226,9 @@ config :comma_core,
   # unless `comma.proactivity_enabled` or `comma.proactivity_user_ids` turns
   # it on.
   proactivity_enabled: false,
-  proactivity_user_ids: []
+  proactivity_user_ids: [],
+  home_spaces_enabled: false,
+  home_spaces_user_ids: []
 
 config :comma_core, Comma.Repo,
   username: "postgres",

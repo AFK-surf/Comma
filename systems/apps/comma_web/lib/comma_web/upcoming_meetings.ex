@@ -16,6 +16,9 @@ defmodule CommaWeb.UpcomingMeetings do
 
   @calendar_toolkits ~w(googlecalendar outlook)
   @max_meetings 20
+  @max_attendees 4
+  @max_attendee_name_chars 120
+  @max_attendee_email_chars 254
   @max_source_items 80
   @default_horizon_ms 24 * 60 * 60 * 1_000
   @max_meeting_duration_ms 12 * 60 * 60 * 1_000
@@ -47,7 +50,9 @@ defmodule CommaWeb.UpcomingMeetings do
             )
 
           calendar_connected = calendar_connected?(workspace["id"], user["id"], calendar_items)
-          meetings = project_meetings(calendar_items, now_ms, horizon_ms, limit)
+
+          meetings =
+            project_meetings(calendar_items, now_ms, horizon_ms, limit, self_email: user["email"])
 
           {:ok,
            %{
@@ -66,13 +71,26 @@ defmodule CommaWeb.UpcomingMeetings do
   Pure projection over `MemberSourceItem` structs or plain event maps, useful
   for deterministic testing.
   """
-  @spec project_meetings([MemberSourceItem.t() | map()], integer(), pos_integer(), pos_integer()) ::
-          [map()]
-  def project_meetings(items, now_ms, horizon_ms \\ @default_horizon_ms, limit \\ @max_meetings)
+  @spec project_meetings(
+          [MemberSourceItem.t() | map()],
+          integer(),
+          pos_integer(),
+          pos_integer(),
+          keyword()
+        ) :: [map()]
+  def project_meetings(
+        items,
+        now_ms,
+        horizon_ms \\ @default_horizon_ms,
+        limit \\ @max_meetings,
+        opts \\ []
+      )
       when is_list(items) and is_integer(now_ms) do
+    self_email = normalize_self_email(Keyword.get(opts, :self_email))
+
     items
     |> Enum.flat_map(fn item ->
-      case build_meeting(item, now_ms, horizon_ms) do
+      case build_meeting(item, now_ms, horizon_ms, self_email) do
         {:ok, meeting} -> [meeting]
         :ignore -> []
       end
@@ -115,7 +133,8 @@ defmodule CommaWeb.UpcomingMeetings do
            context: ctx
          },
          now_ms,
-         horizon_ms
+         horizon_ms,
+         self_email
        )
        when is_map(facts) do
     build_from_map(
@@ -126,19 +145,30 @@ defmodule CommaWeb.UpcomingMeetings do
       facts,
       if(is_map(ctx), do: ctx, else: %{}),
       now_ms,
-      horizon_ms
+      horizon_ms,
+      self_email
     )
   end
 
-  defp build_meeting(%{"toolkit" => toolkit} = event, now_ms, horizon_ms) do
+  defp build_meeting(%{"toolkit" => toolkit} = event, now_ms, horizon_ms, self_email) do
     ctx = if is_map(event["context"]), do: event["context"], else: %{}
     key = event["id"] || event["item_key"] || ""
-    build_from_map(toolkit, key, nil, nil, event, ctx, now_ms, horizon_ms)
+    build_from_map(toolkit, key, nil, nil, event, ctx, now_ms, horizon_ms, self_email)
   end
 
-  defp build_meeting(_other, _now_ms, _horizon_ms), do: :ignore
+  defp build_meeting(_other, _now_ms, _horizon_ms, _self_email), do: :ignore
 
-  defp build_from_map(toolkit, key, item_title, item_url, facts, ctx, now_ms, horizon_ms) do
+  defp build_from_map(
+         toolkit,
+         key,
+         item_title,
+         item_url,
+         facts,
+         ctx,
+         now_ms,
+         horizon_ms,
+         self_email
+       ) do
     status = facts["status"] || ctx["status"]
     cancelled? = status == "cancelled" or facts["isCancelled"] == true
     declined? = facts["responseStatus"] == "declined"
@@ -160,6 +190,7 @@ defmodule CommaWeb.UpcomingMeetings do
       html_link = first_non_empty([item_url, facts["htmlLink"], facts["webUrl"], facts["url"]])
       meet_code = extract_meet_code(platform, meeting_url)
       id = first_non_empty([facts["id"], key]) || "#{toolkit}:#{start_ms}"
+      attendees = parse_attendees(facts, ctx, self_email)
 
       {:ok,
        %{
@@ -169,6 +200,7 @@ defmodule CommaWeb.UpcomingMeetings do
          "end_at" => DateTime.from_unix!(end_ms, :millisecond) |> DateTime.to_iso8601(),
          "start_ms" => start_ms,
          "attendee_count" => attendee_count,
+         "attendees" => attendees,
          "meeting_url" => meeting_url,
          "meeting_platform" => platform,
          "meet_code" => meet_code,
@@ -200,6 +232,114 @@ defmodule CommaWeb.UpcomingMeetings do
         0
     end
   end
+
+  defp parse_attendees(facts, ctx, self_email) do
+    raw =
+      cond do
+        is_list(facts["attendees"]) and facts["attendees"] != [] ->
+          Enum.flat_map(facts["attendees"], &normalize_attendee_map(&1, self_email))
+
+        is_list(ctx["attendees"]) and ctx["attendees"] != [] ->
+          Enum.flat_map(ctx["attendees"], &normalize_attendee_map(&1, self_email))
+
+        is_binary(facts["attendeesSummary"]) and String.trim(facts["attendeesSummary"]) != "" ->
+          parse_attendees_summary(facts["attendeesSummary"], self_email)
+
+        is_binary(ctx["attendeesSummary"]) and String.trim(ctx["attendeesSummary"]) != "" ->
+          parse_attendees_summary(ctx["attendeesSummary"], self_email)
+
+        true ->
+          []
+      end
+
+    raw
+    |> Enum.uniq_by(fn entry ->
+      String.downcase(entry["email"] || entry["name"] || "")
+    end)
+    |> Enum.take(@max_attendees)
+  end
+
+  defp normalize_attendee_map(attendee, self_email) when is_map(attendee) do
+    cond do
+      attendee["self"] == true ->
+        []
+
+      attendee["resource"] == true ->
+        []
+
+      attendee["type"] == "resource" ->
+        []
+
+      attendee["responseStatus"] == "declined" ->
+        []
+
+      get_in(attendee, ["status", "response"]) == "declined" ->
+        []
+
+      true ->
+        raw_name =
+          attendee["name"] || attendee["displayName"] || get_in(attendee, ["emailAddress", "name"])
+
+        raw_email =
+          attendee["email"] || get_in(attendee, ["emailAddress", "address"])
+
+        build_attendee_entry(raw_name, raw_email, self_email)
+    end
+  end
+
+  defp normalize_attendee_map(_, _self_email), do: []
+
+  @attendee_summary_re ~r/(?:^|,\s*)(?:([^<>@]+?)\s*<([^<>\s@]+@[^<>\s@]+)>|<([^<>\s@]+@[^<>\s@]+)>|([^\s,<>@]+@[^\s,<>@]+\.[^\s,<>@]+)(?=,|\s*$))/
+
+  defp parse_attendees_summary(summary, self_email) when is_binary(summary) do
+    @attendee_summary_re
+    |> Regex.scan(summary)
+    |> Enum.flat_map(fn
+      [_, name_part, email_part] ->
+        build_attendee_entry(name_part, email_part, self_email)
+
+      [_, "", "", email_part] ->
+        build_attendee_entry(nil, email_part, self_email)
+
+      [_, "", "", "", email_part] ->
+        build_attendee_entry(nil, email_part, self_email)
+
+      _ ->
+        []
+    end)
+  end
+
+  defp build_attendee_entry(raw_name, raw_email, self_email) do
+    name = sanitize_attendee_text(raw_name, @max_attendee_name_chars)
+    email = sanitize_attendee_text(raw_email, @max_attendee_email_chars)
+
+    if is_binary(self_email) and email != "" and String.downcase(email) == self_email do
+      []
+    else
+      entry =
+        %{}
+        |> then(&if(name != "", do: Map.put(&1, "name", name), else: &1))
+        |> then(&if(email != "", do: Map.put(&1, "email", email), else: &1))
+
+      if entry == %{}, do: [], else: [entry]
+    end
+  end
+
+  defp normalize_self_email(email) when is_binary(email) do
+    trimmed = email |> String.trim() |> String.downcase()
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp normalize_self_email(_), do: nil
+
+  defp sanitize_attendee_text(value, max_len) when is_binary(value) do
+    value
+    |> String.replace(~r/[\x00-\x1F\x7F]+/u, " ")
+    |> String.trim()
+    |> String.slice(0, max_len)
+  end
+
+  defp sanitize_attendee_text(_, _), do: ""
 
   defp resolve_meeting_link(facts, ctx) do
     case OccurrenceQualification.canonical_meeting_url(facts["meetingUrl"]) do

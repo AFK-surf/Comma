@@ -1,9 +1,13 @@
-/* iMessage's sent-bubble green, one value for each theme. */
-:root {
+/* iMessage's sent-bubble green and another Comma app's disc, one value for
+   each theme: a region takes the nearest one's, whatever holds it. */
+:root,
+[data-theme-scope="Light mode"] {
+  --comma-chat-client-disc: var(--color-fg-quaternary);
   --comma-chat-imessage-bubble: #4bde70;
 }
 
 [data-theme="Dark mode"] {
+  --comma-chat-client-disc: var(--color-fg-senary);
   --comma-chat-imessage-bubble: #30d65b;
 }
 
@@ -30,12 +34,6 @@
   box-sizing: border-box;
   padding: 3px;
   border-radius: 50%;
-  background: var(--color-fg-quaternary);
+  background: var(--comma-chat-client-disc);
   color: var(--color-fg-white);
-}
-
-[data-theme="Dark mode"]
-  .comma-chat-platform-badge[data-client-source]
-  .comma-chat-platform-badge-icon {
-  background: var(--color-fg-senary);
 }

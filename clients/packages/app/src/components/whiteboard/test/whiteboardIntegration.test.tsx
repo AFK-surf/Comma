@@ -38,9 +38,29 @@ import {
 } from "../../file-preview/useMediaContextMenu";
 import type { CallFn } from "@comma/core-client";
 import { createCoreWhiteboardClient, type WhiteboardClient } from "../whiteboardApi";
-import { computeFloatingToolbarPosition, quickEditPlacement } from "../FloatingToolbar";
-import { WhiteboardPanel } from "../WhiteboardPanel";
-import { enqueueIncomingWhiteboardImage } from "../whiteboardStore";
+import {
+  computeFloatingToolbarPosition,
+  FloatingToolbar,
+  quickEditPlacement,
+} from "../FloatingToolbar";
+import {
+  detectImageMimeFromBytes,
+  maybeCompressRetinaPng,
+  normalizeImageUploadName,
+  RETINA_PNG_COMPRESS_THRESHOLD_BYTES,
+  SessionUploadHashCache,
+  whiteboardSessionUploadCache,
+} from "../mediaDrop";
+import { CanvasBackgroundPicker } from "../WhiteboardChrome";
+import {
+  LARGE_IMAGE_STREAM_THRESHOLD_BYTES,
+  WhiteboardPanel,
+} from "../WhiteboardPanel";
+import {
+  clearWhiteboardSendToChat,
+  enqueueIncomingWhiteboardImage,
+  recordWhiteboardSendToChat,
+} from "../whiteboardStore";
 
 let activeFakeRegistry: ReturnType<typeof createFakeRegistry>["registry"] | null = null;
 
@@ -71,6 +91,7 @@ afterEach(() => {
   cleanup();
   localStorage.clear();
   activeFakeRegistry = null;
+  whiteboardSessionUploadCache.clear();
 });
 
 function createFakeAuth(): CommaAuthContextValue {
@@ -847,10 +868,13 @@ describe("Whiteboard End-to-End Integration", () => {
     const removeBgBtn = await screen.findByTestId("whiteboard-action-remove-bg");
     fireEvent.click(removeBgBtn);
 
-    // Retry and Delete appear on the failed card; Open task never does
-    const retryBtn = await screen.findByTestId(/whiteboard-task-retry-/);
-    expect(retryBtn).toBeTruthy();
-    expect(screen.getByTestId(/whiteboard-task-delete-/)).toBeTruthy();
+    // Whiteboard failed toast appears automatically above the dock with labeled Retry and Dismiss (no Delete)
+    const failedToast = await screen.findByTestId("whiteboard-failed-toast");
+    expect(failedToast.style.bottom).toBe("66px");
+    const retryBtn = screen.getByTestId("whiteboard-failed-toast-retry");
+    expect(retryBtn.textContent).toContain("重试");
+    expect(screen.queryByTestId("whiteboard-failed-toast-delete")).toBeNull();
+    expect(screen.getByTestId("whiteboard-failed-toast-dismiss")).toBeVisible();
     expect(screen.queryByText("查看任务")).toBeNull();
 
     // P0-2: verify saved placeholder/failed docs NEVER have empty pending_task.task_id
@@ -871,7 +895,7 @@ describe("Whiteboard End-to-End Integration", () => {
     // Failed placeholder must be deletable (not stuck in running delete-protection)
     fireEvent.keyDown(window, { key: "Backspace" });
     await waitFor(() => {
-      expect(screen.queryByTestId(/whiteboard-task-retry-/)).toBeNull();
+      expect(screen.queryByTestId("whiteboard-failed-toast")).toBeNull();
     });
   });
 
@@ -1486,16 +1510,33 @@ describe("Whiteboard End-to-End Integration", () => {
     };
     renderPanel(mockApi, "cnv1_orphan", "wb_orphan");
 
-    // Neither has a request (or a message in the Task) behind it any more
-    await screen.findByTestId("whiteboard-task-retry-n_bg");
-    await screen.findByTestId("whiteboard-task-retry-n_qe");
+    // Neither has a request (or a message in the Task) behind it any more; cold load stays silent until clicked
     await waitFor(() => {
       const statuses = saved.doc?.nodes.map((n) => n.pending_task?.status ?? null);
       expect(statuses).toEqual([null, "failed", "failed"]);
     });
+    expect(screen.queryByTestId("whiteboard-failed-toast")).toBeNull();
     expect(screen.queryByText("查看任务")).toBeNull();
 
-    fireEvent.click(screen.getByTestId("whiteboard-task-retry-n_bg"));
+    // Click failed card n_bg (at x=260, y=0, w=220, h=220) to surface the failed toast
+    const canvas = screen.getByTestId("whiteboard-canvas");
+    fireEvent.pointerDown(canvas, {
+      button: 0,
+      pointerId: 1,
+      clientX: 350,
+      clientY: 100,
+    });
+    fireEvent.pointerUp(canvas, {
+      button: 0,
+      pointerId: 1,
+      clientX: 350,
+      clientY: 100,
+    });
+
+    const retryBtn = await screen.findByTestId("whiteboard-failed-toast-retry");
+    expect(retryBtn.textContent).toContain("重试");
+    expect(screen.queryByTestId("whiteboard-failed-toast-delete")).toBeNull();
+    fireEvent.click(retryBtn);
     await waitFor(() =>
       expect(runImageOp).toHaveBeenCalledWith(
         "ws_1",
@@ -1513,6 +1554,7 @@ describe("Whiteboard End-to-End Integration", () => {
       expect(bg?.pending_task).toBeNull();
       expect(bg?.asset.file_path).toBe("/uploads/eeeeeeeeeeeeeeeeeeeeee-nobg.png");
     });
+    expect(screen.queryByTestId("whiteboard-failed-toast")).toBeNull();
   });
 
   it("runs Quick edit silently via image-ops without inserting any Chat message", async () => {
@@ -1856,6 +1898,869 @@ describe("Whiteboard End-to-End Integration", () => {
         vi.unstubAllGlobals();
       }
     }
+  });
+
+  it("deduplicates repeated Open in Whiteboard by (source_message_id, source_attachment_index) and places new cards in the current viewport center without snapping the camera", async () => {
+    const board: WhiteboardDocument = {
+      ...createEmptyBoard({
+        id: "wb_vp_center",
+        title: "Viewport Center",
+        conversationId: "cnv1_vp",
+        nowMs: BASE_TS,
+      }),
+      camera: { x: -500, y: -300, zoom: 0.75 },
+    };
+    const saved: { doc: WhiteboardDocument | null } = { doc: null };
+    const mockApi: WhiteboardClient = {
+      getWhiteboard: vi.fn(async () => ({
+        kind: "ok" as const,
+        board,
+        revision: "rev_1",
+      })),
+      putWhiteboard: vi.fn(async (_g, b) => {
+        saved.doc = b;
+        return { kind: "ok" as const, board: b, revision: "rev_2" };
+      }),
+      pinMessageAttachment: vi.fn(),
+      uploadGroupFile: vi.fn(),
+      fetchGroupFileBlob: vi.fn(async () => null),
+      runImageOp: vi.fn(),
+    };
+
+    renderPanel(mockApi, "cnv1_vp", "wb_vp_center");
+    await screen.findByTestId("whiteboard-dock");
+
+    // 1st click: places new card at the center of the current camera viewport (not at (0, 0)).
+    act(() => {
+      enqueueIncomingWhiteboardImage({
+        id: "inc-1",
+        groupId: "grp_1",
+        conversationId: "cnv1_vp",
+        boardId: "wb_vp_center",
+        title: "Poster",
+        asset: {
+          file_path: "/uploads/1111111111111111111111-poster-a.png",
+          mime_type: "image/png",
+          source_conversation_id: "cnv1_vp",
+          source_message_id: "msg_poster",
+          source_attachment_index: 0,
+        },
+        naturalWidth: 400,
+        naturalHeight: 300,
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("whiteboard-item-count")).toHaveTextContent("1")
+    );
+    await waitFor(() => expect(saved.doc?.nodes).toHaveLength(1));
+    const placed = saved.doc!.nodes[0]!;
+    // Camera was { x: -500, y: -300, zoom: 0.75 }; card must not be forced to origin (0, 0)
+    expect(placed.x).toBeGreaterThan(500);
+    expect(placed.y).toBeGreaterThan(300);
+
+    // 2nd click on the SAME message attachment with a NEW random file_path: MUST NOT duplicate!
+    act(() => {
+      enqueueIncomingWhiteboardImage({
+        id: "inc-2",
+        groupId: "grp_1",
+        conversationId: "cnv1_vp",
+        boardId: "wb_vp_center",
+        title: "Poster",
+        asset: {
+          file_path: "/uploads/2222222222222222222222-poster-b.png",
+          mime_type: "image/png",
+          source_conversation_id: "cnv1_vp",
+          source_message_id: "msg_poster",
+          source_attachment_index: 0,
+        },
+        naturalWidth: 400,
+        naturalHeight: 300,
+      });
+    });
+
+    expect(screen.getByTestId("whiteboard-item-count")).toHaveTextContent("1");
+    expect(saved.doc?.nodes).toHaveLength(1);
+  });
+
+  it("renders FloatingToolbar Quick edit unpressed by default and toggles pressed only when open", async () => {
+    const user = userEvent.setup();
+    render(
+      <CommaI18nProvider locale="en">
+        <FloatingToolbar
+          anchor={{ x: 100, y: 120, w: 200, h: 150, viewportW: 800, viewportH: 600 }}
+          selectedCount={1}
+          canCrop
+          onEditAction={vi.fn()}
+          onStartCrop={vi.fn()}
+          onDownload={vi.fn()}
+          onSendToChat={vi.fn()}
+        />
+      </CommaI18nProvider>
+    );
+
+    const quickEditBtn = screen.getByTestId("whiteboard-action-quick-edit");
+    expect(quickEditBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("whiteboard-quick-edit-form")).toBeNull();
+
+    await user.click(quickEditBtn);
+    expect(quickEditBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("whiteboard-quick-edit-form")).toBeVisible();
+  });
+
+  it("allows dragging CanvasBackgroundPicker SV and Hue handles directly from their corners/ends", async () => {
+    const onPreview = vi.fn();
+    const onChange = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <CommaI18nProvider locale="en">
+        <CanvasBackgroundPicker
+          background="#FFFFFF"
+          theme="light"
+          onChange={onChange}
+          onPreview={onPreview}
+        />
+      </CommaI18nProvider>
+    );
+
+    await user.click(screen.getByTestId("whiteboard-bg-trigger"));
+    const svBox = await screen.findByTestId("whiteboard-bg-sv");
+    const svHandle = screen.getByTestId("whiteboard-bg-sv-handle");
+    const hueBar = screen.getByTestId("whiteboard-bg-hue");
+    const hueHandle = screen.getByTestId("whiteboard-bg-hue-handle");
+
+    vi.spyOn(svBox, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 200,
+      height: 100,
+      right: 200,
+      bottom: 100,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(hueBar, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 200,
+      height: 12,
+      right: 200,
+      bottom: 12,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // PointerDown directly on the SV handle sitting at top-left corner (0, 0), drag to (100, 50)
+    fireEvent.pointerDown(svHandle, {
+      button: 0,
+      clientX: -3,
+      clientY: -3,
+      pointerId: 1,
+    });
+    fireEvent.pointerMove(svBox, {
+      button: 0,
+      clientX: 100,
+      clientY: 50,
+      pointerId: 1,
+    });
+    fireEvent.pointerUp(svBox, { button: 0, clientX: 100, clientY: 50, pointerId: 1 });
+    expect(onPreview).toHaveBeenCalled();
+    expect(onChange).toHaveBeenCalled();
+
+    onPreview.mockClear();
+    onChange.mockClear();
+
+    // PointerDown directly on the Hue handle sitting at left end (0%), drag to middle (100px = 180deg)
+    fireEvent.pointerDown(hueHandle, {
+      button: 0,
+      clientX: -2,
+      clientY: 6,
+      pointerId: 2,
+    });
+    fireEvent.pointerMove(hueBar, {
+      button: 0,
+      clientX: 100,
+      clientY: 6,
+      pointerId: 2,
+    });
+    fireEvent.pointerUp(hueBar, { button: 0, clientX: 100, clientY: 6, pointerId: 2 });
+    expect(onPreview).toHaveBeenCalled();
+  });
+
+  it("updates canvas cursor imperatively on selection corner hover without React re-renders", async () => {
+    const board: WhiteboardDocument = {
+      ...createEmptyBoard({
+        id: "wb_cursor_dom",
+        title: "Cursor DOM",
+        conversationId: "cnv1_cur_dom",
+        nowMs: BASE_TS,
+      }),
+      camera: { x: 0, y: 0, zoom: 1 },
+      nodes: [
+        readyNode("n_box", "Box", 100, 100, "/uploads/aaaaaaaaaaaaaaaaaaaaaa-box.png"),
+      ],
+    };
+    const mockApi: WhiteboardClient = {
+      getWhiteboard: vi.fn(async () => ({
+        kind: "ok" as const,
+        board,
+        revision: "rev_1",
+      })),
+      putWhiteboard: vi.fn(async (_g, b) => ({
+        kind: "ok" as const,
+        board: b,
+        revision: "rev_2",
+      })),
+      pinMessageAttachment: vi.fn(),
+      uploadGroupFile: vi.fn(),
+      fetchGroupFileBlob: vi.fn(async () => null),
+      runImageOp: vi.fn(),
+    };
+
+    const user = userEvent.setup();
+    renderPanel(mockApi, "cnv1_cur_dom", "wb_cursor_dom");
+    const count = await screen.findByTestId("whiteboard-item-count");
+    await waitFor(() => expect(count).toHaveTextContent("1"));
+    await user.click(screen.getByRole("button", { name: "下一项" }));
+
+    const canvas = screen.getByTestId("whiteboard-canvas");
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 800,
+      height: 600,
+      right: 800,
+      bottom: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // SE corner of (100, 100, 200, 200) is at (300, 300) -> nwse-resize
+    fireEvent.pointerMove(canvas, { clientX: 300, clientY: 300 });
+    expect(canvas.style.cursor).toBe("nwse-resize");
+    // NE corner is at (300, 100) -> nesw-resize
+    fireEvent.pointerMove(canvas, { clientX: 300, clientY: 100 });
+    expect(canvas.style.cursor).toBe("nesw-resize");
+    // Leaving canvas resets cursor to default
+    fireEvent.pointerLeave(canvas);
+    expect(canvas.style.cursor).toBe("default");
+  });
+
+  it("detects JPEG/PNG/WebP/GIF magic bytes and normalizes extensions so JPEGs are never uploaded as .png", () => {
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const webpBytes = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+    ]);
+    const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]);
+
+    expect(detectImageMimeFromBytes(jpegBytes)).toBe("image/jpeg");
+    expect(detectImageMimeFromBytes(pngBytes)).toBe("image/png");
+    expect(detectImageMimeFromBytes(webpBytes)).toBe("image/webp");
+    expect(detectImageMimeFromBytes(gifBytes)).toBe("image/gif");
+
+    expect(normalizeImageUploadName("cute-orange-kitten.png", "image/jpeg")).toBe(
+      "cute-orange-kitten.jpg"
+    );
+    expect(normalizeImageUploadName("", "image/png")).toBe("image.png");
+    expect(normalizeImageUploadName("image", "image/webp")).toBe("image.webp");
+  });
+
+  it("auto-returns newly arrived Assistant reply images to the right of the Send-to-Chat source node without replaying history", async () => {
+    type Listener = () => void;
+    const listeners = new Set<Listener>();
+    let messages: Array<{
+      messageId: string;
+      role: string;
+      createdAt: number;
+      attachments: Array<{
+        blockType: string;
+        fileName: string;
+        mediaType: string;
+        attachmentIndex: number;
+      }>;
+    }> = [
+      {
+        messageId: "msg_old_history",
+        role: "assistant",
+        createdAt: BASE_TS - 10_000,
+        attachments: [
+          {
+            blockType: "image",
+            fileName: "old.png",
+            mediaType: "image/png",
+            attachmentIndex: 0,
+          },
+        ],
+      },
+    ];
+    activeFakeRegistry = {
+      retain: () => ({
+        channel: {
+          getSnapshot: () => ({ messages, status: "ready" }),
+          subscribe: (fn: Listener) => {
+            listeners.add(fn);
+            return () => listeners.delete(fn);
+          },
+        },
+        release: () => {},
+      }),
+    } as unknown as ReturnType<typeof createFakeRegistry>["registry"];
+
+    const board: WhiteboardDocument = {
+      ...createEmptyBoard({
+        id: "wb_auto_return",
+        title: "Auto Return",
+        conversationId: "cnv1_ar",
+        nowMs: BASE_TS,
+      }),
+      nodes: [
+        readyNode(
+          "n_src",
+          "Source",
+          100,
+          100,
+          "/uploads/aaaaaaaaaaaaaaaaaaaaaa-src.png"
+        ),
+      ],
+    };
+    const saved: { doc: WhiteboardDocument | null } = { doc: null };
+    const pinMessageAttachment = vi.fn(async () => ({
+      path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-reply.jpg",
+      name: "reply.jpg",
+      size: 6,
+    }));
+    const mockApi: WhiteboardClient = {
+      getWhiteboard: vi.fn(async () => ({
+        kind: "ok" as const,
+        board,
+        revision: "rev_1",
+      })),
+      putWhiteboard: vi.fn(async (_g, b) => {
+        saved.doc = b;
+        return { kind: "ok" as const, board: b, revision: "rev_2" };
+      }),
+      pinMessageAttachment,
+      uploadGroupFile: vi.fn(),
+      fetchGroupFileBlob: vi.fn(
+        async () =>
+          new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])], {
+            type: "image/jpeg",
+          })
+      ),
+      runImageOp: vi.fn(),
+    };
+
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    vi.stubGlobal("createImageBitmap", async () => ({
+      width: 640,
+      height: 480,
+      close: () => {},
+    }));
+    recordWhiteboardSendToChat("cnv1_ar", "wb_auto_return", "n_src", BASE_TS);
+    try {
+      renderPanel(mockApi, "cnv1_ar", "wb_auto_return");
+      await waitFor(() =>
+        expect(screen.getByTestId("whiteboard-item-count")).toHaveTextContent("1")
+      );
+      // Historical assistant message was NOT replayed
+      expect(pinMessageAttachment).not.toHaveBeenCalled();
+
+      // Emit a new assistant reply carrying an image
+      messages = [
+        ...messages,
+        {
+          messageId: "msg_new_reply",
+          role: "assistant",
+          createdAt: BASE_TS + 2_000,
+          attachments: [
+            {
+              blockType: "image",
+              fileName: "edited.jpg",
+              mediaType: "image/jpeg",
+              attachmentIndex: 0,
+            },
+          ],
+        },
+      ];
+      act(() => {
+        for (const fn of listeners) fn();
+      });
+
+      await waitFor(() => expect(pinMessageAttachment).toHaveBeenCalledTimes(1));
+      await waitFor(() =>
+        expect(screen.getByTestId("whiteboard-item-count")).toHaveTextContent("2")
+      );
+      await waitFor(() => expect(saved.doc?.nodes).toHaveLength(2));
+      const derived = saved.doc!.nodes.find((n) => n.id !== "n_src")!;
+      expect(derived.lineage.parent_node_id).toBe("n_src");
+      expect(derived.x).toBeGreaterThan(100 + 200);
+      expect(derived.asset.mime_type).toBe("image/jpeg");
+
+      // Duplicate snapshot notification does not duplicate the returned card
+      act(() => {
+        for (const fn of listeners) fn();
+      });
+      expect(pinMessageAttachment).toHaveBeenCalledTimes(1);
+    } finally {
+      clearWhiteboardSendToChat("cnv1_ar", "wb_auto_return");
+      if (origCreateImageBitmap) {
+        vi.stubGlobal("createImageBitmap", origCreateImageBitmap);
+      } else {
+        vi.unstubAllGlobals();
+      }
+    }
+  });
+
+  it("streams >9.5MB pasted images via uploadGroupFileStream and never persists local wb-drop placeholders on failure", async () => {
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    vi.stubGlobal("createImageBitmap", async () => ({
+      width: 1200,
+      height: 900,
+      close: () => {},
+    }));
+    try {
+      const board = createEmptyBoard({
+        id: "wb_paste_stream",
+        title: "Paste Stream",
+        conversationId: "cnv1_ps",
+        nowMs: BASE_TS,
+      });
+      const putCalls: WhiteboardDocument[] = [];
+      const uploadGroupFile = vi.fn(async () => {
+        throw new Error("should use stream for >9.5MB");
+      });
+      const uploadGroupFileStream = vi.fn(async () => ({
+        path: "/uploads/cccccccccccccccccccccc-retina.png",
+        name: "retina.png",
+        size: LARGE_IMAGE_STREAM_THRESHOLD_BYTES + 100,
+      }));
+      const mockApi: WhiteboardClient = {
+        getWhiteboard: vi.fn(async () => ({
+          kind: "ok" as const,
+          board,
+          revision: "rev_1",
+        })),
+        putWhiteboard: vi.fn(async (_g, b) => {
+          putCalls.push(b);
+          return {
+            kind: "ok" as const,
+            board: b,
+            revision: `rev_${putCalls.length + 1}`,
+          };
+        }),
+        pinMessageAttachment: vi.fn(),
+        uploadGroupFile,
+        uploadGroupFileStream,
+        fetchGroupFileBlob: vi.fn(async () => null),
+        runImageOp: vi.fn(),
+      };
+
+      renderPanel(mockApi, "cnv1_ps", "wb_paste_stream");
+      await screen.findByTestId("whiteboard-empty-state");
+
+      // Large PNG (>9.5MB) pasted with empty filename -> normalized to image.png and streamed!
+      const largeBytes = new Uint8Array(LARGE_IMAGE_STREAM_THRESHOLD_BYTES + 16);
+      largeBytes[0] = 0x89;
+      largeBytes[1] = 0x50;
+      largeBytes[2] = 0x4e;
+      largeBytes[3] = 0x47;
+      const largeFile = new File([largeBytes], "", { type: "image/png" });
+      const pasteEvt = new Event("paste", {
+        bubbles: true,
+        cancelable: true,
+      }) as unknown as ClipboardEvent;
+      Object.defineProperty(pasteEvt, "clipboardData", {
+        value: { files: [largeFile], items: [] },
+      });
+      act(() => {
+        window.dispatchEvent(pasteEvt);
+      });
+
+      await waitFor(() => expect(uploadGroupFileStream).toHaveBeenCalledTimes(1));
+      expect(uploadGroupFileStream).toHaveBeenCalledWith(
+        "grp_1",
+        expect.any(Blob),
+        "image.png"
+      );
+      expect(uploadGroupFile).not.toHaveBeenCalled();
+
+      // Every persisted snapshot contains ONLY committed nodes (never local wb-drop-* placeholders)
+      await waitFor(() => expect(putCalls.length).toBeGreaterThanOrEqual(1));
+      for (const persisted of putCalls) {
+        expect(
+          persisted.nodes.some((n) => n.pending_task?.task_id.startsWith("wb-drop-"))
+        ).toBe(false);
+      }
+    } finally {
+      if (origCreateImageBitmap) {
+        vi.stubGlobal("createImageBitmap", origCreateImageBitmap);
+      } else {
+        vi.unstubAllGlobals();
+      }
+    }
+  });
+
+  it("hides Retry on failed derived card whose reference node is missing and no in-memory snapshot exists", async () => {
+    const failedOrphan: WhiteboardNode = {
+      ...pendingNode(
+        "n_orphan_fail",
+        "n_deleted_parent",
+        "quick_edit",
+        "wb-op-1",
+        260,
+        0
+      ),
+      pending_task: {
+        task_id: "wb-op-1",
+        action: "quick_edit",
+        status: "failed",
+        prompt: "restyle",
+        error: "failed",
+      },
+    };
+    const board: WhiteboardDocument = {
+      ...createEmptyBoard({
+        id: "wb_no_parent_retry",
+        title: "No Parent Retry",
+        conversationId: "cnv1_npr",
+        nowMs: BASE_TS,
+      }),
+      nodes: [failedOrphan],
+    };
+    const savedDocs: WhiteboardDocument[] = [];
+    const mockApi: WhiteboardClient = {
+      getWhiteboard: vi.fn(async () => ({
+        kind: "ok" as const,
+        board,
+        revision: "rev_1",
+      })),
+      putWhiteboard: vi.fn(async (_g, b) => {
+        savedDocs.push(b);
+        return { kind: "ok" as const, board: b, revision: "rev_2" };
+      }),
+      pinMessageAttachment: vi.fn(),
+      uploadGroupFile: vi.fn(),
+      fetchGroupFileBlob: vi.fn(async () => null),
+      runImageOp: vi.fn(),
+    };
+
+    renderPanel(mockApi, "cnv1_npr", "wb_no_parent_retry");
+    await screen.findByTestId("whiteboard-dock");
+    // Cold-loaded failed card stays silent until selected.
+    expect(screen.queryByTestId("whiteboard-failed-toast")).toBeNull();
+
+    // Click failed card (x=260, y=0, w=220, h=220) to surface the toast.
+    const canvas = screen.getByTestId("whiteboard-canvas");
+    fireEvent.pointerDown(canvas, {
+      button: 0,
+      pointerId: 1,
+      clientX: 350,
+      clientY: 100,
+    });
+    fireEvent.pointerUp(canvas, {
+      button: 0,
+      pointerId: 1,
+      clientX: 350,
+      clientY: 100,
+    });
+
+    await screen.findByTestId("whiteboard-failed-toast");
+    // Retry is hidden when parent is gone and no in-memory source snapshot exists; toast shows label + Dismiss only.
+    expect(screen.getByTestId("whiteboard-failed-toast-label").textContent).toBe(
+      "failed"
+    );
+    expect(screen.queryByTestId("whiteboard-failed-toast-retry")).toBeNull();
+    expect(screen.queryByTestId("whiteboard-failed-toast-delete")).toBeNull();
+    expect(screen.getByTestId("whiteboard-failed-toast-dismiss")).toBeVisible();
+
+    // Keyboard Backspace still deletes the selected failed card and dismisses the toast.
+    fireEvent.keyDown(window, { key: "Backspace" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("whiteboard-failed-toast")).toBeNull();
+      expect(savedDocs.some((d) => d.nodes.length === 0)).toBe(true);
+    });
+  });
+
+  it("keeps failed toast centered above dock at 9% zoom with zero wheel re-renders, supports dismiss/re-open, and yields to crop mode", async () => {
+    const parent = readyNode(
+      "n_zoom_parent",
+      "Source",
+      -900,
+      0,
+      "/uploads/aaaaaaaaaaaaaaaaaaaaaa-zoom-parent.png"
+    );
+    const failedCard: WhiteboardNode = {
+      ...pendingNode("n_zoom_fail", "n_zoom_parent", "remove_bg", "wb-op-zoom-1", 0, 0),
+      w: 780,
+      h: 1688,
+      natural_w: 780,
+      natural_h: 1688,
+      pending_task: {
+        task_id: "wb-op-zoom-1",
+        action: "remove_bg",
+        status: "failed",
+        prompt: null,
+        error: "Generation failed",
+      },
+    };
+    const board: WhiteboardDocument = {
+      ...createEmptyBoard({
+        id: "wb_zoom_fail",
+        title: "Zoom Toast Regression",
+        conversationId: "cnv1_zoom_fail",
+        nowMs: BASE_TS,
+      }),
+      camera: { x: 100, y: 20, zoom: 0.3 },
+      nodes: [parent, failedCard],
+    };
+    const mockApi: WhiteboardClient = {
+      getWhiteboard: vi.fn(async () => ({
+        kind: "ok" as const,
+        board,
+        revision: "rev_1",
+      })),
+      putWhiteboard: vi.fn(async (_g, b) => ({
+        kind: "ok" as const,
+        board: b,
+        revision: "rev_2",
+      })),
+      pinMessageAttachment: vi.fn(),
+      uploadGroupFile: vi.fn(),
+      fetchGroupFileBlob: vi.fn(async () => null),
+      runImageOp: vi.fn(),
+    };
+
+    let renderCount = 0;
+    render(
+      <CommaI18nProvider locale="zh-CN">
+        <CommaAuthContext.Provider value={createFakeAuth()}>
+          <DraftSelectionsProvider>
+            <Profiler
+              id="WhiteboardPanelZoomToast"
+              onRender={() => {
+                renderCount += 1;
+              }}
+            >
+              <WhiteboardPanel
+                workspaceId="ws_1"
+                groupId="grp_1"
+                conversationId="cnv1_zoom_fail"
+                boardId="wb_zoom_fail"
+                whiteboardClient={mockApi}
+              />
+            </Profiler>
+          </DraftSelectionsProvider>
+        </CommaAuthContext.Provider>
+      </CommaI18nProvider>
+    );
+
+    await screen.findByTestId("whiteboard-dock");
+    expect(screen.queryByTestId("whiteboard-failed-toast")).toBeNull();
+
+    const canvas = screen.getByTestId("whiteboard-canvas");
+    // Click failed card (screen rect: x=100..334, y=20..526.4)
+    fireEvent.pointerDown(canvas, {
+      button: 0,
+      pointerId: 1,
+      clientX: 200,
+      clientY: 200,
+    });
+    fireEvent.pointerUp(canvas, {
+      button: 0,
+      pointerId: 1,
+      clientX: 200,
+      clientY: 200,
+    });
+
+    const toastEl = await screen.findByTestId("whiteboard-failed-toast");
+    expect(toastEl.style.bottom).toBe("66px");
+    expect(screen.getByTestId("whiteboard-failed-toast-retry").textContent).toContain(
+      "重试"
+    );
+    expect(screen.queryByTestId("whiteboard-failed-toast-delete")).toBeNull();
+
+    const rendersBeforeZoom = renderCount;
+    // Zoom out to ~9% zoom -> toast stays visible and interactive above dock with zero React re-renders.
+    for (let i = 0; i < 6; i += 1) {
+      fireEvent.wheel(canvas, {
+        deltaY: 120,
+        clientX: 200,
+        clientY: 200,
+        ctrlKey: true,
+      });
+    }
+    expect(renderCount - rendersBeforeZoom).toBe(0);
+    expect(screen.getByTestId("whiteboard-failed-toast")).toBeVisible();
+    expect(screen.getByTestId("whiteboard-failed-toast-retry")).toBeVisible();
+    expect(screen.getByTestId("whiteboard-failed-toast-dismiss")).toBeVisible();
+
+    // Dismiss hides toast without deleting the card.
+    fireEvent.click(screen.getByTestId("whiteboard-failed-toast-dismiss"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("whiteboard-failed-toast")).toBeNull();
+    });
+
+    // Zoom back in, click empty canvas, then click the failed card again -> toast re-opens.
+    for (let i = 0; i < 6; i += 1) {
+      fireEvent.wheel(canvas, {
+        deltaY: -120,
+        clientX: 200,
+        clientY: 200,
+        ctrlKey: true,
+      });
+    }
+    fireEvent.pointerDown(canvas, {
+      button: 0,
+      pointerId: 2,
+      clientX: 600,
+      clientY: 400,
+    });
+    fireEvent.pointerUp(canvas, {
+      button: 0,
+      pointerId: 2,
+      clientX: 600,
+      clientY: 400,
+    });
+    fireEvent.pointerDown(canvas, {
+      button: 0,
+      pointerId: 3,
+      clientX: 200,
+      clientY: 200,
+    });
+    fireEvent.pointerUp(canvas, {
+      button: 0,
+      pointerId: 3,
+      clientX: 200,
+      clientY: 200,
+    });
+    await screen.findByTestId("whiteboard-failed-toast");
+  });
+
+  it("yields failed toast to crop bar while cropping a ready card", async () => {
+    const src = readyNode(
+      "n_crop_src",
+      "Source",
+      0,
+      0,
+      "/uploads/aaaaaaaaaaaaaaaaaaaaaa-crop-src.png"
+    );
+    const board: WhiteboardDocument = {
+      ...createEmptyBoard({
+        id: "wb_crop_yield",
+        title: "Crop Yield",
+        conversationId: "cnv1_crop_yield",
+        nowMs: BASE_TS,
+      }),
+      nodes: [src],
+    };
+    const mockApi: WhiteboardClient = {
+      getWhiteboard: vi.fn(async () => ({
+        kind: "ok" as const,
+        board,
+        revision: "rev_1",
+      })),
+      putWhiteboard: vi.fn(async (_g, b) => ({
+        kind: "ok" as const,
+        board: b,
+        revision: "rev_2",
+      })),
+      pinMessageAttachment: vi.fn(),
+      uploadGroupFile: vi.fn(),
+      fetchGroupFileBlob: vi.fn(async () => null),
+      runImageOp: vi.fn(async () => {
+        throw new Error("Boom");
+      }),
+    };
+
+    renderPanel(mockApi, "cnv1_crop_yield", "wb_crop_yield");
+    await screen.findByTestId("whiteboard-dock");
+
+    // Select source card and trigger Remove BG so a live failed card appears.
+    const canvas = screen.getByTestId("whiteboard-canvas");
+    fireEvent.pointerDown(canvas, {
+      button: 0,
+      pointerId: 1,
+      clientX: 100,
+      clientY: 100,
+    });
+    fireEvent.pointerUp(canvas, {
+      button: 0,
+      pointerId: 1,
+      clientX: 100,
+      clientY: 100,
+    });
+    const removeBgBtn = await screen.findByTestId("whiteboard-action-remove-bg");
+    fireEvent.click(removeBgBtn);
+    await screen.findByTestId("whiteboard-failed-toast");
+
+    // Re-select source card and enter crop mode -> failed toast yields to crop bar.
+    fireEvent.pointerDown(canvas, {
+      button: 0,
+      pointerId: 2,
+      clientX: 100,
+      clientY: 100,
+    });
+    fireEvent.pointerUp(canvas, {
+      button: 0,
+      pointerId: 2,
+      clientX: 100,
+      clientY: 100,
+    });
+    const cropBtn = await screen.findByTestId("whiteboard-action-crop");
+    fireEvent.click(cropBtn);
+    await screen.findByTestId("whiteboard-crop-bar");
+    expect(screen.queryByTestId("whiteboard-failed-toast")).toBeNull();
+
+    // Cancelling crop restores the live failed toast.
+    fireEvent.click(screen.getByTestId("whiteboard-crop-cancel"));
+    await screen.findByTestId("whiteboard-failed-toast");
+  });
+
+  it("compresses >1.5MB Retina PNGs to WebP only when >=35% smaller and deduplicates via bounded LRU cache", async () => {
+    const smallPng = new Blob([new Uint8Array(1024)], { type: "image/png" });
+    const smallOut = await maybeCompressRetinaPng(
+      smallPng,
+      "image/png",
+      async () => new Blob([new Uint8Array(10)], { type: "image/webp" })
+    );
+    expect(smallOut.mime).toBe("image/png");
+
+    const bigPng = new Blob(
+      [new Uint8Array(RETINA_PNG_COMPRESS_THRESHOLD_BYTES + 100)],
+      { type: "image/png" }
+    );
+    // >=35% savings with genuine image/webp -> adopts WebP
+    const shrunk = await maybeCompressRetinaPng(
+      bigPng,
+      "image/png",
+      async () => new Blob([new Uint8Array(200_000)], { type: "image/webp" })
+    );
+    expect(shrunk.mime).toBe("image/webp");
+
+    // <35% savings -> keeps original PNG untouched
+    const marginal = await maybeCompressRetinaPng(
+      bigPng,
+      "image/png",
+      async () =>
+        new Blob([new Uint8Array(RETINA_PNG_COMPRESS_THRESHOLD_BYTES - 100)], {
+          type: "image/webp",
+        })
+    );
+    expect(marginal.mime).toBe("image/png");
+
+    // Bounded LRU cache evicts oldest entry
+    const cache = new SessionUploadHashCache(2);
+    cache.set("k1", "/uploads/1");
+    cache.set("k2", "/uploads/2");
+    expect(cache.get("k1")).toBe("/uploads/1");
+    cache.set("k3", "/uploads/3");
+    expect(cache.get("k2")).toBeUndefined();
+    expect(cache.get("k1")).toBe("/uploads/1");
+    expect(cache.get("k3")).toBe("/uploads/3");
   });
 });
 

@@ -63,13 +63,13 @@ struct MiniAppsView: View {
         .onChange(of: model.current) { _, current in if !current { preview = nil } }
     }
 
-    /// As on the desktop: the start of a request to build an app goes into the router chat's composer, which opens
-    /// with the keyboard up for the member to finish the sentence and send it. Nothing is sent.
-    /// As the desktop's prefill, a draft that already holds the request keeps it once.
+    /// As on the desktop: the `/mini-app-builder ` command goes into the router chat's composer, which opens
+    /// with the keyboard up for the member to describe the app and send it. Nothing is sent.
+    /// As the desktop's prefill, a draft that already holds the command keeps it once.
     private func newApp() {
-        let prompt = String(localized: "Build a Comma app that ")
-        if let pane = store.router.pane, !pane.draftText.contains(prompt.trimmingCharacters(in: .whitespaces)) {
-            pane.fillDraft(prompt)
+        let command = "/mini-app-builder "
+        if let pane = store.router.pane, !pane.draftText.contains("/mini-app-builder") {
+            pane.fillDraft(command)
         }
         navigation.openRouter(focus: true)
     }

@@ -287,7 +287,8 @@ class ServerTaskRepository internal constructor(
                 originThreadPreview = wireText(item, "originThreadPreview", "origin_thread_preview"),
                 originThreadRootMessageId = wireText(item, "originThreadRootMessageId", "origin_thread_root_message_id"),
                 latestCollabMessage = readCollabMessage(item),
-                latestAgentText = wireText(item, "latestAgentText", "latest_agent_text"))
+                latestAgentText = wireText(item, "latestAgentText", "latest_agent_text"),
+                miniApp = readTaskMiniApp(item))
         }
         return Listed(tasks, json.optBoolean("hasMore"), workspaces, json.optString("source"), json.optLong("lastSyncedAt"),
             json.optString("errorCode").takeIf { it.isNotEmpty() })
@@ -493,6 +494,7 @@ internal fun taskSummaryOf(row: JSONObject): TaskSummary? {
         updatedAt = row.optLong("updated_at"),
         archiveAllowed = row.optJSONObject("archive_availability")?.opt("allowed") == true,
         status = row.optString("status"),
+        reviewVersion = row.optLong("review_version", row.optLong("reviewVersion", 0L)),
         origin = row.optString("origin").takeIf(String::isNotEmpty),
         clientPlatform = row.optString("client_platform").takeIf(String::isNotEmpty),
         archivedAt = wireMillis(row.optLong("archived_at")),
@@ -507,7 +509,16 @@ internal fun taskSummaryOf(row: JSONObject): TaskSummary? {
         originThreadPreview = wireText(row, "originThreadPreview", "origin_thread_preview"),
         originThreadRootMessageId = wireText(row, "originThreadRootMessageId", "origin_thread_root_message_id"),
         latestCollabMessage = readCollabMessage(row),
-        latestAgentText = wireText(row, "latestAgentText", "latest_agent_text"))
+        latestAgentText = wireText(row, "latestAgentText", "latest_agent_text"),
+        miniApp = readTaskMiniApp(row))
+}
+
+internal fun readTaskMiniApp(row: JSONObject): surf.comma.android.tasks.TaskMiniApp? {
+    val json = row.optJSONObject("miniApp") ?: row.optJSONObject("mini_app") ?: return null
+    val appId = wireText(json, "appId", "app_id") ?: return null
+    val name = wireText(json, "name") ?: ""
+    val latestVersion = if (json.has("latestVersion")) json.optInt("latestVersion", 0) else json.optInt("latest_version", 0)
+    return surf.comma.android.tasks.TaskMiniApp(appId, name, latestVersion)
 }
 
 /** The first of [keys] [json] holds as words, trimmed; null when none does. The wire may name a field either way. */

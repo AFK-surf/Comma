@@ -347,10 +347,12 @@ pub fn SalixMessage::is_runtime_hidden(self : SalixMessage) -> Bool {
 }
 
 ///|
-/// A piece of what a message says, in its order: its words, or a device setup offer among them.
+/// A piece of what a message says, in order. An inline Task carries (title, id), both empty when unavailable.
+/// Block references belong to the message's outputs and never interrupt its words.
 pub enum MessagePiece {
   Words(String)
   SetupOffer(DeviceSetupOffer)
+  InlineTask(String, String)
 }
 
 // (the agent whose blocks they are: a platform message's own, else an agent's message's (`deriveBlockViews`
@@ -362,26 +364,78 @@ fn blocks_from_agent(m : SalixMessage) -> Bool {
   m.actor_type == "agent" && m.agent_id.unwrap_or("") != ""
 }
 
-///|
-/// What a message says: its `text` content blocks, without the `fallback_for: "question"` / `"mac_app_item"` ones when
-/// it carries a structured block of that kind, and an agent's device setup offers between them; `platform_message.content`
-/// when present.
-pub fn SalixMessage::visible_pieces(self : SalixMessage) -> Array[MessagePiece] {
-  let blocks = match self.raw.get("platform_message") {
+// The content the channel reads, including a platform's own structured blocks.
+fn message_blocks(m : SalixMessage) -> Option[Array[json::Json]] {
+  match m.raw.get("platform_message") {
     Some(pm) =>
       match pm.get("content") {
-        Some(json::Json::Array(arr)) => arr
-        _ =>
-          match self.raw.get("content") {
-            Some(json::Json::Array(arr)) => arr
-            _ => return [MessagePiece::Words(self.text())]
-          }
+        Some(json::Json::Array(arr)) => return Some(arr)
+        _ => ()
       }
-    None =>
-      match self.raw.get("content") {
-        Some(json::Json::Array(arr)) => arr
-        _ => return [MessagePiece::Words(self.text())]
+    None => ()
+  }
+  match m.raw.get("content") {
+    Some(json::Json::Array(arr)) => Some(arr)
+    _ => None
+  }
+}
+
+///|
+/// The id an inline chip, an output card or a summary lookup may use. A missing or revoked inline reference
+/// still occupies its place in the sentence, without disclosing its title or address.
+pub fn task_ref_id(block : json::Json, summary~ : Bool = false) -> String {
+  // Old block references without a kind still participate in the summary lookup, never in presentation.
+  let legacy = summary && block.get_str("kind") is None && block.get_str("presentation") != Some("inline")
+  if (!legacy && block.get_str("kind") != Some("agent_task")) || block.get_bool("unavailable").unwrap_or(false) { return "" }
+  block.get_str("conversation_id").unwrap_or("").trim().to_string()
+}
+
+///|
+/// Conversation references in the same content as `visible_pieces`, including non-inline outputs.
+pub fn SalixMessage::conversation_refs(self : SalixMessage) -> Array[json::Json] {
+  let refs : Array[json::Json] = []
+  match message_blocks(self) {
+    Some(blocks) => {
+      for b in blocks {
+        if b.get_str("type") == Some("conversation_ref") { refs.push(b) }
       }
+    }
+    None => {
+      for p in self.content {
+        match p {
+          ContentPart::Other("conversation_ref", b) => refs.push(b)
+          _ => ()
+        }
+      }
+    }
+  }
+  refs
+}
+
+fn inline_task_piece(b : json::Json) -> MessagePiece {
+  let id = task_ref_id(b)
+  let title = if id == "" { "" } else { b.get_str("title").unwrap_or("").trim().to_string() }
+  MessagePiece::InlineTask(title, id)
+}
+
+///|
+/// What a message says, with its inline elements in place and without fallback text when the corresponding
+/// question or Mac app block is present.
+pub fn SalixMessage::visible_pieces(self : SalixMessage) -> Array[MessagePiece] {
+  let blocks = match message_blocks(self) {
+    Some(xs) => xs
+    None => {
+      let pieces : Array[MessagePiece] = []
+      for p in self.content {
+        match p {
+          ContentPart::Text(t) => pieces.push(MessagePiece::Words(t))
+          ContentPart::Other("conversation_ref", b) if b.get_str("presentation") == Some("inline") =>
+            pieces.push(inline_task_piece(b))
+          _ => ()
+        }
+      }
+      return pieces
+    }
   }
   let mut has_question = false
   let mut has_mac_app = false
@@ -405,6 +459,8 @@ pub fn SalixMessage::visible_pieces(self : SalixMessage) -> Array[MessagePiece] 
         Some(t) => out.push(MessagePiece::Words(t))
         None => ()
       }
+    } else if ty == "conversation_ref" && b.get_str("presentation") == Some("inline") {
+      out.push(inline_task_piece(b))
     } else if ty == DEVICE_SETUP_OFFER && blocks_from_agent(self) {
       // (only an agent's message offers a setup)
       match decode_device_setup_offer(b) {
@@ -417,13 +473,56 @@ pub fn SalixMessage::visible_pieces(self : SalixMessage) -> Array[MessagePiece] 
 }
 
 ///|
+/// Strip private fences from the whole document, including any element inside one (markdown/parts.ts).
+/// A text block after an inline Task is still inside a fence opened before that Task.
+pub fn SalixMessage::agent_pieces(self : SalixMessage) -> Array[MessagePiece] {
+  let parts = self.visible_pieces()
+  match self.raw.get("platform_message") {
+    Some(json::Json::Null) | None => ()
+    Some(_) => return parts
+  }
+  let mut may_hide = false
+  for p in parts {
+    match p {
+      MessagePiece::Words(t) if t.contains("[") || t.contains("`") => { may_hide = true; break }
+      _ => ()
+    }
+  }
+  if !may_hide { return parts }
+  let src = StringBuilder::new()
+  let elements : Map[String, MessagePiece] = Map::new()
+  for i, p in parts {
+    match p {
+      MessagePiece::Words(t) => src.write_string(t.replace("\u{0}", "\u{FFFD}"))
+      _ => {
+        let key = i.to_string()
+        elements.set(key, p)
+        src.write_string("\u{0}" + key + "\u{0}")
+      }
+    }
+  }
+  let raw = src.to_string()
+  let clean = strip_comma_protocol_markers(raw)
+  if clean == raw { return parts }
+  let out : Array[MessagePiece] = []
+  for i, s in clean.split("\u{0}") {
+    if i % 2 == 0 {
+      if s != "" { out.push(MessagePiece::Words(s)) }
+    } else {
+      match elements.get(s) { Some(p) => out.push(p); None => () }
+    }
+  }
+  out
+}
+
+///|
 /// Visible text of a message: the words among its `visible_pieces`.
 pub fn SalixMessage::visible_text(self : SalixMessage) -> String {
   let sb = StringBuilder::new()
   for p in self.visible_pieces() {
     match p {
       MessagePiece::Words(t) => sb.write_string(t)
-      MessagePiece::SetupOffer(_) => ()
+      MessagePiece::SetupOffer(_) | MessagePiece::InlineTask(_, _) => ()
     }
   }
   sb.to_string()
@@ -890,65 +989,37 @@ pub fn format_user_mentions(text : String) -> String {
 }
 
 ///|
-/// Splits `text` on inline `[Title](comma:task/<conversation_id>)` mentions.
+/// Split a person's task links in one pass (mentionSerialization.ts splitUserTaskMentionParts).
+/// A label ends at a closing bracket or a newline, with no byte limit on multi-byte names.
 pub fn split_user_task_mentions(text : String) -> Array[UserTextSegment] {
-  if !text.contains("](comma:task/") {
-    return [UserTextSegment::Plain(text)]
-  }
+  let prefix = "](comma:task/"
+  if !text.contains(prefix) { return [UserTextSegment::Plain(text)] }
   let out : Array[UserTextSegment] = []
-  let plain = StringBuilder::new()
   let n = text.length()
-  let mut i = 0
-  while i < n {
-    if text.code_unit_at(i) == 0x5B {
-      let mut close_br = -1
-      let mut j = i + 1
-      while j < n && j - i <= 250 {
-        let ch = text.code_unit_at(j)
-        if ch == 0x0A || ch == 0x5B {
-          break
-        }
-        if ch == 0x5D {
-          close_br = j
-          break
-        }
-        j += 1
-      }
-      if close_br > i + 1 && close_br + 13 < n && text.slice(close_br + 1, close_br + 13).to_string() == "(comma:task/" {
-        let mut close_par = -1
-        let mut k = close_br + 13
-        while k < n && k - (close_br + 13) <= 256 {
-          let ch = text.code_unit_at(k)
-          if ch == 0x29 {
-            close_par = k
-            break
-          }
-          if !is_mention_id_char(ch) {
-            break
-          }
-          k += 1
-        }
-        if close_par > close_br + 13 {
-          let title = text.slice(i + 1, close_br).to_string()
-          let conv_id = text.slice(close_br + 13, close_par).to_string()
-          let p = plain.to_string()
-          if p != "" {
-            out.push(UserTextSegment::Plain(p))
-            plain.reset()
-          }
-          out.push(UserTextSegment::TaskRef(title, conv_id))
-          i = close_par + 1
-          continue
-        }
-      }
-    }
-    plain.write_string(text.slice(i, i + 1).to_string())
-    i += 1
+  let mut plain = 0
+  let mut open = -1
+  for i in 0..<n {
+    let ch = text.code_unit_at(i)
+    if ch == 0x0A { open = -1 }
+    if ch == 0x5B && open < 0 { open = i }
+    if ch != 0x5D || open < 0 { continue }
+    let start = open
+    open = -1
+    if i == start + 1 || !starts_with_at(text, i, prefix) { continue }
+    let from = i + prefix.length()
+    // Pion also carries local station:<station_id>:<thread> targets.
+    let station = starts_with_at(text, from, "station:")
+    let end = mention_id_end(text, from, n, fn(c) {
+      if station { is_mention_id_char(c) } else { c == 0x2E || c == 0x5F || c == 0x2D }
+    })
+    if end < 0 || end >= n || text.code_unit_at(end) != 0x29 { continue }
+    let id = text.slice(from, end).to_string()
+    if station && !is_station_hosted_task_id(id) { continue }
+    if start > plain { out.push(UserTextSegment::Plain(text.slice(plain, start).to_string())) }
+    out.push(UserTextSegment::TaskRef(text.slice(start + 1, i).to_string(), id))
+    plain = end + 1
   }
-  let tail = plain.to_string()
-  if tail != "" || out.length() == 0 {
-    out.push(UserTextSegment::Plain(tail))
-  }
+  if plain < n { out.push(UserTextSegment::Plain(text.slice(plain, n).to_string())) }
   out
 }
 

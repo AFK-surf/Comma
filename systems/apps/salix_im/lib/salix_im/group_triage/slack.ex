@@ -15,13 +15,8 @@ defmodule SalixIM.GroupTriage.Slack do
   * Before evaluation, a still.fail session that already works on the same
     thread (`SalixStore.StationTaskIndex`) keeps the batch silent
     (`already_handled`) unless people ask about its progress or for help;
-    then the batch is evaluated with the session's state — for ordinary
-    `:triage`, only in a chat without outside members; for an AI colleague
-    (`:operator`), whenever every sender in the batch — human senders
-    and, for root channel messages only, workspace bots/apps verified live via
-    `SalixIM.OperatorAudience.classify_slack_app_sender/3` — proves
-    `:internal_only` (internal evaluation and Router-handoff input only, never
-    posted directly to the chat).
+    then the batch is evaluated with the session's state, only in a chat
+    without outside members.
   * Every read before a write is live (`conversations.*`), never the mirror:
     a reply or reaction goes out only while the target is unchanged and
     nobody, person or bot, wrote after it, in its thread included
@@ -59,7 +54,6 @@ defmodule SalixIM.GroupTriage.Slack do
   @channel_id ~r/\A[CG][A-Z0-9]{2,30}\z/
   @user_id ~r/\A[UW][A-Z0-9]{2,30}\z/
   @user_mention ~r/<@([UW][A-Z0-9]{2,30})(?:\|[^>\r\n]*)?>/
-  @bot_id ~r/\AB[A-Z0-9]{2,30}\z/
   @max_context_messages 10
   @max_context_text_bytes 500
   @max_mention_display_name_chars 64
@@ -1125,92 +1119,6 @@ defmodule SalixIM.GroupTriage.Slack do
     _kind, _reason -> true
   end
 
-  @doc false
-  def operator_audience(batch, connect, opts) do
-    case extract_operator_senders(List.wrap(batch.messages_json)) do
-      {:ok, human_ids, app_messages} when human_ids != [] or app_messages != [] ->
-        if app_messages != [] and batch.thread_key != "" do
-          :unknown
-        else
-          reads = audience_reads(batch, connect, opts)
-
-          human_results =
-            if human_ids == [] do
-              []
-            else
-              [
-                SalixIM.OperatorAudience.classify_slack_users(
-                  connect,
-                  Enum.uniq(human_ids),
-                  reads
-                )
-              ]
-            end
-
-          app_results =
-            app_messages
-            |> Enum.uniq()
-            |> Enum.map(fn app_info ->
-              SalixIM.OperatorAudience.classify_slack_app_sender(
-                connect,
-                Map.put(app_info, :channel_id, batch.chat_id),
-                reads
-              )
-            end)
-
-          merge_operator_audiences(human_results ++ app_results)
-        end
-
-      _invalid ->
-        :unknown
-    end
-  rescue
-    _exception -> :unknown
-  catch
-    _kind, _reason -> :unknown
-  end
-
-  defp merge_operator_audiences([]), do: :unknown
-
-  defp merge_operator_audiences(results) do
-    cond do
-      :external in results -> :external
-      Enum.all?(results, &(&1 == :internal_only)) -> :internal_only
-      true -> :unknown
-    end
-  end
-
-  defp extract_operator_senders([]), do: :error
-
-  defp extract_operator_senders(messages) do
-    Enum.reduce_while(messages, {:ok, [], []}, fn
-      %{} = msg, {:ok, human_ids, app_messages} ->
-        sender_id = text(msg["sender_id"])
-        sender_type = text(msg["sender_type"])
-
-        cond do
-          sender_type == "app" or
-              (sender_type == "" and sender_id != "" and not Regex.match?(@user_id, sender_id)) ->
-            app_info = %{
-              bot_id: if(Regex.match?(@bot_id, sender_id), do: sender_id, else: ""),
-              bot_user_id: text(msg["bot_user_id"]),
-              bot_team_id: text(msg["bot_team_id"])
-            }
-
-            {:cont, {:ok, human_ids, [app_info | app_messages]}}
-
-          sender_type in ["", "user"] and Regex.match?(@user_id, sender_id) ->
-            {:cont, {:ok, [sender_id | human_ids], app_messages}}
-
-          true ->
-            {:halt, :error}
-        end
-
-      _non_map, _acc ->
-        {:halt, :error}
-    end)
-  end
-
   @doc """
   Reads the target's channel or thread again, live: the target must still be
   there, neither deleted nor edited, with no person or bot (this one
@@ -1335,12 +1243,6 @@ defmodule SalixIM.GroupTriage.Slack do
           case call(batch, connect, "users.info", %{"user" => user_id}, opts) do
             {:ok, %{} = user} -> AudiencePlacement.classify_user(connect, user)
             _unreadable -> nil
-          end
-        end,
-        lookup_bot: fn bot_id ->
-          case call(batch, connect, "bots.info", %{"bot" => bot_id}, opts) do
-            {:ok, %{} = bot} -> {:ok, bot}
-            _unreadable -> :error
           end
         end
       ]
@@ -1581,9 +1483,6 @@ defmodule SalixIM.GroupTriage.Slack do
       case operation do
         "users.info" ->
           API.user_info(token, params["user"])
-
-        "bots.info" ->
-          API.bot_info(token, params["bot"])
 
         "emoji.list" ->
           API.request_form(token, "emoji.list", %{})["emoji"]

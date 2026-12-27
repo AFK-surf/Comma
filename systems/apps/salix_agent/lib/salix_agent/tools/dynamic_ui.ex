@@ -1,6 +1,8 @@
 defmodule SalixAgent.Tools.DynamicUI do
   @moduledoc "Agent-authored, immutable Conversation UI attachments."
+  alias SalixAgent.HomeSpaces
   alias SalixAgent.StorageAuthorization
+  alias SalixAgent.Tools.DynamicUI.Level4
   alias SalixStore.DynamicUIView
   @limit 256 * 1024
   # The data contract of the client card templates (comma.card), generated from
@@ -21,7 +23,7 @@ defmodule SalixAgent.Tools.DynamicUI do
   @legacy_level Enum.max(
                   [@levels["base"]] ++
                     Map.values(@levels["kinds"]) ++
-                    Map.values(Map.delete(@levels["features"], "viewTree"))
+                    Map.values(Map.drop(@levels["features"], ["viewTree", "viewWidget"]))
                 )
   # comma.card sends its data in one Worker message, and the client stops a
   # widget whose message passes 32 KiB; this leaves room for the call's id,
@@ -32,8 +34,11 @@ defmodule SalixAgent.Tools.DynamicUI do
 
   # The first paragraph is the summary every Worker prompt shows, so it names
   # the card kinds: a Worker that never opens help still knows they exist.
-  @description """
-  Show a structured or interactive result as native Comma UI. Compose a declarative `view` tree with optional `state`: layout (stack, row, grid, surface, divider), content (text, metric, badge, progress, kv, table, chart, diff, range_bar, svg, link), and controls (stepper, segmented, slider, toggle, tabs, collapse, button). The card templates (#{Enum.join(@card_kinds, ", ")}) are frozen: they stay in legacy `html`/`script`/`data` widgets (comma.card), which still render; a view has no card node.
+  @intro """
+  Show a structured or interactive result as native Comma UI. Compose a declarative `view` tree with optional `state`: layout (stack, row, grid, surface, inset, divider), content (text, metric, badge, progress, gauge, kv, list, table, chart, diff, range_bar, svg, link), and controls (stepper, segmented, slider, toggle, tabs, collapse, button). The card templates (#{Enum.join(@card_kinds, ", ")}) are frozen: they stay in legacy `html`/`script`/`data` widgets (comma.card), which still render; a view has no card node. The result of a Loop, a Schedule, or a custom Home widget is always one view laid out for each tile size with `$size`; help lists the layouts.
+  """
+
+  @details """
 
   Returns a content block for delivery through the Task result path.
   Widgets can present, compute, and filter data locally, but cannot fetch data or perform business actions.
@@ -64,19 +69,48 @@ defmodule SalixAgent.Tools.DynamicUI do
   Countdown displays depend on an existing reminder. Opening a widget must not create or recreate one.
   """
 
+  # The registry has no Group, so it holds what a Group without Home Spaces
+  # reads. `describe/3` puts a Home Group's texts in its disclosure.
   def defs do
     [
-      {"ui.create", String.trim(@description), &__MODULE__.create/2,
+      {"ui.create", description(false), &__MODULE__.create/2,
        SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds(),
        roles: ["router", "worker"], safety: "write"}
     ]
   end
 
+  @doc "The tool's description, for a Group with Home Spaces (`home?`) or without."
+  def description(home?), do: String.trim(opening(home?))
+
+  defp opening(true), do: @intro <> @details
+  defp opening(false), do: Level4.intro(@card_kinds) <> @details
+
+  @doc "The disclosure candidate of `ui.create` as `role` reads it in this Group."
+  def describe(%{"name" => "ui.create", "__source__" => :registry} = candidate, role, ctx) do
+    home? = HomeSpaces.enabled?(ctx)
+
+    texts =
+      if role == "router" do
+        %{
+          "summary" => router_summary(),
+          "manual" => router_manual(home?),
+          "input_schema" => router_schema(home?)
+        }
+      else
+        [summary | _] = String.split(description(home?), "\n\n", parts: 2)
+        %{"summary" => summary, "manual" => manual(home?), "input_schema" => schema(home?)}
+      end
+
+    Map.merge(candidate, texts)
+  end
+
+  def describe(candidate, _role, _ctx), do: candidate
+
   def router_summary do
     "Show a structured or interactive result as native declarative Comma UI (`view` + optional `state` + `summary`)."
   end
 
-  def router_schema do
+  def router_schema(home? \\ false) do
     %{
       "type" => "object",
       "additionalProperties" => false,
@@ -84,8 +118,7 @@ defmodule SalixAgent.Tools.DynamicUI do
       "properties" => %{
         "view" => %{
           "type" => "object",
-          "description" =>
-            "Native declarative view tree (Level 4). Root node with `type`: stack, row, grid, surface, divider, text, metric, badge, progress, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation over state keys, and button actions (set, toggle, inc, request, openUrl)."
+          "description" => view_description("router", home?)
         },
         "state" => %{
           "type" => "object",
@@ -110,49 +143,155 @@ defmodule SalixAgent.Tools.DynamicUI do
   ## Views
 
   A `view` tree is the default for every new widget. Comma draws each node natively, with its
-  own type, spacing and colour: quiet neutrals, figures in ink, one accent at most. Compose a
+  own type, spacing and colour: quiet neutrals, figures in ink, and colour where it says something. Compose a
   few nodes; do not restyle them. State keys hold scalars; `{expr}` reads them in any text.
-  - surface {title?, subtitle?, meta?, badge?, tone?, source?, observedAt?, children}: the one frame.
-    Do not nest surfaces.
+  A view takes no `data`: write the values in the nodes or in `state`. Every gap is a word, xs, sm, md or lg, never a number.
+  A `badge` field is a short plain string; only the badge node takes a label object. Quiet text is `muted: true`, not a tone.
+  Every `tone` is one of neutral, brand, info, success, warning, error, and no other word. info is under way, success
+  done or healthy, warning needs care, error failed or late, brand the one thing to look at.
+  Every `status` is one of done, active, waiting, failed, todo: where a thing stands, drawn as its own coloured glyph.
+  Give it to whatever has a state instead of a dot or a word in the title; it brings its tone with it.
+  - surface {title?, icon?, subtitle?, meta?, badge?, status?, people?, tone?, source?, observedAt?,
+    density? compact|comfortable, children}: the one frame, always on a plain ground. Do not nest surfaces.
+  - inset {gap?, children}: a sub-card on the surface, for one thing with its own title and facts, or for equal
+    tiles in a grid. Its title is a `label` text at its top. Do not nest insets or wrap a whole surface in one.
   - stack {gap?, align? start|center|end|stretch, children}, row {gap?, align? start|center|end,
     justify? start|between|end, wrap?, children}, grid {cols 1..4, gap?, children}, divider.
-  - text {text, role? title|heading|body|caption|mono, tone?, muted?, bold?}.
-  - metric {label, value, unit?, delta? {value, direction?, good?}, caption?}: a headline
-    figure. Several metrics sit in a grid.
-  - kv {items: [{label, value, mono?, tone?, badge?}]} (1..24), table {columns (1..6),
-    rows (0..24, each row matching columns length), align? [left|center|right] matching columns
-    length}, badge {label, tone?}, progress {label?, value, max?, valueText?, tone?}.
-  - chart {chart bar|line, labels (1..64), values | series (1..4 {name, values, tone?}),
-    title?, unit?}: a line is a smooth ink curve with its latest point marked; bars are
-    pills with the peak solid. Values close together start from a floor under them.
+  - text {text, role? title|heading|body|caption|label|mono, tone?, muted?, bold?, lines? 1..6, emphasis? [phrase]}:
+    `label` is one quiet line of small capitals over a figure or a section; `lines` cuts the text with an ellipsis;
+    `emphasis` sets those exact phrases of a quiet sentence in ink.
+  - metric {label?, value, unit?, delta? {value, direction? up|down|flat, good?}, caption?}: a headline figure, such as
+    72,000 or 20–25%, never a sentence. Several metrics sit in a grid at one size. A currency sign is the `unit` and is
+    set before the figure. A bare degree sign belongs in `value` (4°).
+  - gauge {value, min?, max?, valueText?, label?, ends? [start, end], style? ring|arc, tone?}: one value on a scale, with
+    its figure in the middle: a share done, a temperature between today's low and high, a score. min is 0 and max 100
+    unless you set them; valueText is at most 16 characters.
+  - progress {label?, value, max?, valueText?, tone?, steps? 2..12 | segments? [{label, value, valueText?, tone?}] (2..6)}:
+    one bar. `steps` cuts it into equal pieces for things you count, such as checks or lessons. `segments` in place of
+    `value` shares one bar out with a key, such as storage or budget; what is left of `max` stays empty.
+  - kv {items: [{label, value, mono?, tone?, badge?}]} (1..24): short settled facts. A value that is a sentence goes under
+    its label; text says it better.
+  - table {columns (1..6), rows (0..24), align? [left|center|right] one per column}: every row holds exactly as many
+    cells as there are columns; pass null for an empty one. badge {label, status?, tone?}.
+  - list {marker? dot|bar|number, items: [{title, subtitle?, lead?, icon?, status?, people?, tone?, meta?, at?, badge?, when?,
+    action?}] (1..24)}: things of one kind, such as commits, meetings, to-dos or a queue. A row leads with its icon, else
+    its status, else the face of its one person, else a dot in its tone; status and faces that do not lead end it. A day or an itinerary is `marker: "bar"` with each time in `lead` (at most 16 characters). Steps to
+    follow are `marker: "number"`, one step a title; do not type the numbers yourself. `at` is an ISO time shown as how
+    long ago, `meta` is any other short end text. An item's `when` picks which rows a size shows.
+  - people is a list of up to 12 names, such as ["Lin", "Mei"]: who wrote, owns or joins it. Each name is drawn as a
+    face in its own colour, so do not write the names again in the text.
+  - icon is one of sun, moon, cloud, partly-cloudy, rain, snow, clock, calendar, location, bell, check, info, tag,
+    train, airplane, car, shopping-bag; or a service, drawn as its own logo: github, linear, slack, notion, figma,
+    stripe, google, gmail, google-calendar, google-drive, google-meet, zoom, microsoft-teams, outlook, telegram, wechat,
+    feishu, dropbox, hubspot. Name the service a thing comes from.
+  - chart {chart bar|line|dots, labels (1..64), values | series (1..4 {name, values, tone?}), title?, unit?, tone?,
+    highlight?, max?, from?}: a line is a smooth curve with its latest point marked; bars are pills with the peak solid;
+    dots are a day or an item each, filled by its value (0 is empty), for a streak or attendance. `highlight` names the
+    label that matters now. `max` shows how full each bar or dot is. `from` gives each bar's start, for ranges such as
+    lows to highs. In a tile, and with dots, highlight, max or from, the chart is a small drawing without a grid.
   - diff {title?, segments: [{kind same|add|del, text}]}: a draft against its revision.
   - range_bar {label?, min, max, ranges: [{label?, start, end, tone?}] (1..8),
     ticks?: [string] (<=13, <=24 chars)}: one row per range on a shared scale, such as working
     hours across time zones.
   - svg {viewBox "minX minY w h", ariaLabel?, shapes (1..64)}: a small diagram. Shapes:
     path {d}, circle {cx, cy, r}, line {x1, y1, x2, y2}, rect {x, y, width, height, rx?},
-    polyline|polygon {points}, text {x, y, text, anchor?, size?}; each with tone? (neutral,
-    muted, brand, success, warning, error), fill?, dash?, strokeWidth?, opacity?. No colours,
-    URLs, styles or scripts.
+    polyline|polygon {points}, text {x, y, text, anchor? start|middle|end, size?}; each with tone? (any tone, or muted),
+    fill?, dash?, strokeWidth?, opacity?. A filled shape under words is drawn as a light wash. No colours, URLs, styles
+    or scripts.
   - Controls bind a state key: stepper {bind, label, min, max, step?, unit?} for a small
     count, slider {bind, label, min, max, step?, unit?} for a wide range,
-    segmented {bind, options: [{value, label}] (2..6), label?} to switch what `when` shows,
-    toggle {bind, label, note?, style? switch|check}, tabs {id, bind?, active?, items:
-    [{id, label, body: [node]}]}, collapse {title, subtitle?, open?, bind?, body: [node]}.
+    segmented {bind, options: [{value, label}] (2..6), label?} to switch what `when` shows or to
+    take an answer (start its key at "" and nothing is chosen yet),
+    toggle {bind, label, note?, style? switch|check}, tabs {bind?, active?, items:
+    [{id, label, body: [node]}] (1..8)} where `bind` and `active` hold an item's id, collapse {title, subtitle?, open?,
+    bind?, body: [node]}.
   - button {label, variant? primary|secondary|ghost, action: single object
-    {set|toggle|inc {by, min, max}|request|openUrl}}: one primary button at most.
-    link {label, href, detail?}.
+    {set|toggle|inc {by, min, max}|request|openUrl|expand}}: one primary button at most.
+    link {label, href, detail?}. A list item takes the same action.
+    `request` drafts its text into the chat for the person to send; `{key}` puts one value in it and `{$state}` every
+    state key as a `key: value` line, so an answered form reaches you in full. `expand: true` opens a Home widget as a
+    full workspace; it shows only in regular and large.
+
+  ### Draw it
+
+  Say with a drawing what a drawing says faster than words. Find the one thing the person looks for, make it the only
+  large figure, and put one small drawing or one sub-card beside it. Choose the drawing by what the numbers mean:
+  - how it changes over time: a line, with `highlight` at now;
+  - amounts per day or per item: bars; a range each: bars with `from`; how full each is: bars with `max`;
+  - done or not, day by day: dots;
+  - one value within its limits: a gauge; how far along: progress, with `steps` when they are counted;
+  - parts of one whole: progress with `segments`;
+  - two or three things compared: metrics in a grid, in insets when each is a thing of its own;
+  - what happens when: a list with `marker: "bar"`; what to do in order: a list with `marker: "number"`.
+  Put who, where from and how it stands in marks, not words: `people`, a service `icon`, `status`. Leave a drawing
+  without a `tone`: it is drawn in ink, and on Home in the colour of the Space it stands in. Name success, warning or
+  error only where the colour is the message, such as a check that failed or a stock that runs short; never for the
+  subject, and never info on a drawing. Status glyphs and logos bring their own colour.
+  Do not say the same number twice, in words and in a drawing. Do not invent values to fill a drawing: without a series
+  there is no chart. These are ways to draw, not layouts to copy: two different results do not look alike.
+
+  ## Home widgets
+
+  A result the person keeps looking at (a Loop's latest run, a Schedule's day, a custom Home widget) is pinned to Home
+  as a tile. Give it one view that suits every place it can be drawn. `$size` in a `when` is that place:
+  - regular, one square cell, 122 by 100 points under its head: one figure and one small drawing, or a gauge alone, or
+    one figure and one row of a list. Two parts at most. No controls, no inset, no paragraph.
+  - large, the full row, 288 wide and as tall as what it holds, from 100 to 266 under its head: the figure beside its
+    drawing in a grid of two, then one more part: insets in a grid, an inset with a list of up to three rows, or a
+    shared bar. Three parts at most. A short widget stays one cell high.
+  - expanded, the opened workspace, and chat, a message: everything, with the controls and the whole list. A message
+    shows what expanded shows unless a condition names chat.
+  What does not fit a tile is dropped whole, from the last part, so choose what each size shows; do not shrink one
+  layout. In large a figure with its caption takes 62 points, a small chart 76, an inset with a figure 68, a row 32, a
+  shared bar 36, a button 32, and 12 stand between parts.
+  `$size=large|expanded` holds at any size it names and `$size!=regular` at any other. Without a condition a node shows
+  everywhere. In a tile the title is one quiet line of small capitals and `regular` shows only it and the icon: keep it
+  to two or three words, and give a metric a `label` only when the title does not already name it. Add an `expand`
+  button or item when the opened view holds more.
+
+  Start from what the thing is, not from a table of its fields:
+  - A monitored stream (releases, commits, alerts): regular how many are new over bars by day; large the newest one
+    beside those bars, then an inset with the last rows and their `at`.
+  - Checks, builds, a release: regular a ring of how many passed, or the count over `steps`; large the bar with what is
+    left in words, then an inset with what is running or failed.
+  - Weather or readings: regular a gauge between the day's ends; large the figure beside the hours ahead, then insets.
+  - A business figure: regular the figure over its line; large the figure with its change beside the line, then its parts
+    as `segments`.
+  - A schedule: regular the next time and one row; large the day as a list with bars.
+  - A habit or a checklist: regular the count over dots; large two figures over dots, and the button that marks today.
+  - A form, review or blind test: regular an arc of how many are done; large where it stands and an `expand` button;
+    expanded the question, segmented choices bound to state, and one primary button whose `request` carries `{$state}`.
+  A kv or a plain list of sentences is not the layout of a tile.
   """
 
-  def router_manual do
+  defp views_manual(true), do: @views_manual
+  defp views_manual(false), do: Level4.views_manual()
+
+  defp view_description(role, false), do: Level4.view_description(role)
+
+  defp view_description("router", true),
+    do:
+      "Native declarative view tree. Root node with `type`: stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, gauge, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation over state keys, actions (set, toggle, inc, request, openUrl, expand), and `$size` conditions ($size=regular, $size=large|expanded, $size!=regular) that lay one view out for each Home widget size."
+
+  defp view_description(_role, true),
+    do:
+      "The default for every new widget: a native declarative view tree (mutually exclusive with html/script). Root node with `type`: stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, gauge, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports reactive `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation (arithmetic + - * / () round floor ceil abs min max over state keys), actions (set, toggle, inc, request, openUrl, expand), and `$size` conditions ($size=regular, $size=large|expanded, $size!=regular) that lay one view out for each Home widget size. Help lists each node's fields and the widget sizes."
+
+  defp data_description(false), do: Level4.data_description()
+
+  defp data_description(true),
+    do:
+      "Only with html and script; a view takes none. Already fetched data. No secrets. Include the source and the observation time, as an ISO time, for current facts."
+
+  def router_manual(home? \\ false) do
     String.trim("""
     #{router_summary()}
-    #{@views_manual}
+    #{views_manual(home?)}
     Returns `{"ui_ref", "content"}`. Put the returned `content` block unchanged into `im_api.internal.send_message`'s `content` array alongside a brief conclusion (do not duplicate widget rows in text). After one validation repair failure, deliver plain text instead.
     """)
   end
 
-  def schema do
+  def schema(home? \\ false) do
     %{
       "type" => "object",
       "additionalProperties" => false,
@@ -160,8 +299,7 @@ defmodule SalixAgent.Tools.DynamicUI do
       "properties" => %{
         "view" => %{
           "type" => "object",
-          "description" =>
-            "The default for every new widget: a native declarative view tree (Level 4, mutually exclusive with html/script). Root node with `type`: stack, row, grid, surface, divider, text, metric, badge, progress, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports reactive `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation (arithmetic + - * / () round floor ceil abs min max over state keys), and button actions (set, toggle, inc, request, openUrl). Help lists each node's fields."
+          "description" => view_description("worker", home?)
         },
         "state" => %{
           "type" => "object",
@@ -184,8 +322,7 @@ defmodule SalixAgent.Tools.DynamicUI do
         },
         "data" => %{
           "type" => "object",
-          "description" =>
-            "Already fetched data. No secrets. Include the source and the observation time, as an ISO time, for current facts."
+          "description" => data_description(home?)
         },
         "summary" => %{
           "type" => "string",
@@ -201,7 +338,9 @@ defmodule SalixAgent.Tools.DynamicUI do
   end
 
   def create(args, ctx) do
-    case validate(args, declarative_only: router_role?(ctx)) do
+    opts = [declarative_only: router_role?(ctx), home: HomeSpaces.enabled?(ctx)]
+
+    case validate(args, opts) do
       {:ok, payload} ->
         persist(payload, ctx)
 
@@ -215,9 +354,15 @@ defmodule SalixAgent.Tools.DynamicUI do
     end
   end
 
+  @doc """
+  Checks the arguments and answers the payload to store. A view may use what came
+  with Home Spaces only with `home: true`.
+  """
   def validate(args, opts \\ [])
 
   def validate(args, opts) when is_map(args) and is_list(opts) do
+    home? = Keyword.get(opts, :home, false)
+
     if Keyword.get(opts, :declarative_only, false) do
       has_legacy_keys = Enum.any?(~w(html script data), &Map.has_key?(args, &1))
 
@@ -226,11 +371,11 @@ defmodule SalixAgent.Tools.DynamicUI do
          "Router ui.create requires a declarative view (html, script, and data are not allowed)",
          "Pass view, optional flat scalar state, and summary"}
       else
-        validate_declarative(args)
+        validate_declarative(args, home?)
       end
     else
       if Map.has_key?(args, "view") and not is_nil(args["view"]) do
-        validate_declarative(args)
+        validate_declarative(args, home?)
       else
         validate_legacy(args)
       end
@@ -250,16 +395,18 @@ defmodule SalixAgent.Tools.DynamicUI do
   defp router_role?(ctx) when is_map(ctx), do: ctx[:role] == "router" or ctx["role"] == "router"
   defp router_role?(_ctx), do: false
 
-  defp validate_declarative(args) do
+  defp validate_declarative(args, home?) do
     has_legacy_markup =
       (is_binary(args["html"]) and String.trim(args["html"]) != "") or
         (is_binary(args["script"]) and String.trim(args["script"]) != "")
+
+    args = if home?, do: %{args | "view" => DynamicUIView.complete(args["view"])}, else: args
 
     payload =
       args
       |> Map.take(~w(view state summary previous_ui_ref))
       |> Map.reject(fn {key, value} -> key in ["state", "previous_ui_ref"] and is_nil(value) end)
-      |> Map.put("version", @levels["features"]["viewTree"] || @levels["level"])
+      |> Map.put("version", @levels["features"]["viewTree"])
 
     cond do
       has_legacy_markup ->
@@ -285,11 +432,25 @@ defmodule SalixAgent.Tools.DynamicUI do
         {:error, "payload", "The UI exceeds 256 KiB", "Reduce view nodes and state"}
 
       true ->
-        case DynamicUIView.validate(args["view"], args["state"]) do
-          :ok -> {:ok, payload}
-          error -> error
-        end
+        validate_view(payload, home?)
     end
+  end
+
+  defp validate_view(%{"view" => view} = payload, true) do
+    with :ok <- DynamicUIView.validate(view, payload["state"]),
+         do: {:ok, Map.put(payload, "version", view_level(view))}
+  end
+
+  defp validate_view(%{"view" => view} = payload, false) do
+    with {:ok, view} <- DynamicUIView.Level4.validate(view, payload["state"]),
+         do: {:ok, Map.put(payload, "view", view)}
+  end
+
+  # The lowest level that shows the tree in full, so a view with nothing new
+  # still shows on the clients that already carry level 4.
+  defp view_level(view) do
+    feature = if DynamicUIView.level5?(view), do: "viewWidget", else: "viewTree"
+    @levels["features"][feature]
   end
 
   defp present_data?(nil), do: false
@@ -762,11 +923,11 @@ defmodule SalixAgent.Tools.DynamicUI do
       else: {:error, "A UI supports at most eight charts"}
   end
 
-  def manual do
-    @description <>
+  def manual(home? \\ false) do
+    opening(home?) <>
       "\n" <>
       @presentation <>
-      @views_manual <>
+      views_manual(home?) <>
       """
 
       ## Cards (frozen)
@@ -1046,16 +1207,58 @@ defmodule SalixAgent.Tools.DynamicUI do
         "text" => payload["summary"]
       }
 
+      title = extract_title(payload)
+
       block =
-        case extract_title(payload) do
+        case title do
           nil -> block
-          title -> Map.put(block, "title", title)
+          t -> Map.put(block, "title", t)
         end
+
+      maybe_register_home_ui_view(ctx, ui_ref, payload)
+      maybe_refresh_bound_home_widgets(ctx, origin, ui_ref, payload, title)
 
       {Jason.encode!(%{"ui_ref" => ui_ref, "content" => block}), [event]}
     else
       {:error, reason} -> raise "create dynamic UI: #{inspect(reason)}"
     end
+  end
+
+  defp maybe_register_home_ui_view(ctx, ui_ref, payload) do
+    group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
+
+    if is_binary(group_id) and group_id != "" and is_map(payload) and is_map(payload["view"]) do
+      _ = SalixStore.HomeWidgets.register_ui_view(group_id, ui_ref, payload)
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  defp maybe_refresh_bound_home_widgets(ctx, origin, ui_ref, payload, title) do
+    group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
+    loop_id = origin["loop_id"] || Map.get(ctx, :loop_id) || Map.get(ctx, "loop_id")
+
+    schedule_id =
+      origin["schedule_id"] || Map.get(ctx, :schedule_id) || Map.get(ctx, "schedule_id")
+
+    if is_binary(group_id) and group_id != "" and
+         ((is_binary(loop_id) and loop_id != "") or
+            (is_binary(schedule_id) and schedule_id != "")) do
+      _ =
+        SalixStore.HomeWidgets.refresh_by_source(
+          group_id,
+          %{loop_id: loop_id, schedule_id: schedule_id},
+          ui_ref,
+          payload,
+          title
+        )
+    end
+
+    :ok
+  rescue
+    _ -> :ok
   end
 
   defp extract_title(payload) when is_map(payload) do

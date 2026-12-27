@@ -719,7 +719,7 @@ pub fn set_apps_host(h : Option[AppsHost]) -> Unit {
 // (AppsRoute's `useNewApp`: Home with "Build a Comma app that " in its composer, focused with the caret at its end and
 // the composer's acceptance wave played once)
 fn new_app(m : comma_app_state::AppModel) -> Unit {
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::NewAppDraft(msg("mini_apps_new_prompt"))))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::NewAppDraft("/mini-app-builder ")))
 }
 
 fn reload_app(m : comma_app_state::AppModel, id : String) -> Unit {

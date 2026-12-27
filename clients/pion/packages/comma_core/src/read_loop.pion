@@ -391,6 +391,7 @@ fn Core::took_detail(self : Core, c : ChatState, v : json::Json, etag : String) 
         None => ()
       }
       c.history_known = true
+      self.drain_held_board_cmds()
       self.read_live(c)
       if conversation.kind == "agent_task" {
         c.refresh_needed = false
@@ -469,6 +470,7 @@ fn Core::read_failed(self : Core, c : ChatState, e : comma_protocol::ApiError) -
     read_unstale(c)
   }
   self.ver_chats = self.ver_chats + 1
+  self.drain_held_board_cmds()
 }
 
 fn Core::on_chat_wait(self : Core, conv : String, round : Int, timer : Int) -> Unit {

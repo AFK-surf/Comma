@@ -416,6 +416,7 @@ pub struct ExtraView {
   pub desktop_flags_ready : Bool
   pub proactivity_enabled : Bool
   pub point_to_ask_enabled : Bool
+  pub home_spaces_enabled : Bool
   pub desktop_failures : Array[String]
   pub workspace : String
   pub sessions : Option[Array[comma_protocol::AccountSession]]
@@ -1116,6 +1117,7 @@ pub fn Core::extra(self : Core) -> ExtraView {
     desktop_flags_ready: self.desktop_flags_ready(),
     proactivity_enabled: self.proactivity_enabled(),
     point_to_ask_enabled: self.desktop_flags_ready(),
+    home_spaces_enabled: self.home_spaces_enabled(),
     desktop_failures: self.desktop_failures.copy(),
     workspace: x.workspace,
     sessions: x.sessions,

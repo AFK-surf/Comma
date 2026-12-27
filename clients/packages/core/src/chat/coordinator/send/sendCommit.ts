@@ -106,7 +106,7 @@ export function commitSend(
       const beforeSend = entry.channel.getSnapshot();
       const pendingCount = beforeSend.pending.length;
       const files = input.files?.map((file) => ({
-        data: new Blob([file.bytes]),
+        data: new Blob([file.bytes], file.type ? { type: file.type } : undefined),
         name: file.name,
         size: file.size,
       }));

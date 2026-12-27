@@ -3199,6 +3199,31 @@ fn chat_files_of_view(v : comma_core::ChatView) -> Array[comma_app_state::ChatFi
   chat_files_of_rows(v.rows, v.hosted)
 }
 
+fn chat_file_blobs_of_rows(rows : Array[comma_core::ChatRow]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for r in rows {
+    match r {
+      comma_core::ChatRow::Message(msg) => {
+        if msg.is_hidden_in_chat() {
+          continue
+        }
+        for i, part in msg.content {
+          match part {
+            comma_protocol::ContentPart::Attachment(_, block) =>
+              match comma_protocol::salix_blob_ref(block) {
+                Some((uuid, _, _)) if uuid != "" => out.push(("att:" + msg.message_id + ":" + i.to_string(), uuid))
+                _ => ()
+              }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
 fn chat_files_of_rows(rows : Array[comma_core::ChatRow], hosted : Bool) -> Array[comma_app_state::ChatFile] {
   let out : Array[comma_app_state::ChatFile] = []
   for r in rows {
@@ -3794,6 +3819,7 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
     let origins : Array[(String, Array[comma_app_state::Message])] = []
     let origin_files : Array[comma_app_state::ChatFile] = []
     let origin_srcs : Array[comma_app_state::ChatSource] = []
+    let blobs : Array[(String, String)] = []
     for c in shown {
       let (_, cid, v, task) = c
       conv_key = conv_key + cid + "\u{0}"
@@ -3802,6 +3828,7 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
         if comma_app_state::doc_named(f.name) { sources.push((f.message, v.group_id, cid)) }
       }
       fs.extend(files)
+      blobs.extend(chat_file_blobs_of_rows(v.rows))
       rs.extend(chat_replies_of_view(v))
       rps.extend(chat_reply_previews_of_view(v))
       qas.extend(chat_question_answers_of_view(v))
@@ -3854,6 +3881,7 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
       x.files_for = conv_key
       self.fed(comma_app_state::MoreFeed::DocumentSources(sources))
       self.fed(comma_app_state::MoreFeed::ChatFiles(fs))
+      self.fed(comma_app_state::MoreFeed::ChatFileBlobs(blobs))
     }
     if rs != x.replies || x.replies_for != conv_key {
       x.replies = rs

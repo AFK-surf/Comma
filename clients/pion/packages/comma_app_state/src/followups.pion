@@ -668,6 +668,15 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
         }
         None => none
       }
+    AppAction::ChooseSuggestionDirect(thread, id, key) =>
+      match self.suggestion(thread, id) {
+        Some(s) => {
+          self.clear_suggestions(thread)
+          self.direct_send_set(key, 0, "")
+          [Effect::SendDirect(thread, s.prompt, key, "")]
+        }
+        None => none
+      }
     AppAction::SetReplyTarget(t) => {
       // (in the Router chat with threads, a message's Reply opens its thread beside the chat (Home) or in Home (the
       // floating Router), its composer taking the keyboard: ConversationView.tsx `openReplyThread`'s `host.open`)

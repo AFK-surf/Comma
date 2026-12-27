@@ -224,7 +224,7 @@ defmodule CommaWeb.Whiteboards do
   # --- Collaborator Task Whiteboard Endpoints (strictly pinned to canonical wb_<task_id>)
 
   def collab_show(conn, group_id, task_id) do
-    with_collaborator_access(conn, group_id, task_id, [], fn group_scope, _user ->
+    with_collaborator_access(conn, group_id, task_id, [read_only?: true], fn group_scope, _user ->
       board_id = Whiteboards.canonical_task_board_id(task_id)
 
       case Whiteboards.get(group_scope, board_id) do
@@ -387,6 +387,7 @@ defmodule CommaWeb.Whiteboards do
                run_video_export(
                  ffmpeg,
                  group_scope,
+                 board_id,
                  upload,
                  source_ext,
                  source_title,
@@ -415,7 +416,7 @@ defmodule CommaWeb.Whiteboards do
   end
 
   def collab_upload(conn, group_id, task_id, name) do
-    with_collaborator_access(conn, group_id, task_id, [], fn group_scope, _user ->
+    with_collaborator_access(conn, group_id, task_id, [read_only?: true], fn group_scope, _user ->
       board_id = Whiteboards.canonical_task_board_id(task_id)
       path = "/uploads/" <> to_string(name)
 
@@ -628,6 +629,7 @@ defmodule CommaWeb.Whiteboards do
              run_video_export(
                ffmpeg,
                group_scope,
+               board_id,
                upload,
                source_ext,
                source_title,
@@ -787,10 +789,11 @@ defmodule CommaWeb.Whiteboards do
     case conn.assigns do
       %{comma_user: user, comma_session: session} when is_map(user) and is_map(session) ->
         closed_status = Keyword.get(opts, :closed_status, :not_found)
+        read_only? = Keyword.get(opts, :read_only?, false)
 
         with {:ok, group_scope} <-
                Comma.Collaborations.authorize_member(user, session, group_id, task_id),
-             :ok <- check_collab_task_open(group_scope, task_id, closed_status) do
+             :ok <- check_collab_task_access(group_scope, task_id, read_only?, closed_status) do
           fun.(group_scope, user)
         else
           {:error, reason} -> board_error(conn, reason)
@@ -801,7 +804,11 @@ defmodule CommaWeb.Whiteboards do
     end
   end
 
-  defp check_collab_task_open(group_scope, task_id, closed_status) do
+  defp check_collab_task_access(group_scope, task_id, true, _closed_status) do
+    Comma.Collaborations.readable_task(group_scope, task_id)
+  end
+
+  defp check_collab_task_access(group_scope, task_id, false, closed_status) do
     case Comma.Collaborations.open_task(group_scope, task_id) do
       :ok -> :ok
       {:error, {:conflict, "task_closed"}} -> {:error, closed_status}
@@ -910,8 +917,9 @@ defmodule CommaWeb.Whiteboards do
     Enum.reduce(nodes, MapSet.new(), fn
       %{} = node, acc ->
         asset = if is_map(node["asset"]), do: node["asset"], else: %{}
+        video = if is_map(node["video"]), do: node["video"], else: %{}
 
-        [asset["file_path"], asset["poster_path"], node["source_file_path"]]
+        [asset["file_path"], asset["poster_path"], video["poster_path"], node["source_file_path"]]
         |> Enum.reduce(acc, fn
           path, inner when is_binary(path) and path != "" -> MapSet.put(inner, path)
           _, inner -> inner
@@ -968,7 +976,7 @@ defmodule CommaWeb.Whiteboards do
       filename = binary_part(path, prefix_len, byte_size(path) - prefix_len)
 
       Enum.any?(
-        ["wb-crop-", "wb-upload-", "wb-pin-", "whiteboard-crop-"],
+        ["wb-crop-", "wb-upload-", "wb-pin-", "wb-op-", "wb-export-", "whiteboard-crop-"],
         fn prefix ->
           expected = prefix <> board_id
 
@@ -1276,11 +1284,15 @@ defmodule CommaWeb.Whiteboards do
   end
 
   defp ensure_board_references_upload(group_scope, board_id, path) do
-    with {:ok, %{"board" => board}} <- Whiteboards.get(group_scope, board_id),
-         true <- Whiteboards.board_references_upload_path?(board, path) do
+    if scoped_board_upload_path?(path, board_id) do
       :ok
     else
-      _ -> {:error, :not_found}
+      with {:ok, %{"board" => board}} <- Whiteboards.get(group_scope, board_id),
+           true <- Whiteboards.board_references_upload_path?(board, path) do
+        :ok
+      else
+        _ -> {:error, :not_found}
+      end
     end
   end
 
@@ -1491,6 +1503,7 @@ defmodule CommaWeb.Whiteboards do
              {:ok, stored, output_mime, layers} <-
                execute_and_store_image_op(
                  action,
+                 board_id,
                  user_prompt,
                  image_config,
                  workspace,
@@ -1620,12 +1633,16 @@ defmodule CommaWeb.Whiteboards do
   end
 
   defp read_source_image(group_scope, source_file_path) do
-    with {:ok, mime} <- source_image_mime(source_file_path) do
+    with {:ok, fallback_mime} <- source_image_mime(source_file_path) do
       max_bytes = Comma.GroupFiles.max_upload_bytes()
 
       case Comma.Salix.Client.impl().read_agent_file(group_scope, source_file_path, max_bytes) do
-        {:ok, bytes} when is_binary(bytes) and byte_size(bytes) <= max_bytes ->
-          {:ok, mime, bytes}
+        {:ok, <<>>} ->
+          {:error, {:bad_request, "source image is empty"}}
+
+        {:ok, bytes}
+        when is_binary(bytes) and byte_size(bytes) > 0 and byte_size(bytes) <= max_bytes ->
+          {:ok, detect_image_mime(bytes) || fallback_mime, bytes}
 
         {:ok, _bytes} ->
           {:error, :too_large}
@@ -1641,6 +1658,44 @@ defmodule CommaWeb.Whiteboards do
       end
     end
   end
+
+  defp detect_image_mime(<<137, 80, 78, 71, 13, 10, 26, 10, _::binary>>), do: "image/png"
+  defp detect_image_mime(<<0xFF, 0xD8, 0xFF, _::binary>>), do: "image/jpeg"
+  defp detect_image_mime(<<"RIFF", _::little-32, "WEBP", _::binary>>), do: "image/webp"
+
+  defp detect_image_mime(<<version::binary-size(6), _::binary>>)
+       when version in ["GIF87a", "GIF89a"],
+       do: "image/gif"
+
+  defp detect_image_mime(_), do: nil
+
+  defp image_input_filename(source_file_path, source_mime) do
+    basename = Path.basename(source_file_path)
+    ext = String.downcase(Path.extname(basename))
+
+    if mime_matches_extension?(source_mime, ext) do
+      basename
+    else
+      stem =
+        case Path.rootname(basename) do
+          "" -> "image"
+          root -> root
+        end
+
+      stem <> image_extension_for_mime(source_mime)
+    end
+  end
+
+  defp mime_matches_extension?("image/png", ".png"), do: true
+  defp mime_matches_extension?("image/jpeg", ext) when ext in [".jpg", ".jpeg"], do: true
+  defp mime_matches_extension?("image/webp", ".webp"), do: true
+  defp mime_matches_extension?("image/gif", ".gif"), do: true
+  defp mime_matches_extension?(_, _), do: false
+
+  defp image_extension_for_mime("image/jpeg"), do: ".jpg"
+  defp image_extension_for_mime("image/webp"), do: ".webp"
+  defp image_extension_for_mime("image/gif"), do: ".gif"
+  defp image_extension_for_mime(_), do: ".png"
 
   defp source_image_mime(path) do
     case String.downcase(Path.extname(path)) do
@@ -1719,8 +1774,11 @@ defmodule CommaWeb.Whiteboards do
     if is_list(layers), do: Map.put(base, "layers", layers), else: base
   end
 
+  @split_layers_timeout_ms 115_000
+
   defp execute_and_store_image_op(
          "split_layers",
+         board_id,
          user_prompt,
          image_config,
          workspace,
@@ -1733,48 +1791,70 @@ defmodule CommaWeb.Whiteboards do
          source_mime,
          source_bytes
        ) do
-    with {:ok, fg_bytes, fg_mime} <-
+    layer_specs = [
+      {:foreground, "split_layers_foreground", request_id <> ":foreground"},
+      {:background, "split_layers_background", request_id <> ":background"}
+    ]
+
+    parallel_result =
+      layer_specs
+      |> SystemsClock.async_stream_nolink(
+        fn {layer_key, layer_action, layer_request_id} ->
+          {layer_key,
            execute_image_op(
-             "split_layers_foreground",
+             layer_action,
              user_prompt,
              image_config,
              workspace,
              router_agent_id,
              user,
-             request_id <> ":foreground",
+             layer_request_id,
              source_file_path,
              source_mime,
              source_bytes
-           ),
-         {:ok, bg_bytes, bg_mime} <-
-           execute_image_op(
-             "split_layers_background",
-             user_prompt,
-             image_config,
-             workspace,
-             router_agent_id,
-             user,
-             request_id <> ":background",
-             source_file_path,
-             source_mime,
-             source_bytes
-           ),
-         fg_filename =
+           )}
+        end,
+        max_concurrency: 2,
+        ordered: false,
+        timeout: @split_layers_timeout_ms,
+        on_timeout: :kill_task
+      )
+      |> Enum.reduce_while(%{}, fn
+        {:ok, {layer_key, {:ok, bytes, mime}}}, acc ->
+          {:cont, Map.put(acc, layer_key, {bytes, mime})}
+
+        {:ok, {_layer_key, {:error, _} = error}}, _acc ->
+          {:halt, error}
+
+        {:exit, :timeout}, _acc ->
+          {:halt, {:error, {:image_op_failed, :timeout}}}
+
+        {:exit, reason}, _acc ->
+          {:halt, {:error, {:image_op_failed, reason}}}
+      end)
+
+    with %{foreground: {fg_bytes, fg_mime}, background: {bg_bytes, bg_mime}} <- parallel_result,
+         fg_display_name =
            build_image_op_filename(
              source_title,
              source_file_path,
              "split_layers_foreground",
              fg_mime
            ),
-         bg_filename =
+         bg_display_name =
            build_image_op_filename(
              source_title,
              source_file_path,
              "split_layers_background",
              bg_mime
            ),
-         {:ok, fg_stored} <- Comma.GroupFiles.store(group_scope, fg_filename, fg_bytes),
-         {:ok, bg_stored} <- Comma.GroupFiles.store(group_scope, bg_filename, bg_bytes) do
+         {:ok, fg_stored} <-
+           Comma.GroupFiles.store(group_scope, "wb-op-#{board_id}-" <> fg_display_name, fg_bytes),
+         {:ok, bg_stored} <-
+           Comma.GroupFiles.store(group_scope, "wb-op-#{board_id}-" <> bg_display_name, bg_bytes) do
+      fg_stored = Map.put(fg_stored, "name", fg_display_name)
+      bg_stored = Map.put(bg_stored, "name", bg_display_name)
+
       layers = [
         %{
           "label" => "foreground",
@@ -1793,11 +1873,15 @@ defmodule CommaWeb.Whiteboards do
       ]
 
       {:ok, fg_stored, fg_mime, layers}
+    else
+      {:error, _} = error -> error
+      other -> {:error, {:image_op_failed, other}}
     end
   end
 
   defp execute_and_store_image_op(
          action,
+         board_id,
          user_prompt,
          image_config,
          workspace,
@@ -1823,10 +1907,15 @@ defmodule CommaWeb.Whiteboards do
              source_mime,
              source_bytes
            ),
-         output_filename =
+         display_name =
            build_image_op_filename(source_title, source_file_path, action, output_mime),
-         {:ok, stored} <- Comma.GroupFiles.store(group_scope, output_filename, output_bytes) do
-      {:ok, stored, output_mime, nil}
+         {:ok, stored} <-
+           Comma.GroupFiles.store(
+             group_scope,
+             "wb-op-#{board_id}-" <> display_name,
+             output_bytes
+           ) do
+      {:ok, Map.put(stored, "name", display_name), output_mime, nil}
     end
   end
 
@@ -1842,13 +1931,14 @@ defmodule CommaWeb.Whiteboards do
          source_mime,
          source_bytes
        ) do
-    prompt = image_op_prompt(action, user_prompt)
+    provider = image_config_provider(image_config)
+    prompt = image_op_prompt(action, user_prompt, provider)
 
     input_images = [
       %{
         data: source_bytes,
         mime_type: source_mime,
-        filename: Path.basename(source_file_path),
+        filename: image_input_filename(source_file_path, source_mime),
         size: byte_size(source_bytes)
       }
     ]
@@ -1867,15 +1957,42 @@ defmodule CommaWeb.Whiteboards do
         "workspace_id" => workspace.id
       })
 
-    opts = [
-      config: image_config,
-      format: "png",
-      input_images: input_images,
-      allow_api_key: true,
-      entrypoint: "whiteboard_image_op",
-      model_purpose: :image_generation,
-      settlement: "record"
-    ]
+    dimension_opts =
+      case parse_image_dimensions(source_bytes) do
+        {:ok, width, height} ->
+          base = [aspect_ratio: aspect_ratio_for_dimensions(width, height)]
+
+          if provider == "openai",
+            do: Keyword.put(base, :size, openai_size_for_dimensions(width, height)),
+            else: base
+
+        :error ->
+          []
+      end
+
+    provider_opts =
+      case provider do
+        "openai" ->
+          base = [input_fidelity: "high"]
+
+          if action in ["remove_bg", "split_layers_foreground"],
+            do: Keyword.put(base, :background, "transparent"),
+            else: base
+
+        _ ->
+          []
+      end
+
+    opts =
+      [
+        config: image_config,
+        format: "png",
+        input_images: input_images,
+        allow_api_key: true,
+        entrypoint: "whiteboard_image_op",
+        model_purpose: :image_generation,
+        settlement: "record"
+      ] ++ dimension_opts ++ provider_opts
 
     identity = [
       agent_id: router_agent_id,
@@ -1888,10 +2005,16 @@ defmodule CommaWeb.Whiteboards do
 
     case result do
       {:ok, %{b64: b64} = resp} when is_binary(b64) ->
-        decode_image_op_result(b64, resp[:mime_type] || resp["mime_type"])
+        with {:ok, bytes, output_mime} <-
+               decode_image_op_result(b64, resp[:mime_type] || resp["mime_type"]) do
+          maybe_chroma_key_transparency(bytes, output_mime, provider, action)
+        end
 
       {:ok, %{"b64" => b64} = resp} when is_binary(b64) ->
-        decode_image_op_result(b64, resp["mime_type"] || resp[:mime_type])
+        with {:ok, bytes, output_mime} <-
+               decode_image_op_result(b64, resp["mime_type"] || resp[:mime_type]) do
+          maybe_chroma_key_transparency(bytes, output_mime, provider, action)
+        end
 
       {:error, reason} ->
         {:error, {:image_op_failed, reason}}
@@ -1930,33 +2053,182 @@ defmodule CommaWeb.Whiteboards do
   defp normalize_output_mime("image/jpg"), do: "image/jpeg"
   defp normalize_output_mime(_), do: "image/png"
 
-  defp image_op_prompt("remove_bg", _user_prompt),
+  defp image_config_provider(%{"provider" => provider}), do: normalize_image_provider(provider)
+  defp image_config_provider(%{provider: provider}), do: normalize_image_provider(provider)
+  defp image_config_provider(_), do: ""
+
+  defp normalize_image_provider(provider) do
+    case provider |> to_string() |> String.downcase() |> String.trim() do
+      p when p in ["openai", "openai_images", "openai-images"] -> "openai"
+      p when p in ["gemini", "google", "google_gemini", "nano_banana", "nano-banana"] -> "gemini"
+      _ -> ""
+    end
+  end
+
+  @gemini_aspect_ratios [
+    {"1:1", 1.0},
+    {"4:5", 4.0 / 5.0},
+    {"5:4", 5.0 / 4.0},
+    {"3:4", 3.0 / 4.0},
+    {"4:3", 4.0 / 3.0},
+    {"2:3", 2.0 / 3.0},
+    {"3:2", 3.0 / 2.0},
+    {"9:16", 9.0 / 16.0},
+    {"16:9", 16.0 / 9.0}
+  ]
+
+  @openai_image_sizes [
+    {"1024x1024", 1.0},
+    {"1024x1536", 1024.0 / 1536.0},
+    {"1536x1024", 1536.0 / 1024.0}
+  ]
+
+  @doc false
+  @spec parse_image_dimensions(binary()) :: {:ok, pos_integer(), pos_integer()} | :error
+  def parse_image_dimensions(<<137, 80, 78, 71, 13, 10, 26, 10, _::binary>> = bytes),
+    do: parse_dimensions_via_group_files("image/png", bytes)
+
+  def parse_image_dimensions(<<0xFF, 0xD8, _::binary>> = bytes),
+    do: parse_dimensions_via_group_files("image/jpeg", bytes)
+
+  def parse_image_dimensions(<<"RIFF", _::little-32, "WEBP", _::binary>> = bytes),
+    do: parse_dimensions_via_group_files("image/webp", bytes)
+
+  def parse_image_dimensions(<<version::binary-size(6), _::binary>> = bytes)
+      when version in ["GIF87a", "GIF89a"],
+      do: parse_dimensions_via_group_files("image/gif", bytes)
+
+  def parse_image_dimensions(_), do: :error
+
+  defp parse_dimensions_via_group_files(mime, bytes) do
+    case Comma.GroupFiles.image_dimensions(mime, bytes) do
+      {:ok, w, h} when is_integer(w) and w > 0 and is_integer(h) and h > 0 -> {:ok, w, h}
+      _ -> :error
+    end
+  end
+
+  @doc false
+  @spec aspect_ratio_for_dimensions(pos_integer(), pos_integer()) :: String.t()
+  def aspect_ratio_for_dimensions(width, height) when width > 0 and height > 0 do
+    ratio = width / height
+
+    {best, _} =
+      Enum.min_by(@gemini_aspect_ratios, fn {_label, target} ->
+        abs(:math.log(ratio / target))
+      end)
+
+    best
+  end
+
+  @doc false
+  @spec openai_size_for_dimensions(pos_integer(), pos_integer()) :: String.t()
+  def openai_size_for_dimensions(width, height) when width > 0 and height > 0 do
+    ratio = width / height
+
+    {best, _} =
+      Enum.min_by(@openai_image_sizes, fn {_label, target} ->
+        abs(:math.log(ratio / target))
+      end)
+
+    best
+  end
+
+  defp maybe_chroma_key_transparency(bytes, output_mime, "gemini", action)
+       when action in ["remove_bg", "split_layers_foreground"] do
+    case find_ffmpeg() do
+      {:ok, ffmpeg} ->
+        apply_chroma_key_ffmpeg(ffmpeg, bytes, output_mime)
+
+      {:error, _} ->
+        {:ok, bytes, output_mime}
+    end
+  end
+
+  defp maybe_chroma_key_transparency(bytes, output_mime, _provider, _action),
+    do: {:ok, bytes, output_mime}
+
+  defp apply_chroma_key_ffmpeg(ffmpeg, bytes, output_mime) do
+    ext =
+      case output_mime do
+        "image/jpeg" -> ".jpg"
+        "image/webp" -> ".webp"
+        _ -> ".png"
+      end
+
+    with_private_tmp_dir("comma-wb-ckey-", fn dir ->
+      input_path = Path.join(dir, "input" <> ext)
+      output_path = Path.join(dir, "output.png")
+      File.write!(input_path, bytes)
+
+      args = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-y",
+        "-i",
+        input_path,
+        "-frames:v",
+        "1",
+        "-vf",
+        "format=rgba,colorkey=0xFF00FF:0.22:0.08",
+        output_path
+      ]
+
+      with :ok <- run_port_command(ffmpeg, args, @media_normalize_timeout_ms),
+           {:ok, out_bytes} when byte_size(out_bytes) > 0 and out_bytes != bytes <-
+             File.read(output_path) do
+        {:ok, out_bytes, "image/png"}
+      else
+        reason ->
+          Logger.warning("whiteboard chroma-key fallback reason=#{inspect(reason)}")
+          {:ok, bytes, output_mime}
+      end
+    end)
+  end
+
+  defp image_op_prompt("remove_bg", _user_prompt, "gemini"),
+    do:
+      "Keep the exact foreground subject from the input image unchanged in position, pose, proportions, colors, lighting, hair, fur, and fine edge details. Replace only the background with a completely flat, solid, uniform pure magenta (#FF00FF) chroma-key backdrop with zero shadows, gradients, reflections, or patterns."
+
+  defp image_op_prompt("remove_bg", _user_prompt, _provider),
     do:
       "Remove the background cleanly and output a transparent PNG preserving the exact foreground subject, crisp edges, proportions, colors, and fine details without cropping or altering the subject."
 
-  defp image_op_prompt("upscale", _user_prompt),
+  defp image_op_prompt("upscale", _user_prompt, _provider),
     do:
       "Upscale this image to high resolution with crisp, faithful fine details while preserving the exact composition, colors, typography, and subject without inventing new elements."
 
-  defp image_op_prompt("quick_edit", user_prompt) when is_binary(user_prompt),
-    do: user_prompt
+  defp image_op_prompt("quick_edit", user_prompt, _provider) when is_binary(user_prompt),
+    do:
+      "Edit the attached input image precisely according to the user's request. Strictly preserve the original subject's identity, pose, framing, composition, aspect ratio, lighting, and unedited details, applying only the requested change:\n" <>
+        user_prompt
 
-  defp image_op_prompt("split_layers_foreground", user_prompt) do
+  defp image_op_prompt("split_layers_foreground", user_prompt, "gemini") do
+    base =
+      "Isolate the exact foreground subject from the input image without changing its position, pose, proportions, colors, lighting, or fine edge details. Replace only the background with a completely flat, solid, uniform pure magenta (#FF00FF) chroma-key backdrop with zero shadows, gradients, reflections, or patterns."
+
+    append_extra_prompt(base, user_prompt)
+  end
+
+  defp image_op_prompt("split_layers_foreground", user_prompt, _provider) do
     base =
       "Separate the source image cleanly into an isolated foreground subject layer on a transparent PNG background, preserving crisp subject edges, proportions, colors, and fine details."
 
     append_extra_prompt(base, user_prompt)
   end
 
-  defp image_op_prompt("split_layers_background", user_prompt) do
+  defp image_op_prompt("split_layers_background", user_prompt, _provider) do
     base =
       "Remove the foreground subject cleanly from the source image and reconstruct a clean, seamless background-only PNG layer preserving the exact original composition, lighting, perspective, and textures."
 
     append_extra_prompt(base, user_prompt)
   end
 
-  defp image_op_prompt("split_layers", user_prompt),
-    do: image_op_prompt("split_layers_foreground", user_prompt)
+  defp image_op_prompt("split_layers", user_prompt, provider),
+    do: image_op_prompt("split_layers_foreground", user_prompt, provider)
 
   defp build_image_op_filename(source_title, source_file_path, action, output_mime) do
     suffix =
@@ -2149,6 +2421,7 @@ defmodule CommaWeb.Whiteboards do
   defp run_video_export(
          ffmpeg,
          group_scope,
+         board_id,
          upload,
          source_ext,
          source_title,
@@ -2177,16 +2450,16 @@ defmodule CommaWeb.Whiteboards do
              ),
            {:ok, %File.Stat{size: out_size}} when out_size > 0 and out_size <= max_bytes <-
              File.stat(output_path),
-           output_filename = build_video_export_filename(source_title, source_file_path),
+           display_name = build_video_export_filename(source_title, source_file_path),
            {:ok, stored} <-
              Comma.GroupFiles.store_stream(
                group_scope,
-               output_filename,
+               "wb-export-#{board_id}-" <> display_name,
                out_size,
                File.stream!(output_path, 65_536)
              ) do
         output_duration_ms = round((trim_end_ms - trim_start_ms) / playback_rate)
-        {:ok, stored, output_duration_ms}
+        {:ok, Map.put(stored, "name", display_name), output_duration_ms}
       else
         {:ok, %File.Stat{size: out_size}} when out_size > max_bytes ->
           {:error, :too_large}

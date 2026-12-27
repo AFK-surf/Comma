@@ -27,6 +27,7 @@ import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { useTaskReviewSeenMarks } from "../tasks/taskReviewAttention";
 import { useTaskArchive } from "../tasks/useTaskArchive";
 import { InboxActionsMenu } from "./InboxActionsMenu";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
 import { RailResizeHandle, useRailWidth } from "../railResize";
 import { commaInboxConversationRailWidth } from "../shellGeometry";
 import {
@@ -141,12 +142,13 @@ export function InboxView({
 }: InboxViewProps) {
   const locale = useCommaLocale();
   const messages = useCommaMessages();
-  // The reader may widen the list up to half the window; its divider resets it.
-  const railRef = useRef<HTMLElement | null>(null);
-  const { width: railWidth, setWidth: setRailWidth } = useRailWidth(
-    "comma.inboxRailWidth",
-    commaInboxConversationRailWidth
-  );
+  const homeSpaces = useHomeSpacesEnabled();
+  // The rail's own quiet icon button; without either, the Task toolbar's.
+  const iconButtonClassName = homeSpaces
+    ? "comma-chrome-icon-button"
+    : threads
+      ? "comma-inbox-icon-button"
+      : undefined;
   const [filters, setFilters] = useInboxFilters();
   const deletedMarks = useInboxDeletedMarks();
   const markActions = useInboxMarkActions();
@@ -394,12 +396,8 @@ export function InboxView({
       <ToggleButton
         aria-label={messages.inbox_threads_unread_only()}
         className={
-          threads
-            ? "comma-inbox-icon-button"
-            : cx(
-                taskToolbarIconButtonClassName,
-                unreadOnly && "bg-tertiary text-primary"
-              )
+          iconButtonClassName ??
+          cx(taskToolbarIconButtonClassName, unreadOnly && "bg-tertiary text-primary")
         }
         data-testid="inbox-unread-toggle"
         isSelected={unreadOnly}
@@ -425,7 +423,7 @@ export function InboxView({
         if (showsTasks) markActions.markRead(unreadItems);
         if (showsThreads && threads.unread) threads.onMarkAllRead();
       }}
-      triggerClassName={threads ? "comma-inbox-icon-button" : undefined}
+      triggerClassName={iconButtonClassName}
     />
   );
   const filterMenu = (
@@ -437,27 +435,12 @@ export function InboxView({
       scheduleCounts={scheduleCounts}
       ruleSection={ruleSection}
       statusCounts={statusCounts}
-      triggerClassName={threads ? "comma-inbox-icon-button" : undefined}
+      triggerClassName={iconButtonClassName}
     />
   );
 
   return (
-    <aside
-      aria-label={messages.inbox_region()}
-      className="relative flex h-full min-h-0 shrink-0 flex-col bg-main-panel-bg shadow-[inset_-0.5px_0_0_0_var(--color-border-primary)]"
-      data-testid="inbox-conversation-rail"
-      ref={railRef}
-      style={{ flexBasis: railWidth, width: railWidth }}
-    >
-      <RailResizeHandle
-        hint={messages.rail_resize_hint()}
-        label={messages.inbox_rail_resize()}
-        minWidth={commaInboxConversationRailWidth}
-        onWidthChange={setRailWidth}
-        rail={railRef}
-        testId="inbox-rail-resize"
-        width={railWidth}
-      />
+    <InboxRail>
       <ContentHeader
         className={cx("comma-inbox-rail-header", !threads && "justify-between")}
       >
@@ -597,6 +580,52 @@ export function InboxView({
       (section === "threads" || result) ? (
         <InboxState overlay title={messages.inbox_loading()} />
       ) : null}
+    </InboxRail>
+  );
+}
+
+/** What the Inbox's list stands in: the page's sidebar (RouteSplit), or without one a rail of its own. */
+function InboxRail({ children }: { children: ReactNode }) {
+  const messages = useCommaMessages();
+  if (!useHomeSpacesEnabled())
+    return <ResizableInboxRail>{children}</ResizableInboxRail>;
+  return (
+    <section
+      aria-label={messages.inbox_region()}
+      className="relative flex min-h-0 flex-1 flex-col"
+      data-testid="inbox-conversation-rail"
+    >
+      {children}
+    </section>
+  );
+}
+
+function ResizableInboxRail({ children }: { children: ReactNode }) {
+  const messages = useCommaMessages();
+  // The reader may widen the list up to half the window; its divider resets it.
+  const railRef = useRef<HTMLElement | null>(null);
+  const { width: railWidth, setWidth: setRailWidth } = useRailWidth(
+    "comma.inboxRailWidth",
+    commaInboxConversationRailWidth
+  );
+  return (
+    <aside
+      aria-label={messages.inbox_region()}
+      className="relative flex h-full min-h-0 shrink-0 flex-col bg-main-panel-bg shadow-[inset_-0.5px_0_0_0_var(--color-border-primary)]"
+      data-testid="inbox-conversation-rail"
+      ref={railRef}
+      style={{ flexBasis: railWidth, width: railWidth }}
+    >
+      <RailResizeHandle
+        hint={messages.rail_resize_hint()}
+        label={messages.inbox_rail_resize()}
+        minWidth={commaInboxConversationRailWidth}
+        onWidthChange={setRailWidth}
+        rail={railRef}
+        testId="inbox-rail-resize"
+        width={railWidth}
+      />
+      {children}
     </aside>
   );
 }

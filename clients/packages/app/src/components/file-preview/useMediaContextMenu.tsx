@@ -46,6 +46,8 @@ export type MediaMenuSource = {
   attachment?: ConversationFileSource | undefined;
   /** The attachment is of an agent's message: what a Task made, which its board may open. */
   fromAgent?: boolean | undefined;
+  /** Stable blob UUID for cross-surface whiteboard deduplication (Router Chat <-> Task Chat). */
+  blobUuid?: string | null | undefined;
   /** The picture Copy Image puts on the clipboard, when it is not the file itself (a TIFF's decoded PNG). */
   copyImage?: ResolveFileBytes | undefined;
   video?: HTMLVideoElement;
@@ -121,7 +123,8 @@ export function useMediaContextMenu(
   onAttachConversationFiles?: ((files: ChatConversationFile[]) => unknown) | undefined,
   onAddToWhiteboard?:
     | ((source: MediaMenuSource, resolvedBlob?: Blob) => unknown)
-    | undefined
+    | undefined,
+  canAddToWhiteboard?: ((source: MediaMenuSource) => boolean) | undefined
 ) {
   const locale = useCommaLocale();
   const messages = useCommaMessages();
@@ -147,10 +150,12 @@ export function useMediaContextMenu(
       triggerRef.current = event.currentTarget;
       const copyFrame = source.video ? captureVideoFrame(source.video) : undefined;
       sourceRef.current = { ...source, ...(copyFrame ? { copyFrame } : {}) };
-      setMenuKind(source.video ? "video" : "image");
+      setMenuKind(source.video || source.kind === "video" ? "video" : "image");
       setCanCopy(!source.video || Boolean(copyFrame));
       setCanOpenInWhiteboard(
-        !source.video && source.fromAgent === true && !!source.attachment
+        source.fromAgent === true &&
+          Boolean(source.attachment) &&
+          (canAddToWhiteboard ? canAddToWhiteboard(source) : true)
       );
       openAtPointer(
         event.currentTarget,
@@ -159,7 +164,7 @@ export function useMediaContextMenu(
         event.target instanceof Element ? event.target : event.currentTarget
       );
     },
-    [openAtPointer]
+    [canAddToWhiteboard, openAtPointer]
   );
   const act = async (action: MediaContextMenuAction) => {
     const source = sourceRef.current;
@@ -301,7 +306,7 @@ export function useMediaContextMenu(
           ? messages.video_context_menu()
           : messages.image_context_menu(),
       addToContext: messages.image_context_add(),
-      ...(menuKind === "image" && onAddToWhiteboard && canOpenInWhiteboard
+      ...(onAddToWhiteboard && canOpenInWhiteboard
         ? { addToWhiteboard: messages.image_context_add_to_whiteboard() }
         : {}),
       copy:
@@ -336,9 +341,7 @@ export function useMediaContextMenu(
         pointerOffsets={state.pointerOffsets}
         labels={labels}
         canAttach={Boolean(onAttachFiles)}
-        canAddToWhiteboard={
-          Boolean(onAddToWhiteboard) && menuKind === "image" && canOpenInWhiteboard
-        }
+        canAddToWhiteboard={Boolean(onAddToWhiteboard) && canOpenInWhiteboard}
         canCopy={menuKind === "video" ? canCopyFile() : canCopy}
         canCopyFrame={canCopy}
         onAction={onAction}

@@ -1,4 +1,5 @@
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
+import { cx } from "@comma/ui/components/utils";
 import { Outlet, useNavigate, useParams } from "@tanstack/react-router";
 import {
   useCallback,
@@ -13,6 +14,8 @@ import {
   useProductInboxProjection,
 } from "../../product-inbox";
 import { useSelectWorkspace, useWorkspacePreference } from "../activeWorkspace";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
+import { RouteSplit } from "../shell/RouteSplit";
 import { TaskSequenceSourceProvider } from "../tasks/taskSequence";
 import { useResetInboxLoopRuleOnWorkspaceChange } from "./filters/InboxFiltersState";
 import { InboxState, InboxView, type InboxViewThreads } from "./InboxView";
@@ -30,6 +33,7 @@ import type { InboxSection } from "./threads/inboxSection";
 /** Product inbox route backed by the host-owned cross-platform projection. */
 export function InboxRoute() {
   const locale = useCommaLocale();
+  const homeSpaces = useHomeSpacesEnabled();
   const params = useParams({ strict: false }) as {
     conversationId?: string;
     requestId?: string;
@@ -88,7 +92,13 @@ export function InboxRoute() {
   const threads: InboxViewThreads | undefined = threadsEnabled
     ? {
         failed: threadValue?.status === "error",
-        filterMenu: <InboxThreadsFilterMenu className="comma-inbox-icon-button" />,
+        filterMenu: (
+          <InboxThreadsFilterMenu
+            className={
+              homeSpaces ? "comma-chrome-icon-button" : "comma-inbox-icon-button"
+            }
+          />
+        ),
         hasMore: threadValue?.hasMore ?? false,
         items: threadItems,
         hiddenCount: rail.hiddenCount,
@@ -169,7 +179,10 @@ export function InboxRoute() {
 
   if (!result) {
     return (
-      <div data-testid="inbox-loading">
+      <div
+        className={homeSpaces ? "flex min-h-0 flex-1 flex-col" : undefined}
+        data-testid="inbox-loading"
+      >
         <InboxView
           result={null}
           selectedConversationId={params.conversationId}
@@ -195,20 +208,50 @@ export function InboxRoute() {
   );
 }
 
-/** Figma 379:5179 — Inbox conversation rail plus the selected conversation. */
+/** The Inbox's list and, beside it, what it opens: on the chrome and on the canvas in the Home Spaces shell. */
 export function InboxWorkspace({ children }: { children?: ReactNode }) {
   const messages = useCommaMessages();
+  const homeSpaces = useHomeSpacesEnabled();
+  const params = useParams({ strict: false }) as {
+    conversationId?: string;
+    invitationId?: string;
+    requestId?: string;
+    rootMessageId?: string;
+  };
+  const opened =
+    params.conversationId ??
+    params.requestId ??
+    params.invitationId ??
+    params.rootMessageId ??
+    null;
+  const detail = <InboxDetailPane>{children ?? <Outlet />}</InboxDetailPane>;
 
   return (
     <section
       aria-label={messages.inbox_title()}
-      className="flex min-h-0 w-full min-w-0 flex-1 bg-main-panel-bg [&_.comma-chat-column]:max-w-none [&_.comma-chat-composer-frame]:max-w-none [&_.comma-chat-thread]:pt-md"
+      className={cx(
+        "flex min-h-0 w-full min-w-0 flex-1 [&_.comma-chat-column]:max-w-none [&_.comma-chat-composer-frame]:max-w-none [&_.comma-chat-thread]:pt-md",
+        !homeSpaces && "bg-main-panel-bg"
+      )}
       data-testid="inbox-workspace"
     >
       <TaskSequenceSourceProvider>
         <InboxLaunchProvider>
-          <InboxRoute />
-          <InboxDetailPane>{children ?? <Outlet />}</InboxDetailPane>
+          {homeSpaces ? (
+            <RouteSplit
+              canvasPage={opened}
+              label={messages.inbox_title()}
+              page="inbox"
+              sidebar={<InboxRoute />}
+            >
+              {detail}
+            </RouteSplit>
+          ) : (
+            <>
+              <InboxRoute />
+              {detail}
+            </>
+          )}
         </InboxLaunchProvider>
       </TaskSequenceSourceProvider>
     </section>

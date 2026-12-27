@@ -41,6 +41,7 @@ import {
   ChevronTopSmallIcon,
   CopyIcon,
 } from "../icons";
+import { useThemeScopeAttributes } from "../theme-scope";
 import { cx } from "../utils";
 import { ScrollArea } from "../scroll-area";
 import { renderCodeHighlightInWorker } from "./shikiHighlightWorkerClient";
@@ -4558,7 +4559,11 @@ export const MarkdownStream = ({
   isDark: isDarkProp,
   ...props
 }: MarkdownStreamProps) => {
-  const contextIsDark = useContext(MarkdownStreamDarkContext);
+  const appIsDark = useContext(MarkdownStreamDarkContext);
+  const themeScope = useThemeScopeAttributes();
+  const contextIsDark = themeScope
+    ? themeScope["data-theme"] === "Dark mode"
+    : appIsDark;
   const isDark = isDarkProp ?? contextIsDark;
   // High-frequency streamed output is immediately readable. Blur playback is
   // retained only when a caller explicitly requests it.

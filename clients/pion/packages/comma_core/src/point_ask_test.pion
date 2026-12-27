@@ -93,6 +93,7 @@ test "point_ask: only this turn may finish, including pre-ack messages, mixed ba
   debug_assert(turn.answer([late], session, activity=Some(mixed_act)) == PointAnswer::MixedPending, "mixed activity marks pending")
   let mixed = ChatRow::Message(make_assistant_msg("mix","private",Some(["B","outside"])))
   debug_assert(turn.answer([mixed],session) == PointAnswer::Mixed, "suppress mixed text")
+  debug_assert(turn.answer([mixed,reply],session) == PointAnswer::Answer("reply","second"), "prefer exact reply over earlier mixed")
   let missing = ChatRow::Message(make_assistant_msg("unknown","private",None))
   debug_assert(turn.answer([missing],session) == PointAnswer::Unknown, "missing")
   debug_assert(turn.answer([missing,reply],session) == PointAnswer::Answer("reply","second"), "prefer known")

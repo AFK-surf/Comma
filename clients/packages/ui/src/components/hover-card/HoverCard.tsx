@@ -41,6 +41,7 @@ import {
   useOverlayBoundary,
   useOverlayBoundaryElement,
 } from "../portal";
+import { themeScopedProps, useThemeScopeAttributes } from "../theme-scope";
 import { cx } from "../utils";
 import { uiClock } from "../../clock";
 import { spacing } from "../../tokens/spacing";
@@ -342,7 +343,15 @@ type HoverCardTooltipProps = Omit<
 };
 
 function HoverCardTooltip({ boundaryRef, ...props }: HoverCardTooltipProps) {
-  if (!boundaryRef) return <AriaTooltip {...props} {...cardPressHandlers} />;
+  const themeScope = useThemeScopeAttributes();
+  if (!boundaryRef)
+    return (
+      <AriaTooltip
+        {...props}
+        {...themeScopedProps(themeScope, props.style)}
+        {...cardPressHandlers}
+      />
+    );
   return <BoundedTooltip {...props} boundaryRef={boundaryRef} />;
 }
 
@@ -384,6 +393,7 @@ function BoundedTooltipContent({
   isExiting: boolean;
   tooltipRef: RefObject<HTMLDivElement | null>;
 }) {
+  const themeScope = useThemeScopeAttributes();
   const state = useContext(TooltipTriggerStateContext)!;
   const boundaryElement = useOverlayBoundaryElement(boundaryRef, true);
   const { overlayProps, placement, updatePosition } = useOverlayPosition({
@@ -419,8 +429,11 @@ function BoundedTooltipContent({
       data-instant={props["data-instant"]}
       data-placement={placement ?? undefined}
       data-slot="hover-card"
+      data-theme={themeScope?.["data-theme"]}
+      data-theme-scope={themeScope?.["data-theme-scope"]}
       ref={tooltipRef}
       style={{
+        ...themeScope?.style,
         ...overlayProps.style,
         ...(boundaryMaxWidth !== undefined ? { maxWidth: boundaryMaxWidth } : {}),
       }}

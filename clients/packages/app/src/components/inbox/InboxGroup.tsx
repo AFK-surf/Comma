@@ -163,7 +163,7 @@ export const InboxRow = memo(function InboxRow({
         ]
           .filter(Boolean)
           .join(", ")}
-        className="block rounded-xl no-underline outline-none focus-visible:shadow-focus-gray"
+        className="block rounded-[var(--comma-inbox-item-radius,var(--radius-xl))] no-underline outline-none focus-visible:shadow-focus-gray"
         data-task-status={status}
         data-testid="inbox-item"
         onClick={onOpen}
@@ -202,7 +202,7 @@ export const InboxRow = memo(function InboxRow({
             said ? speakerName : (requester ?? inboxOriginLabel(messages, origin))
           }
           {...(said
-            ? { badge: <PeopleGroupFilledIcon />, badgeTone: "brand" as const }
+            ? { badge: <PeopleGroupFilledIcon />, badgeTone: "purple" as const }
             : inboxStatusBadge(statusBucket))}
           eyebrow={eyebrow}
           footer={footer}
@@ -238,7 +238,11 @@ export const InboxRow = memo(function InboxRow({
         aria-haspopup="menu"
         aria-label={messages.inbox_item_actions()}
         className={cx(
-          "absolute bottom-md right-lg inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-quaternary-hover hover:text-sidebar-icon-primary focus-visible:shadow-focus-gray aria-expanded:bg-quaternary-hover aria-expanded:text-sidebar-icon-primary [&_svg]:size-3.5",
+          "absolute right-lg inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-quaternary-hover hover:text-sidebar-icon-primary focus-visible:shadow-focus-gray aria-expanded:bg-quaternary-hover aria-expanded:text-sidebar-icon-primary [&_svg]:size-3.5",
+          // Level with the row's last line.
+          eyebrow
+            ? "bottom-md"
+            : "bottom-[var(--comma-inbox-item-padding,var(--spacing-md))]",
           menu.isOpen
             ? "opacity-100"
             : "pointer-events-none opacity-0 group-hover/inbox-row:pointer-events-auto group-hover/inbox-row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"

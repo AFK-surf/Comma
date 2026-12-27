@@ -355,7 +355,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
         |> Enum.uniq_by(& &1["id"])
         |> Enum.take(40)
         |> Enum.map(fn item ->
-          {attendee_count, others} = calendar_other_attendees(item)
+          {attendee_count, others, structured_attendees} = calendar_other_attendees(item)
           summary = others |> Enum.join(", ") |> String.slice(0, 240)
           clean_desc = SalixMeet.CalendarPreparation.strip_legacy_block(item["description"])
           {meeting_platform, meeting_url} = google_calendar_meeting_link(item, clean_desc)
@@ -367,6 +367,12 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
           |> Map.put("organizerSelf", organizer_self)
           |> then(&if(summary != "", do: Map.put(&1, "attendeesSummary", summary), else: &1))
           |> then(
+            &if(structured_attendees != [],
+              do: Map.put(&1, "attendees", structured_attendees),
+              else: &1
+            )
+          )
+          |> then(
             &if(is_binary(meeting_url),
               do:
                 &1
@@ -377,7 +383,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
           )
           |> CommaWeb.RecommendationSourceContext.attach(~w(status description location))
           |> Map.take(
-            ~w(id summary htmlLink start end attendeeCount attendeesSummary meetingUrl meetingPlatform organizerSelf context)
+            ~w(id summary htmlLink start end attendeeCount attendeesSummary attendees meetingUrl meetingPlatform organizerSelf context)
           )
           |> RecommendationSourceQuote.put(
             title: item["summary"],
@@ -1394,8 +1400,32 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
         end
       end)
 
-    {length(eligible), summary_entries}
+    structured_attendees =
+      eligible
+      |> Enum.flat_map(fn attendee ->
+        name = sanitize_attendee_text(attendee["displayName"], 120)
+        email = sanitize_attendee_text(attendee["email"], 254)
+
+        entry =
+          %{}
+          |> then(&if(name != "", do: Map.put(&1, "name", name), else: &1))
+          |> then(&if(email != "", do: Map.put(&1, "email", email), else: &1))
+
+        if entry == %{}, do: [], else: [entry]
+      end)
+      |> Enum.take(4)
+
+    {length(eligible), summary_entries, structured_attendees}
   end
+
+  defp sanitize_attendee_text(value, max_len) when is_binary(value) do
+    value
+    |> String.replace(~r/[\x00-\x1F\x7F]+/u, " ")
+    |> String.trim()
+    |> String.slice(0, max_len)
+  end
+
+  defp sanitize_attendee_text(_, _), do: ""
 
   defp google_calendar_meeting_link(event, clean_desc) do
     conference_entries =

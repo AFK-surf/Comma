@@ -46,13 +46,14 @@ test "P2-111 Drive preview: its left edge dragged 120 to the left makes it 560 w
   t.run_shown(400.0)
   let side = t.get(view::Role::Group, label=msg("settings_toggle_right_sidebar")).rect
   debug_assert((side.2 - 440.0).abs() <= 1.0, "440 at first: \{side.2}")
-  let list_before = drive_list_width(m)
+  let list = fn() { split_cards(t)[0].2 }
+  let list_before = list()
   // (old: the preview was 440 wide whatever was done to its edge)
   t.drag(side.0 - 2.0, 450.0, side.0 - 122.0, 450.0)
   t.run_shown(200.0)
   let wide = t.get(view::Role::Group, label=msg("settings_toggle_right_sidebar")).rect
   debug_assert((wide.2 - 560.0).abs() <= 1.0 && (m.clamped_sidebar_width() - 560.0).abs() <= 1.0, "560 wide: \{wide.2}")
-  debug_assert((list_before - drive_list_width(m) - 120.0).abs() <= 1.0, "the list 120 narrower: \{list_before} → \{drive_list_width(m)}")
+  debug_assert((list_before - list() - 120.0).abs() <= 1.0, "the list 120 narrower: \{list_before} → \{list()}")
   m.act(comma_app_state::AppAction::PreviewFile(None))
   t.run_shown(400.0)
   m.act(comma_app_state::AppAction::PreviewFile(Some("f-greet")))
@@ -62,7 +63,7 @@ test "P2-111 Drive preview: its left edge dragged 120 to the left makes it 560 w
   // (no wider than the most the sidebar takes, nor narrower than its least)
   t.drag(again.0 - 2.0, 450.0, 0.0, 450.0)
   t.run_shown(200.0)
-  debug_assert(m.sidebar_width.get() <= comma_app_state::chat_sidebar_max_width && drive_list_width(m) > 0.0, "kept within its most: \{m.sidebar_width.get()}")
+  debug_assert(m.sidebar_width.get() <= comma_app_state::chat_sidebar_max_width && list() > 0.0, "kept within its most: \{m.sidebar_width.get()}")
   t.dispose()
 }
 

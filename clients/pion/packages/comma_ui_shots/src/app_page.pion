@@ -205,7 +205,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     threads=threads,
     // (Settings' baselines are the web build's, which lists the desktop app's macOS rows (Show in menu bar, Show in
     // dock) to offer the app: AppSettingsRoute.tsx `desktopOnly`)
-    platform=if settings_page || which == 3805 || which == 372 || which == 376 || which == 373 { comma_app_state::Platform::MacOS } else { comma_app_state::Platform::Linux },
+    platform=if settings_page || shot_lights.v || which == 3805 || which == 372 || which == 376 || which == 373 { comma_app_state::Platform::MacOS } else { comma_app_state::Platform::Linux },
     clock=if inbox { comma_app_state::parity_clock_ms } else { comma_app_state::fixture_now_ms },
     unread=if which == 11 { [] } else { ["t-smoke"] },
   )
@@ -258,7 +258,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   } else {
     comma_ui::set_theme(None)
   }
-  comma_app::app_root(root, m)
+  comma_app::app_root(root, m, traffic_lights=shot_lights.v)
   if which == 9992 {
     comma_app::settings_push_subpage(comma_app_state::SettingsTab::TaskRequests, comma_app::SettingsSubpage::TaskRequestLink("https://comma.example/i?link=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"))
   } else if which == 17402 || which == 17403 {

@@ -5,6 +5,8 @@ import "comma_app"
 import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
+import "film"
+import "json"
 import "ui"
 import "view"
 
@@ -20,6 +22,10 @@ fn generated_ui_pages() -> Array[(String, Double, Double, Int)] {
     ("99-declarative-ui-narrow", 390.0, 940.0, 13502),
     ("99-declarative-ui-compose", 1440.0, 1260.0, 13503),
     ("99-declarative-ui-compose-narrow", 390.0, 1220.0, 13503),
+    // (Home widgets of `clients/shared/home-widgets.json`: each view at a tile's three sizes, then as a workspace)
+    ("99-home-widgets", 1048.0, 1064.0, 13504),
+    ("99-home-widgets-expanded", 1424.0, 1180.0, 13505),
+    ("99-home-widgets-chat", 1424.0, 1180.0, 13506),
   ]
 }
 
@@ -31,6 +37,14 @@ fn generated_ui_own_page(root : view::View, which : Int, w : Double, h : Double)
   }
   if which == 13502 || which == 13503 {
     declarative_ui_shot_page(root, w, h, which)
+    return true
+  }
+  if which == 13504 {
+    home_widgets_shot_page(root, w, h)
+    return true
+  }
+  if which == 13505 || which == 13506 {
+    open_widgets_shot_page(root, w, h, which == 13506)
     return true
   }
   false
@@ -129,5 +143,85 @@ fn declarative_ui_shot_page(root : view::View, w : Double, h : Double, which : I
         let _ = comma_app::card_node(col, m, c)
       }
     })
+  })
+}
+
+// (the widgets every renderer draws, from a file of `clients/shared` named by its own name, each with its id)
+fn shared_widgets(file : String) -> Array[(String, json::Json)] {
+  match film::read_file_bytes("../shared/" + file) {
+    Some(bytes) => match json::parse(comma_app_state::file_text(bytes)) {
+      Ok(doc) => match doc.as_obj() { Some(o) => o.entries(); None => [] }
+      Err(_) => []
+    }
+    None => []
+  }
+}
+
+fn widgets_shot_model(w : Double, h : Double) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  m
+}
+
+fn shared_widget_node(at : view::View, m : comma_app_state::AppModel, id : String, payload : json::Json, size : comma_app::ViewSize) -> Unit {
+  let widget = comma_app_state::UiWidget::{
+    id,
+    message_id: "m-home",
+    thread: "",
+    title: id,
+    summary: payload.get_str("summary").unwrap_or(""),
+    content_id: id,
+    state_key: "home-" + id,
+    payload_json: json::stringify(payload).unwrap_or("{}"),
+    origin_task_id: "",
+  }
+  let _ = comma_app::ui_widget_node(at, m, widget, size~, expand=fn() { () })
+}
+
+fn widgets_shot_root(root : view::View, gap : Double, body : (view::View) -> Unit) -> Unit {
+  let pad = comma_tokens::space_4xl
+  let _ = root.box(fn(page : view::View) -> Unit {
+    let _ = page.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).gap(view::Live::Is(gap)).lines_up(view::Live::Is(Some(view::Along::Start))).padding(view::Live::Is((pad, pad, pad, pad))).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    body(page)
+  })
+}
+
+// (the Home widgets at a tile's two sizes: `Regular` 154 x 154, and `Large` 320 wide and 154 to 320 high)
+fn home_widgets_shot_page(root : view::View, w : Double, h : Double) -> Unit {
+  let m = widgets_shot_model(w, h)
+  let small = comma_ui::tw(38.5)
+  let wide = comma_ui::tw(80.0)
+  let gap = comma_tokens::space_lg
+  widgets_shot_root(root, gap, fn(page : view::View) {
+    let _ = page.wraps(view::Live::Is(Some(gap)))
+    for e in shared_widgets("home-widgets.json") {
+      for tile in [(comma_app::ViewSize::Regular, small, small), (comma_app::ViewSize::Large, wide, wide)] {
+        page.box(fn(at : view::View) -> Unit {
+          let _ = at.width(view::Live::Is(Some(tile.1))).min_height(view::Live::Is(Some(small))).max_height(view::Live::Is(Some(tile.2)))
+          shared_widget_node(at, m, e.0, e.1, tile.0)
+        })
+      }
+    }
+  })
+}
+
+// (the Home widgets opened, or generated cards as a chat message shows them, in three columns)
+fn open_widgets_shot_page(root : view::View, w : Double, h : Double, chat : Bool) -> Unit {
+  let m = widgets_shot_model(w, h)
+  let widgets = shared_widgets(if chat { "chat-widgets.json" } else { "home-widgets.json" })
+  let size = if chat { comma_app::ViewSize::Chat } else { comma_app::ViewSize::Expanded }
+  let gap = comma_tokens::space_2xl
+  widgets_shot_root(root, gap, fn(page : view::View) {
+    for col in 0..<3 {
+      page.box(fn(column : view::View) -> Unit {
+        let _ = column.width(view::Live::Is(Some(comma_ui::tw(110.0)))).gap(view::Live::Is(gap))
+        for i, e in widgets {
+          if (if i < 2 { 0 } else if i < (if chat { 4 } else { 5 }) { 1 } else { 2 }) == col {
+            column.box(fn(at : view::View) -> Unit { shared_widget_node(at, m, e.0, e.1, size) })
+          }
+        }
+      })
+    }
   })
 }

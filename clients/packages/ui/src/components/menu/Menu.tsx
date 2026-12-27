@@ -53,6 +53,7 @@ import {
   createMenuSafeAreaController,
   type MenuSafeAreaController,
 } from "./submenuSafeArea";
+import { themeScopedProps, useThemeScopeAttributes } from "../theme-scope";
 import { cx, definedProps } from "../utils";
 import {
   menuClasses,
@@ -777,6 +778,7 @@ const SelectionAlignedMenuPopover = forwardRef<
     closeSubmenusOnPointerLeave,
     handleKeyDownCapture
   );
+  const themeScope = useThemeScopeAttributes();
   const resolvedAnimation = animation === "auto" ? "anchor" : animation;
   const size = selectionAlign.size ?? "sm";
   const aligned = useSelectionAlignedPopover({
@@ -828,6 +830,7 @@ const SelectionAlignedMenuPopover = forwardRef<
   const popover = (
     <AriaPopover
       {...props}
+      {...themeScopedProps(themeScope, props.style)}
       ref={popoverRef}
       {...aligned.popoverDataProps}
       containerPadding={aligned.popoverPositionProps.containerPadding}
@@ -1049,6 +1052,7 @@ const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
     },
     ref
   ) {
+    const themeScope = useThemeScopeAttributes();
     const inheritedGroup = useContext(MenuPopoverGroupContext);
     const parentSafeArea = useContext(ParentMenuSafeAreaContext);
     const popoverContext = useSlottedContext(PopoverContext, props.slot);
@@ -1210,6 +1214,7 @@ const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
     const popover = (
       <AriaPopover
         {...props}
+        {...themeScopedProps(themeScope, props.style)}
         ref={popoverRef}
         offset={offset}
         placement={placement ?? popoverContext?.placement ?? "bottom start"}

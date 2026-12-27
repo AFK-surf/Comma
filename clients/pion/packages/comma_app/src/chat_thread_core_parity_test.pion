@@ -603,6 +603,90 @@ fn ctc_only_new_drawn(before : Array[view::Drawn], after : Array[view::Drawn]) -
   if added.length() == 1 { Some(added[0]) } else { None }
 }
 
+// A member's words and file pills start at the left of the same Task column.
+fn ctc_member_thread(row : comma_app_state::Message, w : Double, slack~ : Bool = false, file~ : String = "") -> (ui::Tester, String) {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let m = ctc_task("t-member", [row])
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([ctc_sender(row.id, "member", actor="user-kai", root=row.id)]))
+  if slack {
+    ctc_fed(m, comma_app_state::MoreFeed::ChatSources([
+      comma_app_state::ChatSource::{ message: row.id, platform: "slack", screen_app_bundle_id: "", screen_app_name: "", client_source: "" },
+    ]))
+  }
+  if file != "" {
+    ctc_fed(m, comma_app_state::MoreFeed::ChatFiles([
+      comma_app_state::ChatFile::{ message: row.id, index: 0, name: file, mime: "application/pdf", kind: "file", path: "", size: 40960L, local: false, hosted: false },
+    ]))
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = thread_node(root, [row], [], model=m, thread="t-member", sender=true)
+  }, w~, h=480.0)
+  t.run_for(400.0)
+  (t, comma_app_state::message_stamp(row.at_ms, m.clock.get(), false, compact=true))
+}
+
+fn ctc_hover_stamp(t : ui::Tester, stamp : String, x : Double, y : Double) -> view::Drawn {
+  // An older message already has the same date above it as a separator.
+  let before = ctc_drawn_with_words(t, stamp)
+  t.move_to(x, y)
+  t.run_for(200.0)
+  let after = ctc_drawn_with_words(t, stamp)
+  debug_assert(after.length() == before.length() + 1, "one time added on hover: \{stamp}")
+  match ctc_only_new_drawn(before, after) { Some(d) => d; None => abort("no new hover time") }
+}
+
+fn ctc_check_member_bubble(row : comma_app_state::Message, slack~ : Bool = false, narrow~ : Bool = false) -> Unit {
+  let width = if narrow { 340.0 } else { 760.0 }
+  let (t, stamp) = ctc_member_thread(row, width, slack~)
+  let ground = comma_ui::colors().markdown_bg_message
+  let b = ctc_grounds(t, ground)[0]
+  let copy = t.get(view::Role::Button, label=msg("chat_copy_message")).rect
+  let first = b.y + user_bubble_pad_y + comma_tokens::type_small.line * 0.5
+  let time = ctc_hover_stamp(t, stamp, b.x + user_bubble_pad_x, first)
+  debug_assert(ctc_same_rect(b, ctc_grounds(t, ground)[0]) && t.get(view::Role::Button, label=msg("chat_copy_message")).rect == copy, "hover preserves wrapping and Copy position")
+  debug_assert(b.x + b.w <= copy.0 && (copy.1 + copy.3 * 0.5 - first).abs() <= 0.5, "Copy beside the first line")
+  if slack {
+    let badge = t.get(view::Role::Image, label="Slack").rect
+    debug_assert(b.x + b.w <= badge.0 && badge.0 + badge.2 <= copy.0, "badge between bubble and Copy: badge x=\{badge.0} copy x=\{copy.0} time=\{ctc_r(time)}")
+    debug_assert((badge.1 + badge.3 * 0.5 - first).abs() <= 0.5, "badge aligned with Copy")
+    debug_assert(ctc_rects_disjoint(time.x, time.y, time.w, time.h, badge.0, badge.1, badge.2, badge.3), "time clears badge")
+  }
+  debug_assert(ctc_rects_disjoint(time.x, time.y, time.w, time.h, b.x, b.y, b.w, b.h), "time=\{ctc_r(time)} overlaps member bubble=\{ctc_r(b)}")
+  debug_assert(time.x >= 0.0 && time.x + time.w <= width && time.y >= 0.0 && time.y + time.h <= 480.0, "visible time: \{ctc_r(time)}")
+  if narrow {
+    debug_assert(time.y >= copy.1 + copy.3, "long date below Copy")
+  } else {
+    debug_assert(time.x >= copy.0 + copy.2 + comma_tokens::space_xs && (time.y + time.h * 0.5 - first).abs() <= 0.5, "time after Copy on first line: \{ctc_r(time)}")
+  }
+  t.dispose()
+  ui::set_pointing(None)
+}
+
+test "Hover timestamp clears the end of a member's message with a Task mention" {
+  ctc_check_member_bubble(ctc_msg("member", "", 120L, [comma_app_state::Part::TaskMention("Look at ", "t-member", " again.")]))
+}
+
+test "Hover timestamp follows a member's platform badge and Copy" {
+  ctc_check_member_bubble(ctc_said("member", 120L, "Check the report again."), slack=true)
+}
+
+test "Hover timestamp clears a member's wrapped lines in a narrow column" {
+  ctc_check_member_bubble(ctc_said("member", -86400L, ctc_repeat("Waiting for the release notes. ", 4)), narrow=true)
+}
+
+test "Hover timestamp clears a member's lone attachment without a Copy button" {
+  let file = "Quarterly release planning and deployment schedule.pdf"
+  let (t, stamp) = ctc_member_thread(ctc_msg("member", "", 120L, []), 320.0, file~)
+  let (x, y, w, h) = t.get(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", file)])).rect
+  let time = ctc_hover_stamp(t, stamp, x + w * 0.5, y + h * 0.5)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_copy_message")) is None, "attachment only")
+  debug_assert(ctc_rects_disjoint(time.x, time.y, time.w, time.h, x, y, w, h), "time=\{ctc_r(time)} overlaps attachment=(\{x}, \{y}, \{w}, \{h})")
+  debug_assert(time.x >= 0.0 && time.x + time.w <= 320.0 && time.y >= 0.0 && time.y + time.h <= 480.0, "visible attachment time")
+  t.dispose()
+  ui::set_pointing(None)
+}
+
 test "Hover timestamp clears single, delayed-forward, recycled assistant, user+badge, and narrow fallback actions" {
   ui::set_pointing(Some(ui::Pointing::Mouse))
   // 1. Single-button non-forwardable assistant row, then delayed WorkspacesLoaded enables Forward (false -> true).
@@ -741,6 +825,7 @@ test "Hover timestamp clears single, delayed-forward, recycled assistant, user+b
   let copy4 = t4.get(view::Role::Button, label=msg("chat_copy_message")).rect
   let fwd4 = match ctc_nearest_button(t4, msg("chat_forward_collaboration"), copy4.1 + copy4.3 * 0.5) { Some(r) => r; None => { debug_assert(false, "user fwd"); return } }
   let badge4 = t4.get(view::Role::Image, label="Slack").rect
+  debug_assert(fwd4.0 + fwd4.2 <= badge4.0 && badge4.0 + badge4.2 <= ub.x, "own badge between actions and message")
   debug_assert((copy4.2 - 20.0).abs() <= 0.5 && (fwd4.2 - 20.0).abs() <= 0.5, "user copy/fwd width 20: \{copy4.2}, \{fwd4.2}")
   debug_assert(fwd4.0 >= copy4.0 + copy4.2 + comma_tokens::space_xxs - 0.5, "user fwd gap space_xxs")
   debug_assert(ctc_rects_disjoint(badge4.0, badge4.1, badge4.2, badge4.3, copy4.0, copy4.1, copy4.2, copy4.3), "badge disjoint from copy")

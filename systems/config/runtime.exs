@@ -1240,6 +1240,12 @@ config :comma_core,
 config :comma_core,
   proactivity_enabled:
     SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactivity_enabled)) == true,
+  home_spaces_enabled:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma home_spaces_enabled)) == true,
+  home_spaces_user_ids:
+    SalixStore.ConfigJson.get(salix_config, ~w(comma home_spaces_user_ids))
+    |> List.wrap()
+    |> Enum.filter(&(is_binary(&1) and &1 != "")),
   proactivity_user_ids:
     SalixStore.ConfigJson.get(salix_config, ~w(comma proactivity_user_ids))
     |> List.wrap()

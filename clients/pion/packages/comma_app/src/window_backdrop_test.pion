@@ -52,6 +52,7 @@ test "window backdrop: unsupported host keeps opaque bg_window and hides Appeara
 test "window backdrop: supported host gates UnderWindow on actual translucency, paints translucent shell rect, handles mismatch/0%/100%, and debounces slider keys" {
   reset_backdrop_test_state()
   let m = comma_app_state::AppModel::new(tasks=[])
+  enable_home_spaces(m)
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
   let t = ui::Tester::tree(fn(root : view::View) {
     follow_device_prefs(root, m)
@@ -88,18 +89,23 @@ test "window backdrop: supported host gates UnderWindow on actual translucency, 
 
   // Windows Acrylic contrast boost activates when translucent + matching appearance.
   comma_ui::set_window_acrylic_contrast(true)
-  debug_assert(comma_ui::window_acrylic_active(), "Windows acrylic contrast active when translucent and appearance matches")
+  debug_assert(comma_ui::in_chrome(fn() { comma_ui::window_acrylic_active() }), "Windows acrylic contrast active when translucent and appearance matches")
 
-  // Theme / system appearance mismatch: force Dark mode while system is light -> falls back to opaque ground AND releases UnderWindow backdrop.
+  // The app's own Dark mode is no mismatch: the ground is the shell's chrome, which goes by the Space.
   comma_ui::set_dark(Some(true))
+  t.run_shown(200.0)
+  debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::UnderWindow, "Dark mode leaves the chrome's ground translucent")
+  comma_ui::set_dark(Some(false))
+  // Theme / system appearance mismatch: a dark Space while system is light -> falls back to opaque ground AND releases UnderWindow backdrop.
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeDark)
   t.run_shown(200.0)
   debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::None, "appearance mismatch releases native UnderWindow backdrop to keep partial damage fast")
   let mm_drawn = shell_ground_rect_colors(t, 1280.0, 820.0)
   debug_assert(mm_drawn.length() > 0 && (mm_drawn[0] & 0xFFL) == 0xFFL, "rendered shell ground falls back to opaque on mismatch")
-  debug_assert(!comma_ui::window_acrylic_active(), "acrylic contrast disabled when ground falls back to opaque")
+  debug_assert(!comma_ui::in_chrome(fn() { comma_ui::window_acrylic_active() }), "acrylic contrast disabled when ground falls back to opaque")
 
   // Restore matching light theme and change transparency to 80% -> re-enables UnderWindow and paints ~20% alpha (~51 / 0x33).
-  comma_ui::set_dark(Some(false))
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("windowTransparency", "80"))))
   t.run_shown(300.0)
   debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::UnderWindow, "restoring matching appearance re-enables UnderWindow")
@@ -135,7 +141,7 @@ test "window backdrop: supported host gates UnderWindow on actual translucency, 
   debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::None, "0% transparency releases UnderWindow backdrop")
   let d0 = shell_ground_rect_colors(t, 1280.0, 820.0)
   debug_assert(d0.length() > 0 && (d0[0] & 0xFFL) == 0xFFL, "rendered shell ground at 0% is opaque")
-  debug_assert(!comma_ui::window_acrylic_active(), "0% transparency disables acrylic contrast")
+  debug_assert(!comma_ui::in_chrome(fn() { comma_ui::window_acrylic_active() }), "0% transparency disables acrylic contrast")
 
   // 100% transparency -> UnderWindow re-enabled, fully clear ground (0L).
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("windowTransparency", "100"))))

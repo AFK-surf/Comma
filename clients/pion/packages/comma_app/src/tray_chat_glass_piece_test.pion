@@ -1,0 +1,1350 @@
+// Unit tests for macOS menu bar chat panel system glass pieces (P-a ... P-g, E-a ... E-f, m31b):
+// verifies that when `ui::Tester::glass_here(true)` is enabled, all three floating controls (composer, call button,
+// name pill) mount native system glass pieces (`hostapi::view_kind_glass`) with matching rects/radii and no
+// custom ground/edge/shadow, track open/close/dark/call/tall-composer/backdrop-off state, keep a single bare header
+// logo mark behind the pill, and fall back cleanly when off-backdrop, when `glass_here` is false, or in main window Home.
+
+import "comma_app_state"
+import "comma_liquid"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+struct PiecePlace {
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+  r : Double
+  hidden : Bool
+}
+
+fn piece_parse_double(s : String) -> Double {
+  let mut i = 0
+  let n = s.length()
+  let mut neg = false
+  if i < n && s.code_unit_at(i) == 0x2D {
+    neg = true
+    i += 1
+  }
+  let mut acc = 0.0
+  while i < n {
+    let ch = s.code_unit_at(i)
+    if ch < 0x30 || ch > 0x39 {
+      break
+    }
+    acc = acc * 10.0 + (ch - 0x30).to_double()
+    i += 1
+  }
+  if i < n && s.code_unit_at(i) == 0x2E {
+    i += 1
+    let mut frac = 0.1
+    while i < n {
+      let ch = s.code_unit_at(i)
+      if ch < 0x30 || ch > 0x39 {
+        break
+      }
+      acc = acc + (ch - 0x30).to_double() * frac
+      frac = frac * 0.1
+      i += 1
+    }
+  }
+  if neg { -acc } else { acc }
+}
+
+fn piece_joined(xs : Array[String]) -> String {
+  xs.join(" | ")
+}
+
+fn piece_open_ids(t : ui::Tester) -> Array[Int] {
+  let suffix = " \{hostapi::view_kind_glass} \{hostapi::view_glass_arg(false).length()}"
+  let open_ids : Array[Int] = []
+  let closed_ids : Array[Int] = []
+  for l in t.views() {
+    if l.starts_with("open ") && l.ends_with(suffix) {
+      let rest = l.slice(5, l.length() - suffix.length())
+      let mut id = 0
+      for i in 0..<rest.length() {
+        let ch = rest.code_unit_at(i)
+        if ch >= 0x30 && ch <= 0x39 {
+          id = id * 10 + (ch - 0x30)
+        }
+      }
+      if id > 0 {
+        open_ids.push(id)
+      }
+    } else if l.starts_with("close ") {
+      let rest = l.slice(6, l.length())
+      let mut id = 0
+      for i in 0..<rest.length() {
+        let ch = rest.code_unit_at(i)
+        if ch >= 0x30 && ch <= 0x39 {
+          id = id * 10 + (ch - 0x30)
+        }
+      }
+      if id > 0 {
+        closed_ids.push(id)
+      }
+    }
+  }
+  let out : Array[Int] = []
+  for id in open_ids {
+    if !closed_ids.contains(id) {
+      out.push(id)
+    }
+  }
+  out
+}
+
+fn piece_last_place(t : ui::Tester, id : Int) -> Option[PiecePlace] {
+  let prefix = "place \{id} "
+  let mut last = ""
+  for l in t.views() {
+    if l.starts_with(prefix) {
+      last = l
+    }
+  }
+  if last == "" {
+    return None
+  }
+  let parts : Array[String] = []
+  for p in last.split(" ") {
+    if p != "" {
+      parts.push(p)
+    }
+  }
+  if parts.length() < 6 {
+    return None
+  }
+  let x = piece_parse_double(parts[2])
+  let y = piece_parse_double(parts[3])
+  let w = piece_parse_double(parts[4])
+  let h = piece_parse_double(parts[5])
+  let mut r = 0.0
+  let mut hidden = false
+  for i in 6..<parts.length() {
+    if parts[i] == "round" && i + 1 < parts.length() {
+      r = piece_parse_double(parts[i + 1])
+    } else if parts[i] == "hidden" {
+      hidden = true
+    }
+  }
+  Some(PiecePlace::{ x, y, w, h, r, hidden })
+}
+
+fn piece_last_control(t : ui::Tester, id : Int, code : Int) -> Option[String] {
+  let prefix = "control \{id} \{code} "
+  let mut last : Option[String] = None
+  for l in t.views() {
+    if l.starts_with(prefix) {
+      last = Some(l.slice(prefix.length(), l.length()))
+    }
+  }
+  last
+}
+
+fn piece_make_model() -> comma_app_state::AppModel {
+  let m = tray_chat_mac_model()
+  m.act(comma_app_state::AppAction::TasksLoaded([]))
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(tray_call_ws_list(), "ws-personal")))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCallReady(true),
+  )))
+  m
+}
+
+fn piece_setup_host(
+  m : comma_app_state::AppModel,
+  backdrop_ok : Bool,
+  glass_on : Bool,
+  settle~ : Bool = true,
+) -> (ui::Tester, Int, signals::Signal[Bool], signals::Signal[Int], TrayChatBackdropHost) {
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let t = ui::Tester::tree(
+    fn(r : view::View) { r.words("main", look=view::words_plain) },
+    w=400.0,
+    h=300.0,
+    theme=comma_ui::ui_theme,
+    windows_beside=true,
+    platform=0,
+    fanout_limit=0,
+  )
+  t.glass_here(glass_on)
+  let host = TrayChatBackdropHost::install(backdrop_ok)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      comma_ui::backdrop_liquid.provide_is(root, Some(comma_liquid::backdrop_liquid()))
+      tray_chat_tree(
+        root,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { focus_sig.get() },
+        tray_chat_callbacks_noop,
+      )
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  if settle {
+    t.run_for(700.0)
+  }
+  (t, wid, open_sig, rev_sig, host)
+}
+
+fn piece_setup(
+  m : comma_app_state::AppModel,
+  backdrop_ok : Bool,
+  glass_on : Bool,
+  settle~ : Bool = true,
+) -> (ui::Tester, Int, signals::Signal[Bool], signals::Signal[Int]) {
+  let (t, wid, open_sig, rev_sig, _host) = piece_setup_host(m, backdrop_ok, glass_on, settle=settle)
+  (t, wid, open_sig, rev_sig)
+}
+
+fn piece_all_places(t : ui::Tester, ids : Array[Int]) -> Array[(Int, PiecePlace)] {
+  let out : Array[(Int, PiecePlace)] = []
+  for id in ids {
+    match piece_last_place(t, id) {
+      Some(p) => out.push((id, p))
+      None => ()
+    }
+  }
+  out
+}
+
+fn piece_assert_no_custom_face(wid : Int, rect : (Double, Double, Double, Double), label : String) -> Unit {
+  let mut matched = 0
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, a) {
+        if a > 0.01 && tray_chat_approx(x, rect.0, 1.0) && tray_chat_approx(y, rect.1, 1.0) && tray_chat_approx(c.w, rect.2, 1.0) && tray_chat_approx(c.h, rect.3, 1.0) {
+          matched += 1
+          debug_assert((c.ground & 0xFFL) == 0L, "\{label}: expected clear ground in piece mode, got \{c.ground}")
+          debug_assert(c.edge.0 <= 0.001 || (c.edge.1 & 0xFFL) == 0L, "\{label}: expected no custom edge in piece mode, got w=\{c.edge.0} ink=\{c.edge.1}")
+          debug_assert(tr.shadows_of(c.id).is_empty(), "\{label}: expected no custom shadow in piece mode, got \{tr.shadows_of(c.id).length()}")
+        }
+      })
+      None => panic("\{label}: no view tree")
+    }
+  })
+  debug_assert(matched > 0, "\{label}: expected at least one drawn cell matching rect (\{rect.0}, \{rect.1}, \{rect.2}, \{rect.3})")
+}
+
+test "tray chat piece P-a: compact settled mounts 3 pieces with matching rects, radii, and clear faceless controls" {
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(false))
+  let m = piece_make_model()
+  let (t, wid, _open, _rev) = piece_setup(m, true, true)
+
+  let ids = piece_open_ids(t)
+  debug_assert(ids.length() == 3, "P-a: expected 3 system glass pieces (composer, call, pill), got \{ids.length()}: \{piece_joined(t.views())}")
+  let places = piece_all_places(t, ids)
+  debug_assert(places.length() == 3, "P-a: expected 3 placed pieces, got \{places.length()}")
+  for entry in places {
+    debug_assert(!entry.1.hidden, "P-a: piece \{entry.0} must be shown in compact settled")
+  }
+
+  let comp_w = TRAY_CHAT_WIDTH - 2.0 * TRAY_CHAT_COMPOSER_PAD
+  let mut comp_entry : Option[(Int, PiecePlace)] = None
+  for entry in places {
+    if tray_chat_approx(entry.1.w, comp_w, 1.0) {
+      comp_entry = Some(entry)
+    }
+  }
+  match comp_entry {
+    Some((_, cp)) => {
+      debug_assert(tray_chat_approx(cp.r, 19.0, 0.1), "P-a: composer piece radius should be 19.0, got \{cp.r}")
+      piece_assert_no_custom_face(wid, (cp.x, cp.y, cp.w, cp.h), "P-a composer")
+    }
+    None => panic("P-a: composer piece not found among \{places.length()} pieces")
+  }
+
+  let sq36 : Array[(Int, PiecePlace)] = []
+  for entry in places {
+    if tray_chat_approx(entry.1.w, TRAY_CALL_BTN, 0.5) && tray_chat_approx(entry.1.h, TRAY_CALL_BTN, 0.5) {
+      sq36.push(entry)
+    }
+  }
+  debug_assert(sq36.length() == 1, "P-a: expected 1 36x36 piece (call button only; avatar is bare logo), got \{sq36.length()}")
+  for entry in sq36 {
+    debug_assert(tray_chat_approx(entry.1.r, 18.0, 0.1), "P-a: 36x36 piece radius should be 18.0, got \{entry.1.r}")
+    piece_assert_no_custom_face(wid, (entry.1.x, entry.1.y, entry.1.w, entry.1.h), "P-a call button")
+  }
+
+  let mut pill_entry : Option[(Int, PiecePlace)] = None
+  for entry in places {
+    if tray_chat_approx(entry.1.h, TRAY_CHAT_PILL_HEIGHT, 0.5) && entry.1.w < comp_w - 10.0 {
+      pill_entry = Some(entry)
+    }
+  }
+  match pill_entry {
+    Some((_, pp)) => {
+      debug_assert(tray_chat_approx(pp.r, TRAY_CHAT_PILL_HEIGHT * 0.5, 0.1), "P-a: pill piece radius should be 14.0, got \{pp.r}")
+      piece_assert_no_custom_face(wid, (pp.x, pp.y, pp.w, pp.h), "P-a pill")
+    }
+    None => panic("P-a: name pill piece not found")
+  }
+
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) {
+        match c.glass {
+          Some(g) => debug_assert(!g.liquid, "P-a: no lg Liquid Glass should be drawn when system glass pieces are active")
+          None => ()
+        }
+      })
+      None => ()
+    }
+  })
+
+  comma_ui::set_dark(prev_dark)
+  t.dispose()
+}
+
+test "tray chat piece P-b: without backdrop mounts zero pieces and keeps solid faces" {
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(false))
+  let m = piece_make_model()
+  let (t, wid, _open, _rev) = piece_setup(m, false, true)
+
+  debug_assert(piece_open_ids(t).is_empty(), "P-b: no glass piece may open when host gives no backdrop: \{piece_joined(t.views())}")
+  let mut solid_comp = false
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) {
+        if tray_chat_approx(c.w, TRAY_CHAT_WIDTH - 2.0 * TRAY_CHAT_COMPOSER_PAD, 1.0) && c.h >= 30.0 && c.h <= 46.0 && (c.ground & 0xFFL) == 0xFFL {
+          solid_comp = true
+        }
+      })
+      None => ()
+    }
+  })
+  debug_assert(solid_comp, "P-b: composer must keep solid ground when backdrop is unavailable")
+
+  comma_ui::set_dark(prev_dark)
+  t.dispose()
+}
+
+test "tray chat piece P-c: open tracks shell scale/alpha, close/reopen keeps 3 pieces, and runtime backdrop loss closes all 3" {
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(false))
+  let m = piece_make_model()
+  let (t, wid, open_sig, rev_sig, host) = piece_setup_host(m, true, true, settle=false)
+
+  let samples : Array[(Int, Double)] = []
+  let mut saw_mid_alpha = false
+  let mut saw_pill_mid_open = false
+  let comp_w = TRAY_CHAT_WIDTH - 2.0 * TRAY_CHAT_COMPOSER_PAD
+  for _ in 0..<45 {
+    t.frame(ms=8.0)
+    let ids = piece_open_ids(t)
+    for id in ids {
+      match piece_last_place(t, id) {
+        Some(pl) => {
+          if !pl.hidden {
+            samples.push((id, pl.w))
+          }
+          if !pl.hidden && tray_chat_approx(pl.h, TRAY_CHAT_PILL_HEIGHT, 2.0) && pl.w < comp_w - 10.0 {
+            saw_pill_mid_open = true
+          }
+        }
+        None => ()
+      }
+      match piece_last_control(t, id, 50) {
+        Some(av) => {
+          let a = piece_parse_double(av)
+          if a > 0.05 && a < 0.95 {
+            saw_mid_alpha = true
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  t.run_for(500.0)
+  let ids = piece_open_ids(t)
+  debug_assert(ids.length() == 3, "P-c: expected 3 pieces before close, got \{ids.length()}")
+  let mut comp_id = -1
+  for entry in piece_all_places(t, ids) {
+    if tray_chat_approx(entry.1.w, comp_w, 1.0) {
+      comp_id = entry.0
+    }
+  }
+  debug_assert(comp_id > 0, "P-c: composer piece not found after settle")
+  let mut saw_comp_mid_scale = false
+  let mut comp_prev_w = -1.0
+  let mut comp_grew_steps = 0
+  for s in samples {
+    if s.0 == comp_id {
+      if s.1 > 60.0 && s.1 < comp_w - 15.0 {
+        saw_comp_mid_scale = true
+      }
+      if comp_prev_w >= 0.0 && s.1 > comp_prev_w + 1.0 {
+        comp_grew_steps += 1
+      }
+      comp_prev_w = s.1
+    }
+  }
+  debug_assert(saw_comp_mid_scale && comp_grew_steps >= 2, "P-c: expected composer piece (\{comp_id}) to scale up during open animation (mid=\{saw_comp_mid_scale}, grew=\{comp_grew_steps})")
+  debug_assert(saw_mid_alpha, "P-c: expected piece alpha (control 50) to ramp during open animation")
+  debug_assert(saw_pill_mid_open, "P-c: pill must stay a system glass piece during open (no pill_glass step-back)")
+
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(1200.0)
+  for id in ids {
+    match piece_last_place(t, id) {
+      Some(pl) => debug_assert(pl.hidden, "P-c: piece \{id} must be hidden after close, got \{pl.w}x\{pl.h}")
+      None => panic("P-c: piece \{id} had no place")
+    }
+  }
+
+  // Reopen after full close: open minus closed must still equal 3.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.run_for(700.0)
+  let ids_reopened = piece_open_ids(t)
+  debug_assert(ids_reopened.length() == 3, "P-c: expected 3 live open pieces after full close + reopen, got \{ids_reopened.length()}")
+
+  // Runtime backdrop loss (backdrop_on -> false): all 3 pieces close and all 3 controls return to solid ground.
+  host.takes = false
+  ui::as_window(wid, fn() { rev_sig.set(3) })
+  t.run_for(100.0)
+  debug_assert(piece_open_ids(t).is_empty(), "P-c: runtime backdrop loss must close all 3 pieces, still open: \{piece_open_ids(t).length()}")
+  let mut solid_comp = false
+  let mut solid_sq36 = 0
+  let mut solid_pill = false
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, a) {
+        if a > 0.5 && (c.ground & 0xFFL) == 0xFFL {
+          if tray_chat_approx(c.w, comp_w, 1.0) && c.h >= 30.0 && c.h <= 46.0 {
+            solid_comp = true
+          } else if tray_chat_approx(c.w, TRAY_CALL_BTN, 0.5) && tray_chat_approx(c.h, TRAY_CALL_BTN, 0.5) {
+            solid_sq36 += 1
+          } else if tray_chat_approx(c.h, TRAY_CHAT_PILL_HEIGHT, 0.5) && c.w < comp_w - 10.0 && c.w > 20.0 {
+            solid_pill = true
+          }
+        }
+      })
+      None => ()
+    }
+  })
+  debug_assert(solid_comp && solid_sq36 >= 1 && solid_pill, "P-c: all 3 controls must return to solid ground on backdrop loss (comp=\{solid_comp}, sq36=\{solid_sq36}, pill=\{solid_pill})")
+
+  comma_ui::set_dark(prev_dark)
+  t.dispose()
+}
+
+test "tray chat piece P-d: dark mode toggle forwards appearance control 51 to all 3 pieces" {
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(false))
+  let m = piece_make_model()
+  let (t, _wid, _open, _rev) = piece_setup(m, true, true)
+  let ids = piece_open_ids(t)
+  debug_assert(ids.length() == 3, "P-d: expected 3 pieces")
+
+  comma_ui::set_dark(Some(true))
+  t.frame()
+  for id in ids {
+    let v = piece_last_control(t, id, 51)
+    debug_assert(v == Some("2"), "P-d: piece \{id} dark=true must send control 51 2")
+  }
+
+  comma_ui::set_dark(Some(false))
+  t.frame()
+  for id in ids {
+    let v = piece_last_control(t, id, 51)
+    debug_assert(v == Some("1"), "P-d: piece \{id} dark=false must send control 51 1")
+  }
+
+  comma_ui::set_dark(prev_dark)
+  t.dispose()
+}
+
+test "tray chat piece P-e: entering call hides pill piece and renders bare white logo mark" {
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(false))
+  let m = piece_make_model()
+  let (t, wid, _open, _rev) = piece_setup(m, true, true)
+
+  let ids = piece_open_ids(t)
+  debug_assert(ids.length() == 3, "P-e: expected 3 pieces before call")
+  let mut pill_id = -1
+  for entry in piece_all_places(t, ids) {
+    let pl = entry.1
+    if tray_chat_approx(pl.h, TRAY_CHAT_PILL_HEIGHT, 0.5) && pl.w < 200.0 {
+      pill_id = entry.0
+    }
+  }
+  debug_assert(pill_id > 0, "P-e: could not identify pill piece")
+
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallCalling, "ws-personal", "sess-1", "", "", false, 0L, [], []),
+  )))
+  t.run_for(1500.0)
+
+  match piece_last_place(t, pill_id) {
+    Some(pl) => debug_assert(pl.hidden, "P-e: pill piece must be hidden during call")
+    None => panic("P-e: pill piece missing")
+  }
+  let mut white_marks = 0
+  let mut av_containers = 0
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn_scaled(fn(cell, _x, _y, a, s) {
+        if a > 0.5 && tray_chat_approx(cell.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(cell.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && cell.tint == comma_ui::colors().text_white {
+          debug_assert(tray_chat_approx(cell.w * s * TRAY_CHAT_ICON_DISC_SHARE, TRAY_CHAT_AVATAR_SIZE, 0.5), "P-e: call mark disc should be 36pt")
+          white_marks += 1
+        }
+        if a > 0.5 && cell.ground == comma_ui::colors().bg_popup_primary && tray_chat_approx(cell.w, TRAY_CHAT_AVATAR_SIZE, 0.5) && tray_chat_approx(cell.h, TRAY_CHAT_AVATAR_SIZE, 0.5) && _x < tray_chat_placement_default.panel_x + 100.0 {
+          av_containers += 1
+        }
+      })
+      None => ()
+    }
+  })
+  debug_assert(white_marks == 1, "P-e: expected exactly 1 white logo mark in call capsule, got \{white_marks}")
+  debug_assert(av_containers == 0, "P-e: expected 0 avatar container boxes in call capsule, got \{av_containers}")
+
+  comma_ui::set_dark(prev_dark)
+  t.dispose()
+}
+
+test "tray chat piece P-f: tall composer updates piece radius to radius_3xl and grows rect height" {
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(false))
+  let m = piece_make_model()
+  let (t, wid, _open, _rev) = piece_setup(m, true, true)
+
+  let comp_w = TRAY_CHAT_WIDTH - 2.0 * TRAY_CHAT_COMPOSER_PAD
+  let mut comp_id = -1
+  let mut h0 = 0.0
+  for entry in piece_all_places(t, piece_open_ids(t)) {
+    if tray_chat_approx(entry.1.w, comp_w, 1.0) {
+      comp_id = entry.0
+      h0 = entry.1.h
+      debug_assert(tray_chat_approx(entry.1.r, 19.0, 0.1), "P-f: initial composer radius 19.0, got \{entry.1.r}")
+    }
+  }
+  debug_assert(comp_id > 0, "P-f: composer piece not found")
+
+  match piece_last_place(t, comp_id) {
+    Some(pl) => {
+      ui::as_window(wid, fn() {
+        t.tap(pl.x + pl.w * 0.5, pl.y + pl.h * 0.5)
+      })
+      t.frame()
+      ui::as_window(wid, fn() {
+        t.type_text("First line of draft")
+        t.key(ui::key_enter, mods=ui::mod_shift_key)
+        t.type_text("Second line of draft")
+        t.key(ui::key_enter, mods=ui::mod_shift_key)
+        t.type_text("Third line of draft")
+      })
+      t.run_for(200.0)
+    }
+    None => ()
+  }
+  match piece_last_place(t, comp_id) {
+    Some(pl) => {
+      debug_assert(pl.h > h0 + 10.0, "P-f: composer piece height should grow when multiline (before=\{h0}, after=\{pl.h})")
+      debug_assert(tray_chat_approx(pl.r, comma_tokens::radius_3xl, 0.1), "P-f: tall composer piece radius should be radius_3xl (\{comma_tokens::radius_3xl}), got \{pl.r}")
+    }
+    None => panic("P-f: composer piece place missing after typing")
+  }
+
+  comma_ui::set_dark(prev_dark)
+  t.dispose()
+}
+
+test "tray chat piece P-g: fallback with glass_here false mounts lg glass, and main window Home opens zero pieces" {
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(false))
+  let m1 = piece_make_model()
+  let (t1, wid1, _o1, _r1) = piece_setup(m1, true, false)
+  debug_assert(piece_open_ids(t1).is_empty(), "P-g: fallback with glass_here=false must open zero glass pieces: \{piece_joined(t1.views())}")
+  let comp_w = TRAY_CHAT_WIDTH - 2.0 * TRAY_CHAT_COMPOSER_PAD
+  let mut comp_has_lg = false
+  ui::as_window(wid1, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, a) {
+        if a > 0.5 && tray_chat_approx(c.w, comp_w, 1.0) && c.h >= 30.0 && c.h <= 46.0 {
+          match c.glass {
+            Some(g) => if g.liquid { comp_has_lg = true }
+            None => ()
+          }
+        }
+      })
+      None => ()
+    }
+  })
+  debug_assert(comp_has_lg, "P-g: fallback with glass_here=false on backdrop must decorate composer with lg Liquid Glass")
+  t1.dispose()
+
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1200.0, h=800.0, platform=comma_app_state::Platform::MacOS)
+  let ready2 = signals::signal(false)
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { ready2.get() }, fn(slot : view::View) {
+      let _ = slot.fill()
+      app_root(slot, m2)
+    })
+  }, w=1200.0, h=800.0, finish=false)
+  t2.glass_here(true)
+  ready2.set(true)
+  t2.run_for(200.0)
+  let mut home_has_composer = false
+  match ui::view_tree() {
+    Some(tr) => tr.each_drawn(fn(c, _x, _y, a) {
+      if a > 0.5 && c.w >= 200.0 && c.h >= 30.0 && c.h <= 120.0 && (c.radius >= 16.0) {
+        home_has_composer = true
+      }
+    })
+    None => ()
+  }
+  debug_assert(home_has_composer, "P-g: main window Home must render its composer before asserting zero pieces")
+  debug_assert(piece_open_ids(t2).is_empty(), "P-g: main window Home chat must open zero glass pieces even with glass_here=true: \{piece_joined(t2.views())}")
+  for a in t2.drawn_instances() {
+    debug_assert(!(a.length() > 5 && a[5] == 9.0), "P-g: main window Home must paint zero kind 9 hole instances")
+  }
+  t2.dispose()
+  comma_ui::set_dark(prev_dark)
+}
+
+test "tray chat m31 E-a & E-b: single logo mark in chat/call/fly_mode, 3 glass pieces, and name pill paints after logo mark" {
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(false))
+  let m = piece_make_model()
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(None)
+  mini_sig.set_broadcast(true)
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let t = ui::Tester::tree(
+    fn(r : view::View) { r.words("main", look=view::words_plain) },
+    w=400.0,
+    h=300.0,
+    theme=comma_ui::ui_theme,
+    windows_beside=true,
+    platform=0,
+    fanout_limit=0,
+  )
+  t.glass_here(true)
+  let host = TrayChatBackdropHost::install(true)
+  let cbs = TrayChatCallbacks::{ ..tray_chat_callbacks_noop, call_mini: fn() { mini_sig.get() } }
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      comma_ui::backdrop_liquid.provide_is(root, Some(comma_liquid::backdrop_liquid()))
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(700.0)
+
+  let count_marks_and_order = fn() -> (Int, Int, Int, Int) {
+    let mut marks = 0
+    let mut av_faces = 0
+    let mut pill_idx = -1
+    let mut mark_idx = -1
+    let mut mark_cx = -1.0
+    let mut mark_cy = -1.0
+    let mut idx = 0
+    ui::as_window(wid, fn() {
+      match ui::view_tree() {
+        Some(tr) => {
+          tr.each_drawn_scaled(fn(c, x, y, a, s) {
+            if a > 0.01 {
+              if c.tint != 0L && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) {
+                marks += 1
+                mark_idx = idx
+                mark_cx = x + c.w * s * 0.5
+                mark_cy = y + c.h * s * 0.5
+              }
+              if c.words == m.assistant_name.get() {
+                pill_idx = idx
+              }
+            }
+            idx += 1
+          })
+          tr.each_drawn_scaled(fn(c, x, y, a, s) {
+            if a > 0.01 && tray_chat_approx(c.w, TRAY_CHAT_AVATAR_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_AVATAR_SIZE, 0.5) && ((c.ground & 0xFFL) > 0L || c.edge.0 > 0.001) {
+              let cx = x + c.w * s * 0.5
+              let cy = y + c.h * s * 0.5
+              if tray_chat_approx(cx, mark_cx, 12.0) && tray_chat_approx(cy, mark_cy, 12.0) {
+                av_faces += 1
+              }
+            }
+          })
+        }
+        None => ()
+      }
+    })
+    (marks, av_faces, pill_idx, mark_idx)
+  }
+
+  // Chat settled: exactly 1 mark, 0 avatar face, 3 glass pieces, name pill painted after logo mark (m34: pill over logo)
+  debug_assert(piece_open_ids(t).length() == 3, "E-a chat: expected 3 glass pieces, got \{piece_open_ids(t).length()}")
+  let (m_chat, f_chat, pi_chat, mi_chat) = count_marks_and_order()
+  debug_assert(m_chat == 1 && f_chat == 0, "E-a chat: expected 1 mark and 0 avatar face, got marks=\{m_chat} faces=\{f_chat}")
+  debug_assert(mi_chat >= 0 && pi_chat > mi_chat, "E-b: name pill (idx=\{pi_chat}) must paint after logo mark (idx=\{mi_chat})")
+
+  // Call settled: exactly 1 mark, 0 avatar face
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(1500.0)
+  let (m_call, f_call, _, _) = count_marks_and_order()
+  debug_assert(m_call == 1 && f_call == 0, "E-a call: expected 1 mark and 0 avatar face, got marks=\{m_call} faces=\{f_call}")
+
+  // T9 fly_mode mid-close: exactly 1 mark, 0 avatar face
+  let (mini_w, _) = tray_call_mini_size("0:07")
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { mini_sig.set(Some((200.0, 15.0, mini_w))); open_sig.set(false) }) })
+  t.run_for(80.0)
+  let (m_fly, f_fly, _, _) = count_marks_and_order()
+  debug_assert(m_fly == 1 && f_fly == 0, "E-a fly_mode: expected 1 mark and 0 avatar face, got marks=\{m_fly} faces=\{f_fly}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  comma_ui::set_dark(prev_dark)
+  t.dispose()
+}
+
+test "tray chat m31 E-c & E-d: vertical flight constant x when unclamped, diagonal to panel center when clamped, and p=0 matches C2 2b" {
+  // Pure function property across scale x icon_cx frac x flight progress p
+  let ps = [0.0, 0.1, 0.15, 0.3, 0.45, 0.7, 1.0]
+  let fracs = [0.0, 0.25, 0.5]
+  for scale in [1.0, 2.0] {
+    for frac in fracs {
+      // Disc-centered panel_x (rounded to device pixel, matching tray_chat_placement): |panel_cx - rest_cx| <= 0.5/scale <= 0.5
+      let icon_cx = TRAY_CHAT_SHADOW_PAD + TRAY_CHAT_WIDTH * 0.5 - 0.5 + frac
+      let (rx, _ry) = tray_chat_icon_rest_center(icon_cx, 15.0, scale)
+      let panel_x = (((rx - TRAY_CHAT_WIDTH * 0.5) * scale + 0.5).floor()) / scale
+      let home_x = tray_chat_logo_home_x(rx, panel_x)
+      for p in ps {
+        let cx = tray_lerp(rx, home_x, p)
+        debug_assert(tray_chat_approx(cx, rx, 1e-9), "E-c unclamped (scale=\{scale}, frac=\{frac}, p=\{p}): cx=\{cx} != rest_x=\{rx}")
+      }
+      // Threshold boundary: |panel_cx - rest_cx| == 0.5 -> stays at rest_cx; > 0.5 (e.g. 0.6 or 1.0 or 40.0) -> panel_cx
+      let panel_cx = panel_x + TRAY_CHAT_WIDTH * 0.5
+      debug_assert(tray_chat_approx(tray_chat_logo_home_x(panel_cx + 0.5, panel_x), panel_cx + 0.5, 1e-9), "E-c boundary +0.5 -> rest_cx")
+      debug_assert(tray_chat_approx(tray_chat_logo_home_x(panel_cx + 0.6, panel_x), panel_cx, 1e-9), "E-c boundary +0.6 -> panel_cx")
+      debug_assert(tray_chat_approx(tray_chat_logo_home_x(panel_cx + 1.0, panel_x), panel_cx, 1e-9), "E-c boundary +1.0 -> panel_cx")
+      // Clamped against right edge: icon_cx shifted +40pt -> p=1 lands on panel center
+      let clamped_icon_cx = panel_cx + 40.0
+      let (crx, _cry) = tray_chat_icon_rest_center(clamped_icon_cx, 15.0, scale)
+      let clamped_home = tray_chat_logo_home_x(crx, panel_x)
+      debug_assert(tray_chat_approx(clamped_home, panel_cx, 1e-9), "E-c clamped: home_x=\{clamped_home} != panel_cx")
+    }
+  }
+
+  // Live tree verification for E-c (unclamped fractional icon_cx at 1x & 2x), E-d (p=0 center & disc == C2 2b),
+  // and distinguishing resting at rest_cx (when |panel_cx - rest_cx| == 0.5) vs panel_cx.
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(false))
+  for scale in [1.0, 2.0] {
+    for frac in fracs {
+      let m = piece_make_model()
+      let open_sig = signals::signal(false)
+      open_sig.set_broadcast(true)
+      let rev_sig = signals::signal(0)
+      rev_sig.set_broadcast(true)
+      let icon_cx = TRAY_CHAT_SHADOW_PAD + TRAY_CHAT_WIDTH * 0.5 - 0.5 + frac
+      let (rx_pre, _) = tray_chat_icon_rest_center(icon_cx, 15.0, scale)
+      let panel_x = (((rx_pre - TRAY_CHAT_WIDTH * 0.5) * scale + 0.5).floor()) / scale
+      let p0 = TrayChatPlacement::{
+        ..tray_chat_placement_default,
+        panel_x,
+        icon_cx,
+      }
+      let place_sig = signals::signal(p0)
+      place_sig.set_broadcast(true)
+      let focus_sig = signals::signal(true)
+      focus_sig.set_broadcast(true)
+      let t = ui::Tester::tree(
+        fn(r : view::View) { r.words("main", look=view::words_plain) },
+        w=400.0,
+        h=300.0,
+        scale=scale,
+        theme=comma_ui::ui_theme,
+        windows_beside=true,
+        platform=0,
+        fanout_limit=0,
+      )
+      let host = TrayChatBackdropHost::install(true)
+      ui::set_window_tree(fn(_wid : Int, _what : String) {
+        fn(root : view::View) {
+          tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+        }
+      })
+      let wid = ui::window_open_here("tray-chat")
+      t.frame(ms=16.0)
+      ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+      t.frame(ms=16.0)
+      let (rx, ry) = tray_chat_icon_rest_center(p0.icon_cx, p0.icon_cy, scale)
+      // E-d: at p=0 before flight starts, center == (rx, ry) and disc == TRAY_CHAT_ICON_GLYPH_SIZE (14.9)
+      let mut p0_found = false
+      ui::as_window(wid, fn() {
+        match ui::view_tree() {
+          Some(tr) => tr.each_drawn_scaled(fn(c, x, y, a, s) {
+            if a > 0.9 && c.tint != 0L && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 1e-6) {
+              p0_found = true
+              let cx = x + c.w * s * 0.5
+              let cy = y + c.h * s * 0.5
+              let disc = c.w * s * TRAY_CHAT_ICON_DISC_SHARE
+              debug_assert(tray_chat_approx(cx, rx, 1e-5) && tray_chat_approx(cy, ry, 1e-5), "E-d (scale=\{scale}, frac=\{frac}): p=0 center=(\{cx},\{cy}) != (\{rx},\{ry})")
+              debug_assert(tray_chat_approx(disc, TRAY_CHAT_ICON_GLYPH_SIZE, 1e-5), "E-d (scale=\{scale}, frac=\{frac}): p=0 disc=\{disc} != \{TRAY_CHAT_ICON_GLYPH_SIZE}")
+            }
+          })
+          None => ()
+        }
+      })
+      debug_assert(p0_found, "E-d: mark not found at p=0")
+      // E-c: across the whole open flight, mark center x stays equal to rx
+      for _ in 0..<40 {
+        t.frame(ms=12.0)
+        ui::as_window(wid, fn() {
+          match ui::view_tree() {
+            Some(tr) => tr.each_drawn_scaled(fn(c, x, _y, a, s) {
+              if a > 0.5 && c.tint != 0L && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 1e-6) {
+                let cx = x + c.w * s * 0.5
+                debug_assert(tray_chat_approx(cx, rx, 1e-4), "E-c flight (scale=\{scale}, frac=\{frac}): cx=\{cx} drifted from rx=\{rx}")
+              }
+            })
+            None => ()
+          }
+        })
+      }
+      ui::window_close_here(wid)
+      hostapi::set_host(host.before)
+      t.dispose()
+    }
+  }
+
+  // Live tree clamped diagonal flight: icon_cx shifted +40pt right of panel center -> x decreases monotonically and rests at panel center
+  {
+    let m = piece_make_model()
+    let open_sig = signals::signal(false)
+    open_sig.set_broadcast(true)
+    let rev_sig = signals::signal(0)
+    rev_sig.set_broadcast(true)
+    let p_clamp = TrayChatPlacement::{
+      ..tray_chat_placement_default,
+      icon_cx: tray_chat_placement_default.panel_x + TRAY_CHAT_WIDTH * 0.5 + 40.0,
+    }
+    let place_sig = signals::signal(p_clamp)
+    place_sig.set_broadcast(true)
+    let focus_sig = signals::signal(true)
+    focus_sig.set_broadcast(true)
+    let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=420.0, h=300.0, scale=2.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+    let host = TrayChatBackdropHost::install(true)
+    ui::set_window_tree(fn(_wid : Int, _what : String) {
+      fn(root : view::View) {
+        tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+      }
+    })
+    let wid = ui::window_open_here("tray-chat")
+    t.frame(ms=16.0)
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+    let panel_cx = p_clamp.panel_x + TRAY_CHAT_WIDTH * 0.5
+    let mut prev_x = 1e9
+    let mut last_x = 0.0
+    for step in 0..<50 {
+      t.frame(ms=12.0)
+      ui::as_window(wid, fn() {
+        match ui::view_tree() {
+          Some(tr) => tr.each_drawn_scaled(fn(c, x, _y, a, s) {
+            if a > 0.5 && c.tint != 0L && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 1e-6) {
+              let cx = x + c.w * s * 0.5
+              debug_assert(cx <= prev_x + 1e-4, "E-c clamped diagonal flight must decrease monotonically at step \{step}: \{cx} > \{prev_x}")
+              prev_x = cx
+              last_x = cx
+            }
+          })
+          None => ()
+        }
+      })
+    }
+    debug_assert(tray_chat_approx(last_x, panel_cx, 0.01), "E-c clamped diagonal flight must rest at panel center \{panel_cx}, got \{last_x}")
+    ui::window_close_here(wid)
+    hostapi::set_host(host.before)
+    t.dispose()
+  }
+  comma_ui::set_dark(prev_dark)
+}
+
+test "tray chat m31 E-e: mark ink and mark alpha tables" {
+  let menu_l = tray_chat_menu_ink(false)
+  let menu_d = tray_chat_menu_ink(true)
+  let prim = 0x18181BFFL
+  let white = 0xFFFFFFFFL
+  for menu in [menu_l, menu_d] {
+    debug_assert(tray_chat_mark_ink(-0.1, 0.0, menu, prim, white) == menu, "E-e: p<0 -> menu")
+    debug_assert(tray_chat_mark_ink(0.0, 0.0, menu, prim, white) == menu, "E-e: p=0 -> menu")
+    debug_assert(tray_chat_mark_ink(0.15, 0.0, menu, prim, white) == menu, "E-e: p=0.15 -> menu")
+    debug_assert(tray_chat_mark_ink(0.30, 0.0, menu, prim, white) == comma_ui::mix(prim, 0.5, menu), "E-e: p=0.30 -> mid")
+    debug_assert(tray_chat_mark_ink(0.45, 0.0, menu, prim, white) == prim, "E-e: p=0.45 -> prim")
+    debug_assert(tray_chat_mark_ink(1.0, 0.0, menu, prim, white) == prim, "E-e: p=1 -> prim")
+    debug_assert(tray_chat_mark_ink(1.0, 0.5, menu, prim, white) == comma_ui::mix(white, 0.5, prim), "E-e: cp=0.5 -> mid white")
+    debug_assert(tray_chat_mark_ink(1.0, 1.0, menu, prim, white) == white, "E-e: cp=1 -> white")
+    debug_assert(tray_chat_mark_ink(0.0, 1.0, menu, prim, white) == white, "E-e: p=0 cp=1 -> white")
+  }
+  // Alpha table: chat (cp=0) = handoff, call (cp=1) = shell_alpha, mid = lerp
+  for h in [0.0, 0.5, 1.0] {
+    for sh in [0.0, 0.4, 1.0] {
+      debug_assert(tray_chat_approx(tray_chat_mark_alpha(h, sh, 0.0), h, 1e-9), "E-e alpha cp=0")
+      debug_assert(tray_chat_approx(tray_chat_mark_alpha(h, sh, 1.0), sh, 1e-9), "E-e alpha cp=1")
+      debug_assert(tray_chat_approx(tray_chat_mark_alpha(h, sh, 0.5), (h + sh) * 0.5, 1e-9), "E-e alpha cp=0.5")
+    }
+  }
+}
+
+test "tray chat m31 E-f: tray_call_mini has no avatar ground box, ink text_white, and disc 17.6 (light & dark)" {
+  let prev_dark = comma_ui::dark_override()
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    for label in ["0:07", ""] {
+      let (w, h) = tray_call_mini_size(label)
+      let tm = ui::Tester::tree(fn(r : view::View) { tray_call_mini(r, label) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0, fanout_limit=0)
+      tm.frame(ms=16.0)
+      let mut non_black_grounds = 0
+      let mut mark_count = 0
+      match ui::view_tree() {
+        Some(tr) => tr.each_drawn_scaled(fn(c, _x, _y, a, s) {
+          if a > 0.01 {
+            if (c.ground & 0xFFL) > 0L && c.ground != comma_tokens::palette_base_black {
+              non_black_grounds += 1
+            }
+            if c.tint != 0L && c.words == "" {
+              mark_count += 1
+              debug_assert(c.tint == comma_ui::colors().text_white, "E-f (dark=\{dark}, \{label}): mark ink must be text_white, got \{c.tint}")
+              let disc = c.w * s * TRAY_CHAT_ICON_DISC_SHARE
+              debug_assert(tray_chat_approx(disc, TRAY_CALL_MINI_FACE, 1e-3), "E-f (dark=\{dark}, \{label}): mark disc must be 17.6, got \{disc}")
+            }
+          }
+        })
+        None => ()
+      }
+      debug_assert(non_black_grounds == 0, "E-f (dark=\{dark}, \{label}): expected 0 non-black ground boxes, got \{non_black_grounds}")
+      debug_assert(mark_count == 1, "E-f (dark=\{dark}, \{label}): expected 1 product mark, got \{mark_count}")
+      tm.dispose()
+    }
+  }
+  comma_ui::set_dark(prev_dark)
+}
+
+test "tray chat m31b: dark-mode logo ink matches tray_chat_mark_ink on live tree" {
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(true))
+  let m = piece_make_model()
+  let open = signals::signal(false)
+  let rev = signals::signal(0)
+  let pl = signals::signal(tray_chat_placement_default)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    tray_chat_tree(
+      root, m,
+      fn() { open.get() },
+      fn() { rev.get() },
+      fn() { pl.get() },
+      fn() { true },
+      tray_chat_callbacks_noop,
+    )
+  }, w=412.0, h=700.0, scale=2.0, time=0.0, theme=comma_ui::ui_theme, platform=0, fanout_limit=0)
+  t.glass_here(true)
+  t.frame_at(0.0)
+  comma_ui::cause(fn() { open.set(true); rev.set(1) })
+  let mut ms = 0.0
+  for _ in 0..<40 {
+    ms += 16.0
+    t.frame_at(ms)
+  }
+  let want_ink = tray_chat_mark_ink(1.0, 0.0, tray_chat_menu_ink(false), comma_ui::colors().text_primary, comma_ui::colors().text_white)
+  let mut found_ink = 0L
+  let mut mark_count = 0
+  match ui::view_tree() {
+    Some(tr) => tr.each_drawn_scaled(fn(c, _x, _y, a, _s) {
+      if a > 0.01 && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && c.tint != 0L {
+        mark_count += 1
+        found_ink = c.tint
+      }
+    })
+    None => ()
+  }
+  debug_assert(mark_count == 1, "dark logo ink: expected 1 mark, got \{mark_count}")
+  debug_assert(found_ink == want_ink && want_ink == comma_ui::colors().text_primary, "dark logo ink: got \{found_ink}, want \{want_ink}")
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+}
+
+test "tray chat m31b: router_typing animated logo requests finite wakeups, changes shape over 500ms, matches idle center/diam, and stops waking when idle" {
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(false))
+  let m = piece_make_model()
+  let open = signals::signal(false)
+  let rev = signals::signal(0)
+  let pl = signals::signal(tray_chat_placement_default)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    tray_chat_tree(
+      root, m,
+      fn() { open.get() },
+      fn() { rev.get() },
+      fn() { pl.get() },
+      fn() { false },
+      tray_chat_callbacks_noop,
+    )
+  }, w=412.0, h=700.0, scale=2.0, time=0.0, theme=comma_ui::ui_theme, platform=0, fanout_limit=0)
+  t.glass_here(true)
+  t.frame_at(0.0)
+  comma_ui::cause(fn() { open.set(true); rev.set(1) })
+  let mut now_ms = 0.0
+  for _ in 0..<50 {
+    now_ms += 16.0
+    t.frame_at(now_ms)
+  }
+  debug_assert(!t.wanted_after().is_finite(), "typing wakeup: settled idle panel must want 0 frames, got \{t.wanted_after()} why=\{t.wanted_why()}")
+  // Idle reference geometry (static product_mark_node).
+  let mut idle_cx = 0.0
+  let mut idle_cy = 0.0
+  let mut idle_diam = 0.0
+  let mut idle_marks = 0
+  match ui::view_tree() {
+    Some(tr) => tr.each_drawn_scaled(fn(c, x, y, a, s) {
+      if a > 0.01 && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && c.tint != 0L {
+        idle_marks += 1
+        let side = c.w * s
+        idle_cx = x + side * 0.5
+        idle_cy = y + side * 0.5
+        idle_diam = side * TRAY_CHAT_ICON_DISC_SHARE
+      }
+    })
+    None => ()
+  }
+  debug_assert(idle_marks == 1, "typing wakeup: expected 1 idle mark, got \{idle_marks}")
+
+  // Turn on router_typing (no other changes).
+  let active_st = comma_app_state::ParticipantStatusFeed::{
+    thread: "home", participant_id: "p-1", state: "active", issue: "", trigger: "", source: "",
+    profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L,
+    exhaustion_scope: "", loop_wake: false, working_provider: "", waiting: false, wait_tool: "", wait_started_ms: 0L,
+    working: [], actor_role: "", tool_name: "", tool_goal: "", tool_target: "",
+  }
+  comma_ui::cause(fn() {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatLive([
+      comma_app_state::ChatLive::{ thread: "home", status: Some(active_st), activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited },
+    ]))))
+  })
+  t.frame_at(now_ms)
+
+  // Center & diameter of the animated logo at phase 0 must match idle.
+  let (ax, ay, aw, ah) = t.get(view::Role::Image, label="Animated Comma logo").rect
+  let anim_cx = ax + aw * 0.5
+  let anim_cy = ay + ah * 0.5
+  debug_assert((anim_cx - idle_cx).abs() <= 0.125 && (anim_cy - idle_cy).abs() <= 0.125, "typing wakeup: center mismatch anim=(\{anim_cx},\{anim_cy}) idle=(\{idle_cx},\{idle_cy})")
+  debug_assert((aw - idle_diam).abs() <= 0.25 && (ah - idle_diam).abs() <= 0.25, "typing wakeup: diam mismatch anim=(\{aw}x\{ah}) idle=\{idle_diam}")
+  // No static product_mark_node alongside the animated logo.
+  let mut static_while_busy = 0
+  match ui::view_tree() {
+    Some(tr) => tr.each_drawn_scaled(fn(c, _x, _y, a, _s) {
+      if a > 0.01 && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && c.tint != 0L {
+        static_while_busy += 1
+      }
+    })
+    None => ()
+  }
+  debug_assert(static_while_busy == 0, "typing wakeup: expected 0 static marks while busy, got \{static_while_busy}")
+
+  // (1) Tree requests a finite next wakeup (~60 Hz step).
+  let w0 = t.wanted_after()
+  debug_assert(w0.is_finite() && w0 > now_ms && w0 - now_ms <= 30.0, "typing wakeup (1): expected finite ~60Hz wakeup, got \{w0} at \{now_ms}")
+  let hash0 = t.frame_hash()
+
+  // (2) Advance ONLY by requested wakeup times for >= 500ms; shape must change from phase 0.
+  let target_ms = now_ms + 500.0
+  let mut steps = 0
+  while now_ms < target_ms && steps < 120 {
+    let next = t.wanted_after()
+    debug_assert(next.is_finite() && next > now_ms, "typing wakeup (2): wakeup stopped early at step=\{steps} now=\{now_ms} next=\{next}")
+    now_ms = next
+    t.frame_at(now_ms)
+    steps += 1
+  }
+  debug_assert(now_ms >= target_ms, "typing wakeup (2): did not reach +500ms")
+  let hash500 = t.frame_hash()
+  debug_assert(hash500 != hash0, "typing wakeup (2): animated logo frame hash unchanged after 500ms")
+
+  // (3) Turn off router_typing -> wanted_after() returns to infinity.
+  comma_ui::cause(fn() {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatLive([
+      comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited },
+    ]))))
+  })
+  t.frame_at(now_ms + 16.0)
+  t.frame_at(now_ms + 32.0)
+  debug_assert(!t.wanted_after().is_finite(), "typing wakeup (3): expected infinite wanted_after when idle, got \{t.wanted_after()} why=\{t.wanted_why()}")
+
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+}
+
+test "tray chat m34: lg mode (light & dark) paints name pill over logo bottom 4pt overlap" {
+  let prev_dark = comma_ui::dark_override()
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    let m = piece_make_model()
+    let (t, wid, _open, _rev, host) = piece_setup_host(m, true, false)
+
+    let mut logo_cx = -1.0
+    let mut px = 0.0
+    let mut py = 0.0
+    let mut pw = 0.0
+    let mut ph = 0.0
+    let mut mark_k = -1
+    let mut pill_k = -1
+    let mut top_k = -1
+    let mut top_is_mark = false
+    ui::as_window(wid, fn() {
+      let r = t.get(view::Role::Button, label="Expand window").rect
+      px = r.0
+      py = r.1
+      pw = r.2
+      ph = r.3
+      match ui::view_tree() {
+        Some(tr) => tr.each_drawn_scaled(fn(c, x, _y, a, s) {
+          if a > 0.01 && c.tint != 0L && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) {
+            logo_cx = x + c.w * s * 0.5
+          }
+        })
+        None => ()
+      }
+      let ox = logo_cx
+      let oy = py + 2.0
+      let insts = t.drawn_instances()
+      for k in 0..<insts.length() {
+        let a = insts[k]
+        let ix = a[0]
+        let iy = a[1]
+        let iw = a[2]
+        let ih = a[3]
+        let kind = a[5].to_int()
+        let alpha = a[11]
+        let covers = alpha > 0.01 && ox >= ix && ox <= ix + iw && oy >= iy && oy <= iy + ih
+        if covers {
+          let is_mark = kind != 0 && kind != 9 && tray_chat_approx(iw, TRAY_CHAT_MARK_BOX_SIZE, 1.0) && tray_chat_approx(ih, TRAY_CHAT_MARK_BOX_SIZE, 1.0)
+          let is_pill = kind != 9 && tray_chat_approx(ix, px, 2.0) && tray_chat_approx(iy, py, 2.0) && tray_chat_approx(iw, pw, 4.0) && tray_chat_approx(ih, ph, 4.0)
+          if is_mark { mark_k = k }
+          if is_pill { pill_k = k }
+          top_k = k
+          top_is_mark = is_mark
+        }
+      }
+    })
+    debug_assert(logo_cx > 0.0, "m34 film (dark=\{dark}): logo not found")
+    debug_assert(mark_k >= 0, "m34 film (dark=\{dark}): logo mark instance not covering overlap (\{logo_cx},\{py + 2.0})")
+    debug_assert(pill_k > mark_k, "m34 film (dark=\{dark}): name pill (k=\{pill_k}) must paint after logo mark (k=\{mark_k}) at overlap (\{logo_cx},\{py + 2.0})")
+    debug_assert(top_k >= pill_k && !top_is_mark, "m34 film (dark=\{dark}): topmost instance at overlap must be pill, not logo mark (top_k=\{top_k}, mark_k=\{mark_k})")
+
+    ui::window_close_here(wid)
+    hostapi::set_host(host.before)
+    t.dispose()
+  }
+  comma_ui::set_dark(prev_dark)
+}
+
+test "tray chat m34: glass piece mode punches destination-out hole over logo bottom 4pt overlap and stops when pill is hidden" {
+  let prev_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(false))
+  let m = piece_make_model()
+  let (t, wid, _open, _rev, host) = piece_setup_host(m, true, true)
+
+  let mut logo_cx = -1.0
+  let mut px = 0.0
+  let mut py = 0.0
+  let mut pw = 0.0
+  let mut ph = 0.0
+  let mut mark_k = -1
+  let mut hole_k = -1
+  let mut after_hole = 0
+  ui::as_window(wid, fn() {
+    let r = t.get(view::Role::Button, label="Expand window").rect
+    px = r.0
+    py = r.1
+    pw = r.2
+    ph = r.3
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn_scaled(fn(c, x, _y, a, s) {
+        if a > 0.01 && c.tint != 0L && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) {
+          logo_cx = x + c.w * s * 0.5
+        }
+      })
+      None => ()
+    }
+    let ox = logo_cx
+    let oy = py + 2.0
+    let insts = t.drawn_instances()
+    for k in 0..<insts.length() {
+      let a = insts[k]
+      let ix = a[0]
+      let iy = a[1]
+      let iw = a[2]
+      let ih = a[3]
+      let kind = a[5].to_int()
+      let alpha = a[11]
+      let covers = alpha > 0.01 && ox >= ix && ox <= ix + iw && oy >= iy && oy <= iy + ih
+      if covers {
+        if kind != 0 && kind != 9 && tray_chat_approx(iw, TRAY_CHAT_MARK_BOX_SIZE, 1.0) && tray_chat_approx(ih, TRAY_CHAT_MARK_BOX_SIZE, 1.0) {
+          mark_k = k
+        } else if kind == 9 && alpha >= 0.99 && tray_chat_approx(ix, px, 2.0) && tray_chat_approx(iy, py, 2.0) && tray_chat_approx(iw, pw, 4.0) && tray_chat_approx(ih, ph, 4.0) {
+          hole_k = k
+        } else if hole_k >= 0 && k > hole_k {
+          after_hole += 1
+        }
+      }
+    }
+  })
+  debug_assert(logo_cx > 0.0, "m34 glass: logo not found")
+  debug_assert(mark_k >= 0, "m34 glass: logo mark instance not covering overlap (\{logo_cx},\{py + 2.0})")
+  debug_assert(hole_k > mark_k, "m34 glass: destination-out hole (k=\{hole_k}) must paint after logo mark (k=\{mark_k}) so canvas is erased at overlap")
+  debug_assert(after_hole == 0, "m34 glass: expected empty canvas after destination-out hole at overlap, got \{after_hole} covering instances")
+
+  // When pill is hidden (call mode sets pill_a = 0), no destination-out hole punches the logo.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(1500.0)
+  let mut call_cx = -1.0
+  let mut call_cy = -1.0
+  let mut holes_over_call_logo = 0
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn_scaled(fn(c, x, y, a, s) {
+        if a > 0.01 && c.tint != 0L && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) {
+          call_cx = x + c.w * s * 0.5
+          call_cy = y + c.h * s * 0.5
+        }
+      })
+      None => ()
+    }
+    for a in t.drawn_instances() {
+      if a[5].to_int() == 9 && a[11] > 0.01 && call_cx >= a[0] && call_cx <= a[0] + a[2] && call_cy >= a[1] && call_cy <= a[1] + a[3] {
+        holes_over_call_logo += 1
+      }
+    }
+  })
+  debug_assert(call_cx > 0.0, "m34 glass call: logo not found")
+  debug_assert(holes_over_call_logo == 0, "m34 glass call: no destination-out hole may punch logo when pill is hidden, got \{holes_over_call_logo}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+}
+
+test "tray chat piece B-glass-toggle-no-rebuild: false->true->false->true backdrop toggle keeps chat tree, field, and ctx identity while pieces cycle 0->3->0->3 on system-glass Mac" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_chat_mac_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  t.glass_here(true)
+  // Start with backdrop refused (false).
+  let host = TrayChatBackdropHost::install(false)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid = ui::window_open_here("tray-glass-cycle")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(500.0)
+
+  // Type a draft and record the ChatTrayContext identity (verified via physical_equal + draft preservation across toggles).
+  ui::as_window(wid, fn() {
+    t.click(view::Role::TextField, label=msg("chat_send_message"))
+    t.type_text("keep draft")
+  })
+  t.frame(ms=16.0)
+  let read_ctx = fn() -> ChatTrayContext {
+    let mut found : Option[ChatTrayContext] = None
+    ui::as_window(wid, fn() {
+      match ui::view_tree() {
+        Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) {
+          if found is None {
+            found = chat_tray.untracked(view::View::{ tree: tr, at: c.id.at, gen: c.id.gen })
+          }
+        })
+        None => ()
+      }
+    })
+    match found {
+      Some(c) => c
+      None => panic("B-glass-toggle-no-rebuild: chat_tray ctx not found")
+    }
+  }
+  let ctx0 = read_ctx()
+  let open_pieces = fn() -> Int {
+    let mut n = 0
+    ui::as_window(wid, fn() { n = piece_open_ids(t).length() })
+    n
+  }
+  debug_assert(open_pieces() == 0, "B-glass-toggle-no-rebuild: step 0 (false) must have 0 pieces, got \{open_pieces()}")
+
+  // false -> true
+  host.takes = true
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2) }) })
+  t.run_for(120.0)
+  debug_assert(open_pieces() == 3, "B-glass-toggle-no-rebuild: step 1 (true) must have 3 pieces, got \{open_pieces()}")
+  debug_assert(physical_equal(ctx0, read_ctx()), "B-glass-toggle-no-rebuild: ctx unchanged after false->true")
+  debug_assert(r8_field_value(t, wid) == Some("keep draft"), "B-glass-toggle-no-rebuild: field draft kept after false->true")
+
+  // true -> false
+  host.takes = false
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(3) }) })
+  t.run_for(120.0)
+  debug_assert(open_pieces() == 0, "B-glass-toggle-no-rebuild: step 2 (false) must have 0 pieces, got \{open_pieces()}")
+  debug_assert(physical_equal(ctx0, read_ctx()), "B-glass-toggle-no-rebuild: ctx unchanged after true->false")
+  debug_assert(r8_field_value(t, wid) == Some("keep draft"), "B-glass-toggle-no-rebuild: field draft kept after true->false")
+
+  // false -> true
+  host.takes = true
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(4) }) })
+  t.run_for(120.0)
+  debug_assert(open_pieces() == 3, "B-glass-toggle-no-rebuild: step 3 (true) must have 3 pieces, got \{open_pieces()}")
+  debug_assert(physical_equal(ctx0, read_ctx()), "B-glass-toggle-no-rebuild: ctx unchanged after second false->true")
+  debug_assert(r8_field_value(t, wid) == Some("keep draft"), "B-glass-toggle-no-rebuild: field draft kept after second false->true")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}

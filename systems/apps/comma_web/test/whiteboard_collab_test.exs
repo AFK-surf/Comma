@@ -171,6 +171,11 @@ defmodule CommaWeb.WhiteboardCollabTest do
       {:ok, %{"path" => path, "size" => byte_size(bytes)}}
     end
 
+    def write_agent_file_stream(workspace, path, stream) do
+      bytes = IO.iodata_to_binary(Enum.to_list(stream))
+      write_agent_file(workspace, path, bytes)
+    end
+
     def write_agent_file_conditional(workspace, path, bytes, opts) do
       group_id = workspace["default_group_id"]
       if_match = Keyword.get(opts, :if_match)
@@ -653,9 +658,10 @@ defmodule CommaWeb.WhiteboardCollabTest do
              }
            ).status == 404
 
-    # Closed task -> GET/PUT/realtime-ticket/video-export return 404, image-ops returns 403
+    # Closed (cancelled/archived) task -> read-only GET & uploads stay 200; writes stay 404/403; deleted -> 404
     FakeSalixVfs.put_conversation(ctx.group_id, ctx.task_a, %{"status" => "cancelled"})
-    assert req(ctx.collab, :get, collab_url_a).status == 404
+    assert req(ctx.collab, :get, collab_url_a).status == 200
+    assert req(ctx.collab, :get, "#{collab_url_a}/uploads/#{upload_name}").status == 200
 
     assert req(ctx.collab, :put, collab_url_a,
              headers: [{"if-match", rev}],
@@ -672,6 +678,10 @@ defmodule CommaWeb.WhiteboardCollabTest do
                "source_file_path" => upload_path
              }
            ).status == 403
+
+    FakeSalixVfs.put_conversation(ctx.group_id, ctx.task_a, %{"status" => "deleted"})
+    assert req(ctx.collab, :get, collab_url_a).status == 404
+    assert req(ctx.collab, :get, "#{collab_url_a}/uploads/#{upload_name}").status == 404
 
     # Re-open task, then remove collaborator -> uniform 404
     FakeSalixVfs.put_conversation(ctx.group_id, ctx.task_a, %{"status" => "running"})
@@ -779,10 +789,25 @@ defmodule CommaWeb.WhiteboardCollabTest do
     assert t_res.body["actor"]["can_write"] == true
     assert t_res.body["actor"]["display_name"] == "Guest Alice"
 
-    # Closed task -> 404
+    # Archived/cancelled task -> read-only GET & uploads stay 200; PUT & realtime-ticket stay 404; deleted -> 404
     FakeSalixVfs.put_conversation(ctx.group_id, ctx.task_a, %{"status" => "archived"})
-    assert guest_req(ctx.guest_token, :get, wb_url).status == 404
+    assert guest_req(ctx.guest_token, :get, wb_url).status == 200
+
+    assert public_req(:get, "#{wb_url}/uploads/#{upload_name}?token=#{ctx.guest_token}").status ==
+             200
+
+    assert guest_req(ctx.guest_token, :put, wb_url,
+             headers: [{"if-match", rev}],
+             json: %{"board" => sample_board(board_id_a, %{"conversation_id" => ctx.task_a})}
+           ).status == 404
+
     assert guest_req(ctx.guest_token, :post, ticket_url).status == 404
+
+    FakeSalixVfs.put_conversation(ctx.group_id, ctx.task_a, %{"status" => "deleted"})
+    assert guest_req(ctx.guest_token, :get, wb_url).status == 404
+
+    assert public_req(:get, "#{wb_url}/uploads/#{upload_name}?token=#{ctx.guest_token}").status ==
+             404
 
     # Re-open task, expire guest session -> 401
     FakeSalixVfs.put_conversation(ctx.group_id, ctx.task_a, %{"status" => "running"})
@@ -2608,6 +2633,586 @@ defmodule CommaWeb.WhiteboardCollabTest do
       )
 
     assert guest_ok.status == 200
+  end
+
+  test "video.poster_path is readable by guest/collaborator, allowed in collaborator image-ops, and bounded on PUT",
+       ctx do
+    board_id_a = Whiteboards.canonical_task_board_id(ctx.task_a)
+    collab_base = "/v1/comma/collaborations/#{ctx.group_id}/#{ctx.task_a}/whiteboard"
+    png_bytes = FakeImageOpRunner.png_bytes()
+
+    video_path = "/uploads/VVVVVVVVVVVVVVVVVVVVVV-demo.mp4"
+    poster_name = "PPPPPPPPPPPPPPPPPPPPPP-demo-poster.png"
+    poster_path = "/uploads/#{poster_name}"
+    secret_path = "/uploads/SSSSSSSSSSSSSSSSSSSSSS-private-host-secret.png"
+
+    FakeSalixVfs.put_raw_file(ctx.group_id, video_path, "fake-mp4-bytes")
+    FakeSalixVfs.put_raw_file(ctx.group_id, poster_path, png_bytes)
+    FakeSalixVfs.put_raw_file(ctx.group_id, secret_path, png_bytes)
+
+    # Host saves a video node with poster stored at node.video.poster_path (not asset.poster_path)
+    host_put =
+      req(ctx.host, :put, "/v1/comma/groups/#{ctx.group_id}/whiteboards/#{board_id_a}",
+        headers: [{"if-match", "none"}],
+        json: %{
+          "board" =>
+            sample_board(board_id_a, %{
+              "conversation_id" => ctx.task_a,
+              "nodes" => [
+                %{
+                  "id" => "n_vid_poster",
+                  "kind" => "video",
+                  "asset" => %{"file_path" => video_path, "mime_type" => "video/mp4"},
+                  "video" => %{"poster_path" => poster_path, "duration_ms" => 4_000}
+                }
+              ]
+            })
+        }
+      )
+
+    assert host_put.status == 200
+    rev = host_put.body["revision"]
+
+    # External Guest can fetch video.poster_path -> 200
+    guest_poster =
+      guest_req(
+        ctx.guest_token,
+        :get,
+        "/v1/comma/public/collaborations/task/whiteboard/uploads/#{poster_name}"
+      )
+
+    assert guest_poster.status == 200
+    assert guest_poster.body == png_bytes
+
+    # Collaborator can fetch video.poster_path -> 200
+    collab_poster = req(ctx.collab, :get, "#{collab_base}/uploads/#{poster_name}")
+    assert collab_poster.status == 200
+    assert collab_poster.body == png_bytes
+
+    # Collaborator can invoke image-ops using video.poster_path -> 200
+    collab_img_op =
+      req(ctx.collab, :post, "#{collab_base}/image-ops",
+        json: %{
+          "client_request_id" => "req_video_poster_op_1",
+          "action" => "remove_bg",
+          "source_node_id" => "n_vid_poster",
+          "source_file_path" => poster_path
+        }
+      )
+
+    assert collab_img_op.status == 200
+
+    # Collaborator attempting to inject an unauthorized host upload into video.poster_path -> 403
+    forged_board =
+      sample_board(board_id_a, %{
+        "conversation_id" => ctx.task_a,
+        "nodes" => [
+          %{
+            "id" => "n_vid_poster",
+            "kind" => "video",
+            "asset" => %{"file_path" => video_path, "mime_type" => "video/mp4"},
+            "video" => %{"poster_path" => secret_path, "duration_ms" => 4_000}
+          }
+        ]
+      })
+
+    assert req(ctx.collab, :put, collab_base,
+             headers: [{"if-match", rev}],
+             json: %{"board" => forged_board}
+           ).status == 403
+
+    # External Guest attempting to inject an unauthorized host upload into video.poster_path -> 403
+    assert guest_req(ctx.guest_token, :put, "/v1/comma/public/collaborations/task/whiteboard",
+             headers: [{"if-match", rev}],
+             json: %{"board" => forged_board}
+           ).status == 403
+  end
+
+  test "image-ops and video-export write board-scoped wb-op-/wb-export- VFS prefixes, keep readable names, and allow pre-save collab_upload",
+       ctx do
+    board_id_a = Whiteboards.canonical_task_board_id(ctx.task_a)
+    board_id_b = Whiteboards.canonical_task_board_id(ctx.task_b)
+    collab_base = "/v1/comma/collaborations/#{ctx.group_id}/#{ctx.task_a}/whiteboard"
+    png_bytes = FakeImageOpRunner.png_bytes()
+
+    # 1. Collaborator uploads a media file -> immediately readable via collab_upload BEFORE .cboard.json is saved
+    pre_up =
+      req(ctx.collab, :post, "#{collab_base}/uploads",
+        json: %{
+          "content_base64" => Base.encode64(png_bytes),
+          "filename" => "draft.png",
+          "mime_type" => "image/png"
+        }
+      )
+
+    assert pre_up.status == 200
+    "/uploads/" <> pre_up_name = pre_up.body["path"]
+
+    pre_get = req(ctx.collab, :get, "#{collab_base}/uploads/#{pre_up_name}")
+    assert pre_get.status == 200
+    assert pre_get.body == png_bytes
+
+    # Seed board with the uploaded image + a video node so image-ops & video-export have valid sources
+    video_name = "VVVVVVVVVVVVVVVVVVVVVV-wb-upload-#{board_id_a}-demo.mp4"
+    video_path = "/uploads/" <> video_name
+    FakeSalixVfs.put_raw_file(ctx.group_id, video_path, "fake-mp4-source-bytes")
+
+    put_seed =
+      req(ctx.collab, :put, collab_base,
+        headers: [{"if-match", "none"}],
+        json: %{
+          "board" =>
+            sample_board(board_id_a, %{
+              "conversation_id" => ctx.task_a,
+              "nodes" => [
+                %{
+                  "id" => "n_img",
+                  "kind" => "image",
+                  "asset" => %{"file_path" => pre_up.body["path"]}
+                },
+                %{"id" => "n_vid", "kind" => "video", "asset" => %{"file_path" => video_path}}
+              ]
+            })
+        }
+      )
+
+    assert put_seed.status == 200
+    rev = put_seed.body["revision"]
+
+    # 2. Collaborator image-ops (remove_bg + split_layers) writes wb-op-<board_id>-* in VFS,
+    #    returns human-readable name, is immediately readable via collab_upload before save, and passes PUT validation
+    op_res =
+      req(ctx.collab, :post, "#{collab_base}/image-ops",
+        json: %{
+          "client_request_id" => "req_scoped_op_1",
+          "action" => "remove_bg",
+          "source_node_id" => "n_img",
+          "source_file_path" => pre_up.body["path"],
+          "source_title" => "Hero Shot"
+        }
+      )
+
+    assert op_res.status == 200
+    assert op_res.body["name"] == "Hero-Shot-remove-bg.png"
+
+    assert String.contains?(
+             op_res.body["file_path"],
+             "-wb-op-#{board_id_a}-Hero-Shot-remove-bg.png"
+           )
+
+    "/uploads/" <> op_vfs_name = op_res.body["file_path"]
+    assert req(ctx.collab, :get, "#{collab_base}/uploads/#{op_vfs_name}").status == 200
+
+    split_res =
+      req(ctx.collab, :post, "#{collab_base}/image-ops",
+        json: %{
+          "client_request_id" => "req_scoped_split_1",
+          "action" => "split_layers",
+          "source_node_id" => "n_img",
+          "source_file_path" => pre_up.body["path"],
+          "source_title" => "Hero Shot"
+        }
+      )
+
+    assert split_res.status == 200
+    assert split_res.body["name"] == "Hero-Shot-layer-foreground.png"
+    [fg_layer, bg_layer] = split_res.body["layers"]
+    assert fg_layer["name"] == "Hero-Shot-layer-foreground.png"
+    assert bg_layer["name"] == "Hero-Shot-layer-background.png"
+    assert String.contains?(fg_layer["file_path"], "-wb-op-#{board_id_a}-")
+    assert String.contains?(bg_layer["file_path"], "-wb-op-#{board_id_a}-")
+
+    # 3. Collaborator video-export writes wb-export-<board_id>-* in VFS, keeps readable name,
+    #    and is immediately readable via collab_upload before save
+    fake_ffmpeg_dir =
+      Path.join(
+        System.tmp_dir!(),
+        "comma-fake-ffmpeg-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(fake_ffmpeg_dir)
+    fake_ffmpeg = Path.join(fake_ffmpeg_dir, "ffmpeg")
+
+    File.write!(fake_ffmpeg, """
+    #!/bin/sh
+    out=""
+    for arg in "$@"; do out="$arg"; done
+    printf 'fake-exported-mp4-data' > "$out"
+    exit 0
+    """)
+
+    File.chmod!(fake_ffmpeg, 0o755)
+    prev_ffmpeg = SystemsRuntime.get_env(:comma_web, :whiteboard_ffmpeg_path)
+    SystemsRuntime.put_env(:comma_web, :whiteboard_ffmpeg_path, fake_ffmpeg)
+
+    on_exit(fn ->
+      if is_nil(prev_ffmpeg),
+        do: SystemsRuntime.delete_env(:comma_web, :whiteboard_ffmpeg_path),
+        else: SystemsRuntime.put_env(:comma_web, :whiteboard_ffmpeg_path, prev_ffmpeg)
+
+      File.rm_rf(fake_ffmpeg_dir)
+    end)
+
+    exp_res =
+      req(ctx.collab, :post, "#{collab_base}/video-export",
+        json: %{
+          "source_file_path" => video_path,
+          "source_title" => "Demo Clip",
+          "trim_start_ms" => 0,
+          "trim_end_ms" => 2_000
+        }
+      )
+
+    assert exp_res.status == 200
+    assert exp_res.body["name"] == "Demo-Clip-clip.mp4"
+
+    assert String.contains?(
+             exp_res.body["file_path"],
+             "-wb-export-#{board_id_a}-Demo-Clip-clip.mp4"
+           )
+
+    "/uploads/" <> exp_vfs_name = exp_res.body["file_path"]
+    exp_get = req(ctx.collab, :get, "#{collab_base}/uploads/#{exp_vfs_name}")
+    assert exp_get.status == 200
+    assert exp_get.body == "fake-exported-mp4-data"
+
+    # 4. PUT with wb-op- and wb-export- paths succeeds (200); another board's wb-op- stays 404 on collab_upload
+    put_with_outputs =
+      req(ctx.collab, :put, collab_base,
+        headers: [{"if-match", rev}],
+        json: %{
+          "board" =>
+            sample_board(board_id_a, %{
+              "conversation_id" => ctx.task_a,
+              "nodes" => [
+                %{
+                  "id" => "n_op",
+                  "kind" => "image",
+                  "asset" => %{"file_path" => op_res.body["file_path"]}
+                },
+                %{
+                  "id" => "n_exp",
+                  "kind" => "video",
+                  "asset" => %{"file_path" => exp_res.body["file_path"]}
+                }
+              ]
+            })
+        }
+      )
+
+    assert put_with_outputs.status == 200
+
+    other_board_op = "OOOOOOOOOOOOOOOOOOOOOO-wb-op-#{board_id_b}-secret.png"
+    FakeSalixVfs.put_raw_file(ctx.group_id, "/uploads/" <> other_board_op, png_bytes)
+    assert req(ctx.collab, :get, "#{collab_base}/uploads/#{other_board_op}").status == 404
+  end
+
+  test "real SalixAgent ActivityEvent transitions without group/conversation_id converge immediately and liveness false cancels without 90s TTL wait",
+       ctx do
+    board_id = Whiteboards.canonical_task_board_id(ctx.task_a)
+    topic = Whiteboards.pubsub_topic(ctx.group_id, board_id)
+    :ok = Phoenix.PubSub.subscribe(SalixWeb.PubSub, topic)
+
+    ticket_res =
+      req(
+        ctx.host,
+        :post,
+        "/v1/comma/groups/#{ctx.group_id}/whiteboards/#{board_id}/realtime-ticket"
+      )
+
+    {:ok, init_st} = WhiteboardRealtimeSocket.redeem_ticket(ticket_res.body["ticket"])
+    {:push, _, sock_st} = WhiteboardRealtimeSocket.init(init_st)
+
+    # 1. Parallel image.generate calls stay active together; switching to thinking/messaging/idle
+    #    WITHOUT agent_group_id or conversation_id immediately finishes both as "done"
+    for tc <- ["tc_par_1", "tc_par_2"] do
+      assert :ok =
+               PubSubNotifier.notify(
+                 "agt_real_1",
+                 {:activity,
+                  %{
+                    "agent_group_id" => ctx.group_id,
+                    "conversation_id" => ctx.task_a,
+                    "agent_id" => "agt_real_1",
+                    "session_id" => "sess_real_1",
+                    "phase" => "execution",
+                    "status" => "running",
+                    "tool_name" => "image.generate",
+                    "tool_call_id" => tc
+                  }}
+               )
+    end
+
+    :ok = WhiteboardAiActivity.drain()
+    assert_received {:wb_ai_activity, %{"id" => "tool_tc_par_1", "phase" => "working"}}
+    assert_received {:wb_ai_activity, %{"id" => "tool_tc_par_2", "phase" => "working"}}
+    assert length(WhiteboardAiActivity.list_active(ctx.group_id, board_id)) == 2
+
+    # Real ActivityEvent.idle(agent_id, session_id) omits agent_group_id & conversation_id
+    assert :ok =
+             PubSubNotifier.notify(
+               "agt_real_1",
+               {:activity,
+                %{
+                  "agent_id" => "agt_real_1",
+                  "session_id" => "sess_real_1",
+                  "phase" => "idle",
+                  "status" => "idle"
+                }}
+             )
+
+    :ok = WhiteboardAiActivity.drain()
+    assert_received {:wb_ai_activity, %{"id" => "tool_tc_par_1", "phase" => "done"}}
+    assert_received {:wb_ai_activity, %{"id" => "tool_tc_par_2", "phase" => "done"}}
+    assert WhiteboardAiActivity.list_active(ctx.group_id, board_id) == []
+
+    # 2. Transition to phase: "thinking" (or non-media tool) without group_id finishes media tool as "done"
+    assert :ok =
+             PubSubNotifier.notify(
+               "agt_real_2",
+               {:activity,
+                %{
+                  "agent_group_id" => ctx.group_id,
+                  "conversation_id" => ctx.task_a,
+                  "agent_id" => "agt_real_2",
+                  "session_id" => "sess_real_2",
+                  "phase" => "execution",
+                  "status" => "running",
+                  "tool_name" => "image.generate",
+                  "tool_call_id" => "tc_think_1"
+                }}
+             )
+
+    :ok = WhiteboardAiActivity.drain()
+    assert_received {:wb_ai_activity, %{"id" => "tool_tc_think_1", "phase" => "working"}}
+
+    assert :ok =
+             PubSubNotifier.notify(
+               "agt_real_2",
+               {:activity,
+                %{
+                  "agent_id" => "agt_real_2",
+                  "session_id" => "sess_real_2",
+                  "phase" => "thinking",
+                  "status" => "running"
+                }}
+             )
+
+    :ok = WhiteboardAiActivity.drain()
+    assert_received {:wb_ai_activity, %{"id" => "tool_tc_think_1", "phase" => "done"}}
+
+    # 3. Parallel non-media tool in the same turn ([image.generate, fs.read_file]) keeps the
+    #    active media cursor running until the turn transitions to thinking/messaging/idle
+    assert :ok =
+             PubSubNotifier.notify(
+               "agt_real_3",
+               {:activity,
+                %{
+                  "agent_group_id" => ctx.group_id,
+                  "conversation_id" => ctx.task_a,
+                  "agent_id" => "agt_real_3",
+                  "session_id" => "sess_real_3",
+                  "phase" => "execution",
+                  "status" => "running",
+                  "tool_name" => "image.generate",
+                  "tool_call_id" => "tc_nonmedia_1"
+                }}
+             )
+
+    :ok = WhiteboardAiActivity.drain()
+    assert_received {:wb_ai_activity, %{"id" => "tool_tc_nonmedia_1", "phase" => "working"}}
+
+    # Sibling non-media tool (without group_id, tracked by session_id) must NOT prematurely end it
+    assert :ok =
+             PubSubNotifier.notify(
+               "agt_real_3",
+               {:activity,
+                %{
+                  "agent_id" => "agt_real_3",
+                  "session_id" => "sess_real_3",
+                  "phase" => "execution",
+                  "status" => "running",
+                  "tool_name" => "fs.read_file",
+                  "tool_call_id" => "tc_fs_1"
+                }}
+             )
+
+    # Sibling non-media tool with group_id + conversation_id must also NOT prematurely end it
+    assert :ok =
+             PubSubNotifier.notify(
+               "agt_real_3",
+               {:activity,
+                %{
+                  "agent_group_id" => ctx.group_id,
+                  "conversation_id" => ctx.task_a,
+                  "phase" => "execution",
+                  "status" => "running",
+                  "tool_name" => "fs.read_file",
+                  "tool_call_id" => "tc_fs_2"
+                }}
+             )
+
+    :ok = WhiteboardAiActivity.drain()
+    refute_received {:wb_ai_activity, %{"id" => "tool_tc_nonmedia_1", "phase" => "done"}}
+
+    assert [%{"id" => "tool_tc_nonmedia_1"}] =
+             WhiteboardAiActivity.list_active(ctx.group_id, board_id)
+
+    # Once the turn moves to messaging/thinking/idle, the media cursor finishes as "done"
+    assert :ok =
+             PubSubNotifier.notify(
+               "agt_real_3",
+               {:activity,
+                %{
+                  "agent_id" => "agt_real_3",
+                  "session_id" => "sess_real_3",
+                  "phase" => "messaging",
+                  "status" => "running"
+                }}
+             )
+
+    :ok = WhiteboardAiActivity.drain()
+    assert_received {:wb_ai_activity, %{"id" => "tool_tc_nonmedia_1", "phase" => "done"}}
+    assert WhiteboardAiActivity.list_active(ctx.group_id, board_id) == []
+
+    # 4. Async liveness probe returning alive? == false cancels IMMEDIATELY without waiting 90s TTL
+    :ok =
+      SalixAgent.ActivitySurface.put(%{
+        "agent_id" => "agt_real_4",
+        "session_id" => "sess_real_4",
+        "phase" => "idle",
+        "status" => "idle"
+      })
+
+    assert :ok =
+             PubSubNotifier.notify(
+               "agt_real_4",
+               {:activity,
+                %{
+                  "agent_group_id" => ctx.group_id,
+                  "conversation_id" => ctx.task_a,
+                  "agent_id" => "agt_real_4",
+                  "session_id" => "sess_real_4",
+                  "phase" => "execution",
+                  "status" => "running",
+                  "tool_name" => "image.generate",
+                  "tool_call_id" => "tc_probe_fast_1"
+                }}
+             )
+
+    :ok = WhiteboardAiActivity.drain()
+    assert_received {:wb_ai_activity, %{"id" => "tool_tc_probe_fast_1", "phase" => "working"}}
+
+    # Sweep immediately (0ms elapsed, well before 90s TTL) -> probe sees idle -> cancels right away
+    :ok = WhiteboardAiActivity.sweep()
+    :ok = WhiteboardAiActivity.drain()
+    assert_received {:wb_ai_activity, %{"id" => "tool_tc_probe_fast_1", "phase" => "canceled"}}
+    assert WhiteboardAiActivity.list_active(ctx.group_id, board_id) == []
+
+    assert :ok = WhiteboardRealtimeSocket.terminate(:normal, sock_st)
+  end
+
+  test "WhiteboardRealtimeSocket binds X-Whiteboard-Conn-Id echo suppression to authenticated actor_id for members and guests",
+       ctx do
+    board_id = Whiteboards.canonical_task_board_id(ctx.task_a)
+
+    # Host socket
+    host_ticket =
+      req(
+        ctx.host,
+        :post,
+        "/v1/comma/groups/#{ctx.group_id}/whiteboards/#{board_id}/realtime-ticket"
+      )
+
+    {:ok, host_init} = WhiteboardRealtimeSocket.redeem_ticket(host_ticket.body["ticket"])
+    {:push, _, host_state} = WhiteboardRealtimeSocket.init(host_init)
+
+    # Same actor + same conn_id -> echo suppressed (no push)
+    assert {:ok, host_state} =
+             WhiteboardRealtimeSocket.handle_info(
+               {:whiteboard_rev,
+                %{
+                  board_id: board_id,
+                  prev_revision: "none",
+                  revision: "rev_self_1",
+                  actor_id: ctx.host_user["id"],
+                  conn_id: host_state.conn_id
+                }},
+               host_state
+             )
+
+    assert host_state.revision == "rev_self_1"
+
+    # Different actor spoofing host's conn_id -> MUST push rev frame and scrub spoofed conn_id to nil
+    assert {:push, {:text, spoof_json}, host_state} =
+             WhiteboardRealtimeSocket.handle_info(
+               {:whiteboard_rev,
+                %{
+                  board_id: board_id,
+                  prev_revision: "rev_self_1",
+                  revision: "rev_spoof_2",
+                  actor_id: ctx.collab_user["id"],
+                  conn_id: host_state.conn_id
+                }},
+               host_state
+             )
+
+    assert %{
+             "t" => "rev",
+             "rev" => "rev_spoof_2",
+             "actor_id" => actor_id,
+             "conn_id" => nil
+           } = Jason.decode!(spoof_json)
+
+    assert actor_id == ctx.collab_user["id"]
+    assert :ok = WhiteboardRealtimeSocket.terminate(:normal, host_state)
+
+    # Guest socket: actor_id "guest:<collab.id>" matches state.user_id
+    guest_ticket =
+      guest_req(
+        ctx.guest_token,
+        :post,
+        "/v1/comma/public/collaborations/task/whiteboard/realtime-ticket"
+      )
+
+    {:ok, guest_init} = WhiteboardRealtimeSocket.redeem_ticket(guest_ticket.body["ticket"])
+    {:push, _, guest_state} = WhiteboardRealtimeSocket.init(guest_init)
+    guest_actor_id = "guest:" <> ctx.guest_row.id
+
+    assert guest_state.user_id == guest_actor_id
+
+    assert {:ok, guest_state} =
+             WhiteboardRealtimeSocket.handle_info(
+               {:whiteboard_rev,
+                %{
+                  board_id: board_id,
+                  prev_revision: "rev_spoof_2",
+                  revision: "rev_guest_3",
+                  actor_id: guest_actor_id,
+                  conn_id: guest_state.conn_id
+                }},
+               guest_state
+             )
+
+    assert guest_state.revision == "rev_guest_3"
+
+    assert {:push, {:text, host_spoof_json}, guest_state} =
+             WhiteboardRealtimeSocket.handle_info(
+               {:whiteboard_rev,
+                %{
+                  board_id: board_id,
+                  prev_revision: "rev_guest_3",
+                  revision: "rev_host_4",
+                  actor_id: ctx.host_user["id"],
+                  conn_id: guest_state.conn_id
+                }},
+               guest_state
+             )
+
+    assert %{"t" => "rev", "rev" => "rev_host_4", "conn_id" => nil} =
+             Jason.decode!(host_spoof_json)
+
+    assert :ok = WhiteboardRealtimeSocket.terminate(:normal, guest_state)
   end
 
   # --- Helpers

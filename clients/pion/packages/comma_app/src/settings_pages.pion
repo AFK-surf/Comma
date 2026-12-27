@@ -4119,6 +4119,7 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
     let _ = slot.gap(view::Live::Is(comma_tokens::space_3xl))
     let flags = [
       ("settings_debug_proactivity_title", "settings_debug_proactivity", "settings_debug_proactivity_description", "proactivity_enabled"),
+      ("settings_debug_home_spaces_title", "settings_debug_home_spaces", "settings_debug_home_spaces_description", "home_spaces_enabled"),
     ]
     for flag in flags {
       let (head, title, about, key) = flag
@@ -4128,7 +4129,13 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
         }, fn(x : view::View) {
           model_toggle(x, fn() {
             let f = m.settings_feed.get()
-            if key == "proactivity_enabled" { f.proactivity_enabled } else { f.point_to_ask_enabled }
+            if key == "proactivity_enabled" {
+              f.proactivity_enabled
+            } else if key == "home_spaces_enabled" {
+              f.home_spaces_enabled
+            } else {
+              f.point_to_ask_enabled
+            }
           }, fn(on : Bool) { act_do(m, comma_app_state::SettingsCmd::SetDesktopFlag(key, on)) },
           msg(title), disabled=fn() { !m.settings_feed.get().desktop_flags_ready || m.settings_busy(key) })
         }, last=true)

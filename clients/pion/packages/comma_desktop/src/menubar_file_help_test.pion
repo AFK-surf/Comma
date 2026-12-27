@@ -210,7 +210,7 @@ test "P-59 View: application-menu.ts's commands in its order; a chord as Mod+…
   let view_at = json.index_of("\"title\":\"View\"")
   let view = json.slice(view_at, json.index_of("\"title\":\"Window\"")).to_string()
   debug_assert(view.starts_with("\"title\":\"View\",\"role\":\"actions\""), "the window's keys first: \{view}")
-  let ids = ["go-comma-assistant", "go-inbox", "go-drive", "go-tasks", "go-plugins", "go-routines", "go-search", "history-back", "history-forward", "toggle-right-sidebar", "toggle-comma-chat"]
+  let ids = ["go-comma-assistant", "go-inbox", "go-drive", "go-tasks", "go-plugins", "go-routines", "go-search", "history-back", "history-forward", "toggle-page-sidebar", "toggle-right-sidebar", "toggle-comma-chat"]
   let want : Array[String] = []
   for i in ids {
     want.push(app_menu_action(i))
@@ -222,7 +222,7 @@ test "P-59 View: application-menu.ts's commands in its order; a chord as Mod+…
   debug_assert(mb_item(view, app_menu_action("toggle-comma-chat")) == "{\"title\":\"Open Comma\",\"action\":\"menu:toggle-comma-chat\",\"keys\":\"Mod+J\"}", "Open Comma ⌘J: " + mb_item(view, app_menu_action("toggle-comma-chat")))
   debug_assert(mb_item(view, app_menu_action("go-comma-assistant")) == "{\"title\":\"Home    G → C\",\"action\":\"menu:go-comma-assistant\",\"enabled\":false}", "Home G → C, greyed: " + mb_item(view, app_menu_action("go-comma-assistant")))
   debug_assert(mb_item(view, app_menu_action("go-inbox")) == "{\"title\":\"Inbox    G → I\",\"action\":\"menu:go-inbox\"}", "Inbox enabled")
-  debug_assert(mb_item(view, app_menu_action("toggle-right-sidebar")).contains("\"keys\":\"Mod+Alt+B\"") && mb_item(view, app_menu_action("history-back")).contains("\"keys\":\"Mod+[\"") && mb_item(view, app_menu_action("go-search")).contains("\"title\":\"Search Tasks…\",") && mb_item(view, app_menu_action("go-search")).contains("\"keys\":\"Mod+K\""), "the sidebars', Back's and Search's keys")
+  debug_assert(mb_item(view, app_menu_action("toggle-page-sidebar")).contains("\"keys\":\"Mod+B\"") && mb_item(view, app_menu_action("toggle-right-sidebar")).contains("\"keys\":\"Mod+Alt+B\"") && mb_item(view, app_menu_action("history-back")).contains("\"keys\":\"Mod+[\"") && mb_item(view, app_menu_action("go-search")).contains("\"title\":\"Search Tasks…\",") && mb_item(view, app_menu_action("go-search")).contains("\"keys\":\"Mod+K\""), "the sidebars', Back's and Search's keys")
   // (the zoom's and full screen's last, as application-menu.ts's roles)
   debug_assert(view.contains("{\"title\":\"Zoom In\",\"action\":\"window:zoom-in\",\"keys\":\"Mod+Plus\"},{\"title\":\"Zoom Out\",\"action\":\"window:zoom-out\",\"keys\":\"Mod+-\"},{\"title\":\"Actual Size\",\"action\":\"window:actual-size\",\"keys\":\"Mod+0\"},{\"separator\":true},{\"title\":\"Toggle Full Screen\",\"role\":\"fullScreen\"}]"), "the zoom, then full screen: \{view}")
   debug_assert(!json.contains("Cmd+"), "no key the host cannot read")
@@ -265,7 +265,7 @@ test "P-59 a View command chosen: run as its keys run it; Back only with somewhe
   debug_assert(signals::untracked(fn() { out.route.get() }) == comma_app_state::Route::Login, "never run greyed")
 }
 
-test "View: Show Right Sidebar ticked as the Chat Sidebar is open, unticked as it is closed; no other item ticked" {
+test "View: Show Left Sidebar ticked as the page's sidebar stands, Show Right Sidebar as the Chat Sidebar is open; no other item ticked" {
   comma_app::set_locale(comma_i18n::Locale::En)
   let tick = fn(json : String, id : String) -> String {
     let at = json.index_of(app_menu_action(id))
@@ -284,4 +284,11 @@ test "View: Show Right Sidebar ticked as the Chat Sidebar is open, unticked as i
   m.act(comma_app_state::AppAction::ToggleRightSidebar)
   let now = signals::untracked(fn() { app_menu_checked(m) })
   debug_assert(now.contains("toggle-right-sidebar"), "toggled: \{now.join(",")}")
+  // (the page's sidebar, as its window says it stands)
+  debug_assert(!now.contains("toggle-page-sidebar") && !signals::untracked(fn() { app_menu_enabled(m) }).contains("toggle-page-sidebar"), "none: greyed, not ticked")
+  m.settings_feed.set(comma_app_state::SettingsFeed::{ ..m.settings_feed.untracked(), home_spaces_enabled: true })
+  for shown in [true, false] {
+    m.page_side.set(Some(comma_app_state::PageSideNow::{ shown, crowded: false }))
+    debug_assert(signals::untracked(fn() { app_menu_checked(m) }).contains("toggle-page-sidebar") == shown && signals::untracked(fn() { app_menu_enabled(m) }).contains("toggle-page-sidebar"), "standing: \{shown}")
+  }
 }

@@ -6,6 +6,7 @@ import "comma_protocol"
 import "comma_ui"
 import "comma_tokens"
 import "pixels"
+import "signals"
 import "text"
 import "ui"
 import "ui_svg"
@@ -227,6 +228,79 @@ test "an icon follows its name as the window narrows" {
   t.dispose()
 }
 
+// Match each picture by its glyph, even when a skill has just appeared ahead of it.
+fn umt_icon_at(t : ui::Tester, key : String, name : String) -> Unit {
+  let (x, y, _, h) = t.run_rects(name)[0]
+  for d in umt_icons(t) {
+    if d.image is Some((k, _, _)) && k == key {
+      debug_assert((d.x - x).abs() < 0.01 && (d.y + d.h / 2.0 - (y + h / 2.0)).abs() < 0.01, "\{name}: icon \{ctc_r(d)}, name at \{x},\{y} height \{h}")
+      return
+    }
+  }
+  panic("no icon for \{name}: \{umt_said_icons(t)}")
+}
+
+test "a late skill catalog wraps the next mention onto a new line in the same size bubble" {
+  let cube = umt_glyph("CubeIcon")
+  let tool = umt_glyph("WindowCursorIcon")
+  let m = mention_home()
+  // The last line holds the bubble at its maximum width while the first two rewrap.
+  let msg_ = umt_said("Please check the latest desktop update with /release-notes and /computer-use before we share it.\nMake sure the desktop app runs smoothly on a clean device before sharing it.")
+  let mounted = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { mounted.get() }, fn(slot : view::View) { let _ = message_node(slot, msg_, [], tail=false, model=m) }, at_once=true)
+  }, w=640.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.use_inter_advances()
+  mounted.set(true)
+  t.draw()
+  let bubble = fn() { ctc_grounds(t, comma_ui::colors().bg_brand_solid)[0] }
+  let before = bubble()
+  let first = t.run_rects("/release-notes")[0].1
+  let was = t.run_rects("Computer use")[0]
+  debug_assert(umt_icons(t).length() == 1 && was.1 == first, "only the tool, on the first line: \{ctc_r(before)} \{umt_said_icons(t)}")
+  umt_icon_at(t, tool, "Computer use")
+  umt_skills(m, [("release-notes", "Release notes")], comma_app_state::SkillsStatus::SkillsReady)
+  t.draw()
+  let now = bubble()
+  let line = comma_tokens::type_small.line
+  debug_assert(before.w == now.w && before.h == now.h && now.w >= chat_user_bubble_max_width - 1.0 && now.h == line * 3.0 + 2.0 * user_bubble_pad_y, "same three-line bubble: \{ctc_r(before)} to \{ctc_r(now)}")
+  debug_assert(t.run_rects("Release notes")[0].1 == first && t.run_rects("Computer use")[0].1 == first + line, "skill on line one, tool on line two")
+  debug_assert(umt_icons(t).length() == 2, "both icons: \{umt_said_icons(t)}")
+  umt_icon_at(t, cube, "Release notes")
+  umt_icon_at(t, tool, "Computer use")
+  umt_skills(m, [("release-notes", "Notes")], comma_app_state::SkillsStatus::SkillsReady)
+  t.draw()
+  debug_assert(bubble().w == before.w && bubble().h == before.h && t.run_rects("Computer use")[0].1 == first, "renaming brings the tool back to the first line")
+  umt_icon_at(t, cube, "Notes")
+  umt_icon_at(t, tool, "Computer use")
+  umt_skills(m, [], comma_app_state::SkillsStatus::SkillsReady)
+  t.draw()
+  debug_assert(bubble().w == before.w && bubble().h == before.h && umt_icons(t).length() == 1 && t.run_rects("Computer use")[0] == was, "removing restores the original line")
+  umt_icon_at(t, tool, "Computer use")
+  t.dispose()
+}
+
+test "a late skill catalog can resize the bubble, rename a skill and remove it before another mention" {
+  let cube = umt_glyph("CubeIcon")
+  let tool = umt_glyph("WindowCursorIcon")
+  let m = mention_home()
+  let t = umt_page(umt_said("Run /release-notes then /computer-use"), m)
+  let before = ctc_grounds(t, comma_ui::colors().bg_brand_solid)[0]
+  for name in ["Release notes", "📦 Publish the desktop release notes"] {
+    umt_skills(m, [("release-notes", name)], comma_app_state::SkillsStatus::SkillsReady)
+    t.draw()
+    let now = ctc_grounds(t, comma_ui::colors().bg_brand_solid)[0]
+    debug_assert(now.w != before.w && umt_icons(t).length() == 2, "resized with both icons: \{ctc_r(before)} to \{ctc_r(now)}")
+    umt_icon_at(t, cube, name)
+    umt_icon_at(t, tool, "Computer use")
+  }
+  umt_skills(m, [], comma_app_state::SkillsStatus::SkillsReady)
+  t.draw()
+  debug_assert(umt_text(t).contains("/release-notes") && umt_icons(t).length() == 1, "only the tool remains: \{umt_said_icons(t)}")
+  umt_icon_at(t, tool, "Computer use")
+  t.dispose()
+}
+
 test "a `/word` no skill has stays as written; it takes the skill's name and icon once the catalog says so, and loses them with it" {
   let m = mention_home()
   let t = umt_page(umt_said("Run /release-notes now"), m)
@@ -349,7 +423,7 @@ test "names stand before and after a Task's capsule, each with its icon; an addr
   let raw = UMT_MIA + " see [Ship v2](comma:task/t-1) in " + UMT_OPS + " and https://example.com/a"
   let t = umt_page(comma_app_state::Message::{ ..umt_said(raw), parts: [comma_app_state::Part::TaskMention("@Mia Chen see ", "t-1", " in #ops and https://example.com/a"), comma_app_state::Part::CopyBody(raw)] }, m)
   let text = umt_text(t)
-  debug_assert(text.starts_with("Mia Chen see ") && text.contains("Task") && text.ends_with(" in #ops and https://example.com/a"), "in their order: \{text}")
+  debug_assert(text == "Mia Chen see Ship v2 in #ops and https://example.com/a", "in their order: \{text}")
   debug_assert(umt_icons(t).length() >= 2 && umt_shows_picture(t, logo), "an icon each: \{umt_said_icons(t)}")
   let xs = umt_icons(t)
   debug_assert(xs[0].x == t.run_rects("Mia Chen")[0].0 && xs[xs.length() - 1].x == t.run_rects("#ops")[0].0, "each before its own name: \{umt_said_icons(t)}")
@@ -364,8 +438,8 @@ test "names stand before and after a Task's capsule, each with its icon; an addr
   debug_assert(link, "the address a link")
   t.dispose()
   let two = "a [One](comma:task/t-1) b [Two](comma:task/t-2) " + UMT_OPS
-  let (before, after) = said_pieces(two)
-  debug_assert(before == [SaidPiece::SaidWords("a ")] && after.length() == 4 && after[1] == SaidPiece::SaidWords("Two"), "a later Task by its title")
+  let both = said_pieces(two)
+  debug_assert(both.length() == 6 && both[0] == SaidPiece::SaidWords("a ") && both[1] == SaidPiece::SaidTask("One", "t-1") && both[2] == SaidPiece::SaidWords(" b ") && both[3] == SaidPiece::SaidTask("Two", "t-2") && both[4] == SaidPiece::SaidWords(" ") && both[5] is SaidPiece::SaidMention(_), "both Tasks retain their own title and target amid the words and names")
 }
 
 test "a mention is not a button, takes no focus, and is read once, as its name" {

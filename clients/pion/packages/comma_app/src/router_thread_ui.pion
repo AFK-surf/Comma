@@ -146,9 +146,10 @@ pub fn thread_reply_bar_node(parent : view::View, m : comma_app_state::AppModel,
     let label = fn() { thread_bar_label(bar(), streaming(), m.clock.get()) }
     // Keep the bar in Tab order when scrolled away, but not when cut off by Home's drawer.
     let visible = signals::signal(true)
-    let _ = slot.presses(view::Live::By(fn() { visible.get() || !m.folds.get().tasks || m.rt_shown() == None }))
+    let _ = slot.presses(view::Live::By(fn() { visible.get() || !(if m.home_spaces_enabled() { m.home_thread_over.get() } else { m.folds.get().tasks }) || m.rt_shown() == None }))
     let b = plain_button(slot, label, fn() {
       m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open(id, comma_app_state::ThreadIntent::ThreadBrowse, "")))
+      shown_in_main_window(slot)
     }, fn(btn : view::View) {
       let hand = comma_ui::eased_by(btn, fn() { comma_ui::lit(btn, fn() { true }) || active() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
       let _ = btn
@@ -597,55 +598,69 @@ pub fn router_thread_pane(
 /// The width Home's Router thread is drawn at (HomeFirstPrinciples.tsx `threadWidth`, HomeThreadResizeHandle.tsx's
 /// preview): the reader's on this device (`AppModel::home_thread_width`) or, while a drag on its edge is under way, the
 /// one value it previews (`preview`, never written to the prefs before the drag is let go). The rail and the drawer
-/// share it, each drawn within the room it has in that frame: the rail beside the chat's 393 floor and what Greeting's
-/// column takes there (`greet_taken`, its track as it folds: 0 out of the layout), the drawer leaving `4xl` of the chat
-/// beside it. A drag's and the keys' bounds read Greeting at rest (`greet`: its preferred width, None while it is out
-/// of the layout).
+/// share it, each drawn within the room the canvas has in that frame: the rail beside the chat's 393 floor, the drawer
+/// leaving `4xl` of the chat beside it. A drag's and the keys' bounds read the canvas at rest (`canvas`), what is drawn
+/// reads it as it is while the sidebar beside it goes (`canvas_drawn`).
 pub struct HomeThreadSize {
   model : comma_app_state::AppModel
-  route : () -> Double
-  greet : () -> Option[Double]
-  greet_taken : (view::View) -> Double
+  canvas : () -> Double
+  canvas_drawn : (view::View) -> Double
+  legacy_greet : Option[(() -> Option[Double], (view::View) -> Double)]
   preview : signals::Signal[Option[Double]]
 }
 
 ///|
-/// Home's thread size over `route` (the route's width) and Greeting's column (`greet` at rest, `greet_taken` as
-/// drawn), no drag under way.
-pub fn HomeThreadSize::new(model : comma_app_state::AppModel, route : () -> Double, greet : () -> Option[Double], greet_taken : (view::View) -> Double) -> HomeThreadSize {
-  HomeThreadSize::{ model, route, greet, greet_taken, preview: signals::signal(None) }
+/// Home's thread size in a canvas `canvas` wide at rest and `canvas_drawn` in a view's frame, no drag under way.
+pub fn HomeThreadSize::new(model : comma_app_state::AppModel, canvas : () -> Double, canvas_drawn : (view::View) -> Double) -> HomeThreadSize {
+  HomeThreadSize::{ model, canvas, canvas_drawn, legacy_greet: None, preview: signals::signal(None) }
 }
 
 ///|
-/// The least and the most a drag or the keys may give the rail (`drawer` false) or the drawer, as the route is now
+/// Legacy Home thread size over `route` and Greeting's column (`greet` at rest, `greet_taken` as drawn).
+pub fn HomeThreadSize::new_legacy(model : comma_app_state::AppModel, route : () -> Double, greet : () -> Option[Double], greet_taken : (view::View) -> Double) -> HomeThreadSize {
+  HomeThreadSize::{ model, canvas: route, canvas_drawn: fn(_v : view::View) { route() }, legacy_greet: Some((greet, greet_taken)), preview: signals::signal(None) }
+}
+
+///|
+/// The least and the most a drag or the keys may give the rail (`drawer` false) or the drawer, as the canvas is now
 /// (HomeThreadResizeHandle.tsx `boundsOf`).
 pub fn HomeThreadSize::bounds(self : HomeThreadSize, drawer : Bool) -> (Double, Double) {
   if drawer {
-    let hi = comma_app_state::home_thread_drawer_max_width((self.route)())
+    let hi = comma_app_state::home_thread_drawer_max_width((self.canvas)())
     (if hi < comma_app_state::home_thread_sidebar_min_width { hi } else { comma_app_state::home_thread_sidebar_min_width }, hi)
   } else {
-    (comma_app_state::home_thread_sidebar_min_width, comma_app_state::home_thread_dock_max_width((self.route)(), (self.greet)()))
+    let hi = match self.legacy_greet {
+      Some((greet, _)) => comma_app_state::legacy_home_thread_dock_max_width((self.canvas)(), greet())
+      None => comma_app_state::home_thread_dock_max_width((self.canvas)())
+    }
+    (comma_app_state::home_thread_sidebar_min_width, hi)
   }
 }
 
 ///|
-/// The width the rail (`drawer` false) or the drawer is drawn at in `v`'s frame: a drag's preview, else the reader's
-/// width, always within the room it has then (a route narrowing under a held drag, Greeting folding away): the rail
-/// keeping the chat's 393 and Greeting's track as `v` draws it (`v` none: Greeting at rest), the drawer
-/// `min(width, 100% - 4xl)`.
+/// The width the rail (`drawer` false) or the drawer is drawn at in `v`'s frame (`v` none: at rest): a drag's preview,
+/// else the reader's width, always within the room it has then (a route narrowing under a held drag, the sidebar folding
+/// away): the rail keeping the chat's 393, the drawer `min(width, 100% - 4xl)`.
 pub fn HomeThreadSize::drawn(self : HomeThreadSize, drawer : Bool, v? : view::View) -> Double {
   let raw = match self.preview.get() {
     Some(w) => w
     None => self.model.home_thread_width()
   }
-  let route = (self.route)()
+  let canvas = match v {
+    Some(view) => (self.canvas_drawn)(view)
+    None => (self.canvas)()
+  }
   if drawer {
-    let cap = comma_app_state::home_thread_drawer_drawn_max(route)
+    let cap = comma_app_state::home_thread_drawer_drawn_max(canvas)
     if raw < cap { raw } else { cap }
   } else {
-    let room = match v {
-      Some(view) => comma_app_state::clamp_home_thread_width((route - comma_app_state::home_content_min_width - comma_app_state::home_layout_gutter - (self.greet_taken)(view)).floor(), comma_app_state::home_thread_sidebar_max_width)
-      None => comma_app_state::home_thread_dock_max_width(route, (self.greet)())
+    let room = match self.legacy_greet {
+      Some((greet, greet_taken)) =>
+        match v {
+          Some(view) => comma_app_state::clamp_home_thread_width((canvas - comma_app_state::home_content_min_width - comma_app_state::home_layout_gutter - greet_taken(view)).floor(), comma_app_state::home_thread_sidebar_max_width)
+          None => comma_app_state::legacy_home_thread_dock_max_width(canvas, greet())
+        }
+      None => comma_app_state::home_thread_dock_max_width(canvas)
     }
     comma_app_state::clamp_home_thread_width(raw, room)
   }
@@ -675,6 +690,7 @@ pub fn home_thread_rail(parent : view::View, f : Frame, progress : (view::View) 
     .offset(view::Live::By(fn() { (width() * (1.0 - shown()), 0.0) }))
     .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
     .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("router_thread_region")))))
+    goes_with_edge(slot)
     // (the seam: a hairline, and a light shadow falling left over the chat (`--comma-thread-dock-shadow`, the drawer's
     // `--comma-thread-drawer-shadow`))
     comma_ui::face(slot, fn() { 0.0 }, fn() { comma_ui::colors().main_panel_bg }, shadow=fn() {
@@ -696,7 +712,7 @@ pub fn home_thread_rail(parent : view::View, f : Frame, progress : (view::View) 
   })
   // (the docked rail's seam, only while the thread is docked and open: a closing or folding thread leaves no edge
   // behind (`threadDocked`); it rides the rail's leading edge as it slides)
-  parent.show(fn() { m.rt_enabled() && open() && !m.folds.get().tasks }, at_once=true, fn(edge : view::View) -> Unit {
+  parent.show(fn() { m.rt_enabled() && open() && !(if m.home_spaces_enabled() { m.home_thread_over.get() } else { m.folds.get().tasks }) }, at_once=true, fn(edge : view::View) -> Unit {
     home_thread_resize_handle(edge, f, size, false, fn(v : view::View) { size.drawn(false, v~) * progress(v) })
   })
 }

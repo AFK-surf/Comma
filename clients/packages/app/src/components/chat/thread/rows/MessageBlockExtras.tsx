@@ -13,6 +13,7 @@ import { beforeAfterImagePairs } from "./assistant/messageMarkdownImages";
 import { ConversationRefCard } from "./ConversationRefCard";
 
 export function MessageBlockExtras({
+  compactQuote,
   groupId,
   message,
   onOpenConversationRef,
@@ -22,6 +23,7 @@ export function MessageBlockExtras({
   section = "all",
   workspaceId,
 }: {
+  compactQuote?: boolean | undefined;
   groupId: string;
   message: ChatMessage;
   onOpenConversationRef?:
@@ -90,6 +92,7 @@ export function MessageBlockExtras({
       {showAttachments ? (
         <MessageAttachments
           attachments={message.attachments}
+          compactQuote={compactQuote}
           fromAgent={message.role === "assistant"}
           imagePairs={imagePairs}
           messageId={message.messageId}

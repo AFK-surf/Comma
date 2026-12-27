@@ -518,21 +518,22 @@ test "R4 review: refreshing an already celebrated empty HomeReel cannot replay t
 
 test "home two-col: dragging left Greet seam far right caps Greet width and keeps Router Chat >= 393px" {
   let m = comma_app_state::AppModel::new(tasks=[])
+  enable_home_spaces(m)
   let t = hd_page(m)
   let greet_before = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
-  let seam = t.get(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])).rect
+  let seam = seam_rect(t, msg("home_greet_panel"))
   let sx = seam.0 + seam.2 / 2.0
   let sy = seam.1 + seam.3 / 2.0
   t.drag(sx, sy, sx + 900.0, sy, steps=8)
   t.run_for(200.0)
   let greet_after = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
-  let seam_after = t.get(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])).rect
+  let seam_after = seam_rect(t, msg("home_greet_panel"))
   let chat_width = 1440.0 - (seam_after.0 + seam_after.2)
   debug_assert(greet_after.2 > greet_before.2, "Greet widened by drag: \{greet_before.2} -> \{greet_after.2}")
   debug_assert(greet_after.2 < greet_before.2 + 800.0, "Greet width was capped: \{greet_after.2}")
   debug_assert(chat_width >= comma_app_state::home_content_min_width - 0.5, "Router Chat preserved floor: got \{chat_width}")
-  let saved = m.pref("homeGreetWidth", "").to_int()
-  debug_assert(saved is Some(v) && (v.to_double() - greet_after.2).abs() <= 1.5, "persisted homeGreetWidth matches clamped width: pref=\{m.pref("homeGreetWidth", "")} actual=\{greet_after.2}")
+  let saved = m.pref(comma_app_state::sidebar_width_pref, "").to_int()
+  debug_assert(saved is Some(v) && (v.to_double() - greet_after.2).abs() <= 1.5, "the kept width matches clamped width: pref=\{m.pref(comma_app_state::sidebar_width_pref, "")} actual=\{greet_after.2}")
   t.dispose()
 }
 

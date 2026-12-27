@@ -1,2 +1,6 @@
 export { InboxItem, inboxItemHover } from "./InboxItem";
-export type { InboxItemBadgeTone, InboxItemProps } from "./InboxItem";
+export type {
+  InboxItemBadgeShape,
+  InboxItemBadgeTone,
+  InboxItemProps,
+} from "./InboxItem";

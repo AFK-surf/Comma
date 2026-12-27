@@ -4,7 +4,7 @@
 //    and writes trimmed, normalized values to GITHUB_OUTPUT.
 // 2. Verifies package filename/version parsing against real live-shape/releases.staging.json and
 //    live-shape/prod/releases.prod.json and -staging-full.nupkg / -prod-full.nupkg samples.
-// 3. When pwsh is installed (e.g. GitHub ubuntu-latest), runs PowerShell parse + Set-StrictMode behavioral checks.
+// 3. Runs candidate drill tests, plus PowerShell parsing and behavioral checks when pwsh is installed.
 // 4. On workflow_run (a completed push run of Comma Pion Desktop Staging on main): plans realhop only when that run's
 //    publish-inherit job succeeded (autoRealhopWanted); a run that published nothing (superseded, or the Windows build
 //    cancelled) plans nothing and exits 0. --resolve-auto-realhop, run by the realhop job once it holds the drill's
@@ -49,6 +49,7 @@ export const ALL_DRILL = [
 export const NAMED_DRILL = ["leakcheck", "unreadable", "link", "drivelist"];
 export const RELEASE_VERIFY_MODES = ["release_verify"];
 export const MESH_E2E_MODES = ["mesh_e2e"];
+export const CANDIDATE_DRILLS = ["winvm_btier", "batch_rehearsal"];
 export const TWO_HOP_MODES = [
   "twohop",
   "twohopplain",
@@ -119,6 +120,7 @@ export function planAndValidateInputs(raw) {
   const releaseVerify = [];
   const standalone = [];
   const meshE2e = [];
+  const candidateDrills = [];
 
   for (const name of list) {
     if (twoSet.has(name)) {
@@ -129,6 +131,8 @@ export function planAndValidateInputs(raw) {
       if (!releaseVerify.includes(name)) releaseVerify.push(name);
     } else if (meshSet.has(name)) {
       if (!meshE2e.includes(name)) meshE2e.push(name);
+    } else if (CANDIDATE_DRILLS.includes(name)) {
+      if (!candidateDrills.includes(name)) candidateDrills.push(name);
     } else if (allSet.has(name)) {
       if (!scenarios.includes(name)) scenarios.push(name);
     } else {
@@ -195,6 +199,7 @@ export function planAndValidateInputs(raw) {
       standalone,
       release_verify: releaseVerify,
       mesh_e2e: meshE2e,
+      candidate_drills: candidateDrills,
       normalized: {
         channel,
         transition_run: transitionRun,
@@ -276,6 +281,7 @@ export function planAndValidateInputs(raw) {
     standalone,
     release_verify: releaseVerify,
     mesh_e2e: meshE2e,
+    candidate_drills: candidateDrills,
     normalized: {
       channel,
       transition_run: transitionRun,
@@ -374,6 +380,7 @@ const emptyPlan = (twohop, cap) => ({
   standalone: [],
   release_verify: [],
   mesh_e2e: [],
+  candidate_drills: [],
   normalized: {
     channel: "staging",
     transition_run: "",
@@ -474,6 +481,20 @@ export function verifyPackageParsing(liveReleasesJson, label = "live-shape/relea
     }
   }
   return { fullChecked, deltaChecked, pionChecked: realPionSamples.length };
+}
+
+function verifyDrillScripts() {
+  // Use the system search path for Python when a caller clears PATH to omit PowerShell.
+  const fallbackPath = process.platform === "win32" ? undefined : "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+  const tests = spawnSync("python3", ["-m", "unittest", "test_candidate_drill"], {
+    cwd: HERE, encoding: "utf8", timeout: 120_000,
+    env: { ...process.env, PATH: process.env.PATH || fallbackPath, PYTHONDONTWRITEBYTECODE: "1" },
+  });
+  if (tests.status !== 0) {
+    throw new Error("candidate drill tests failed: " + (tests.error?.message || tests.stderr || tests.stdout));
+  }
+  process.stderr.write(tests.stderr);
+  return verifyWithPwshIfAvailable(DEFAULT_TWOHOP);
 }
 
 export function verifyWithPwshIfAvailable(twohopPath) {
@@ -648,7 +669,8 @@ foreach ($c in @(
   $said = ""; try { & $path @loop @more -Hop1Override -RestartNow } catch { $said = $_.Exception.Message }
   if ($said -notlike $c.says) { throw "restart-now input refusal: expected '$($c.says)', got '$said'" }
 }
-foreach ($dep in @("hop2-faults.ps1", "restart-now.ps1", "restart-standalone.ps1", "quickchat-probe.ps1", "settings-check.ps1", "core-check.ps1", "firewall.ps1", "release-verify.ps1", "hand-verify.ps1", "hand-verify-check.ps1", "lsun-batch-verify.ps1", "lsun-batch-verify-check.ps1")) {
+foreach ($dep in @("hop2-faults.ps1", "restart-now.ps1", "restart-standalone.ps1", "quickchat-probe.ps1", "settings-check.ps1", "core-check.ps1", "firewall.ps1", "release-verify.ps1", "hand-verify.ps1", "hand-verify-check.ps1", "lsun-batch-verify.ps1", "lsun-batch-verify-check.ps1",
+                   "winvm-btier.ps1", "winvm-cases.ps1", "winvm-btier-check.ps1")) {
   $depPath = Join-Path (Split-Path -Parent $path) $dep
   if (-not (Test-Path -LiteralPath $depPath -PathType Leaf)) {
     throw "missing required PowerShell script $dep at $depPath"
@@ -861,11 +883,13 @@ Write-Output "pwsh-preflight-ok"
   if (res.status !== 0) {
     throw new Error(`pwsh preflight failed (exit ${res.status}): ${(res.stderr || res.stdout || "").trim()}`);
   }
-  // (hand-verify.ps1's and lsun-batch-verify.ps1's whole runs on a made-up computer, in processes of their own: they put stand-ins in Windows' place)
-  for (const name of ["hand-verify", "lsun-batch-verify"]) {
-    const hand = spawnSync("pwsh", ["-NoProfile", "-File", resolve(dirname(twohopPath), `${name}-check.ps1`)], { encoding: "utf8" });
-    if (hand.status !== 0) {
-      throw new Error(`${name} check failed (exit ${hand.status}): ${(hand.stderr || hand.stdout || "").trim()}`);
+  // Each behavioral check runs with its own stand-ins for Windows.
+  for (const name of ["hand-verify", "lsun-batch-verify", "winvm-btier"]) {
+    const check = spawnSync("pwsh", ["-NoProfile", "-File", resolve(dirname(twohopPath), `${name}-check.ps1`)], {
+      encoding: "utf8", timeout: name === "winvm-btier" ? 60_000 : undefined,
+    });
+    if (check.status !== 0) {
+      throw new Error(`${name} check failed (exit ${check.status}): ${(check.error?.message || check.stderr || check.stdout || "").trim()}`);
     }
   }
   return { ran: true, version: probe.stdout.trim() };
@@ -886,6 +910,7 @@ export function planOutputLines(planned) {
     `realhop_expect=${planned.normalized.realhop_expect}`,
     `release_verify=${JSON.stringify(planned.release_verify)}`,
     `mesh_e2e=${JSON.stringify(planned.mesh_e2e)}`,
+    `candidate_drills=${JSON.stringify(planned.candidate_drills)}`,
     `prod_pkg_run=${planned.normalized.prod_pkg_run}`,
     `prod_pkg_sha256=${planned.normalized.prod_pkg_sha256}`,
     `staging_pkg_run=${planned.normalized.staging_pkg_run}`,
@@ -1233,6 +1258,20 @@ async function runSelfTest() {
   ) {
     throw new Error(`self-test FAIL [all excludes release_verify and clears outputs]: ${JSON.stringify(pAll)}`);
   }
+  // The pinned candidate runs never borrow release_verify's staging inherit package.
+  for (const names of [["winvm_btier"], ["batch_rehearsal"], ["winvm_btier", "batch_rehearsal"]]) {
+    const p = planAndValidateInputs({ scenarios: [...names, names[0]].join(", "), channel: "prod" });
+    const other = planAndValidateInputs({ scenarios: [...names, "mesh_e2e", "twohopbreak"].join(","), transition_run: "48864534597" });
+    if (
+      pAll.candidate_drills.length || planAndValidateInputs({}).candidate_drills.length ||
+      p.scenarios.length || p.twohop.length || p.standalone.length || p.release_verify.length || p.mesh_e2e.length ||
+      !planOutputLines(p).includes(`candidate_drills=${JSON.stringify(names)}`) ||
+      JSON.stringify(other.candidate_drills) !== JSON.stringify(names) ||
+      other.mesh_e2e.length !== 1 || other.twohop.length !== 1
+    ) {
+      throw new Error(`self-test FAIL [pinned candidate selection]: ${JSON.stringify({ p, other })}`);
+    }
+  }
   // mesh_e2e: opt-in only, never in all; needs no other input, starts nothing else, and stands beside a two-hop one
   const pMesh = planAndValidateInputs({ scenarios: " mesh_e2e, mesh_e2e " });
   const pMeshHop = planAndValidateInputs({ scenarios: "mesh_e2e,twohopbreak", transition_run: "48864534597" });
@@ -1382,7 +1421,7 @@ async function runSelfTest() {
   const liveReleases = JSON.parse(readFileSync(DEFAULT_LIVE_RELEASES, "utf8"));
   const parseCheck = verifyPackageParsing(liveReleases);
   const prodParseCheck = verifyPackageParsing(JSON.parse(readFileSync(PROD_LIVE_RELEASES, "utf8")), "live-shape/prod/releases.prod.json");
-  const pwshResult = verifyWithPwshIfAvailable(DEFAULT_TWOHOP);
+  const pwshResult = verifyDrillScripts();
   console.log(
     JSON.stringify(
       {
@@ -1468,7 +1507,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     } else {
       const liveReleases = JSON.parse(readFileSync(DEFAULT_LIVE_RELEASES, "utf8"));
       const parseCheck = verifyPackageParsing(liveReleases);
-      const pwshCheck = verifyWithPwshIfAvailable(DEFAULT_TWOHOP);
+      const pwshCheck = verifyDrillScripts();
       const planned = await planFromEnv(process.env, {
         api: (path) => githubApi(path),
         sleep,

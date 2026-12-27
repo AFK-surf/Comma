@@ -16,6 +16,7 @@ export type AppShortcutId =
   | "new-task"
   | "history-back"
   | "history-forward"
+  | "toggle-page-sidebar"
   | "toggle-right-sidebar"
   | "toggle-comma-chat";
 
@@ -36,6 +37,7 @@ export const appShortcutDefinitions = [
   { id: "new-task", settingsItemId: "keyboard.new-task" },
   { id: "history-back", settingsItemId: "keyboard.history-back" },
   { id: "history-forward", settingsItemId: "keyboard.history-forward" },
+  { id: "toggle-page-sidebar", settingsItemId: "keyboard.toggle-page-sidebar" },
   { id: "toggle-right-sidebar", settingsItemId: "keyboard.toggle-right-sidebar" },
   { id: "toggle-comma-chat", settingsItemId: "keyboard.toggle-comma-chat" },
 ] as const satisfies readonly AppShortcutDefinition[];
@@ -45,7 +47,10 @@ export type AppShortcutPlatform = AppKeybindingPlatform;
 
 export const createDefaultAppShortcutBindings = (
   platform: AppShortcutPlatform,
-  { browser = false }: { browser?: boolean } = {}
+  {
+    browser = false,
+    homeSpaces = false,
+  }: { browser?: boolean; homeSpaces?: boolean } = {}
 ): AppShortcutBindings => {
   const primary =
     platform === "macos" ? ({ meta: true } as const) : ({ control: true } as const);
@@ -62,6 +67,8 @@ export const createDefaultAppShortcutBindings = (
     "new-task": browser ? null : chordKeybinding("KeyN", primary),
     "history-back": chordKeybinding("BracketLeft", primary),
     "history-forward": chordKeybinding("BracketRight", primary),
+    // Only the Home Spaces shell has page sidebars to fold: elsewhere the command takes no chord from another.
+    "toggle-page-sidebar": homeSpaces ? chordKeybinding("KeyB", primary) : null,
     "toggle-right-sidebar": chordKeybinding("KeyB", {
       ...primary,
       alt: true,

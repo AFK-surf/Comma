@@ -6,6 +6,7 @@ import { stubProperty } from "@comma/test-utils/stub-property";
 import { Toaster } from "@comma/ui/components/toast";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { HomeSpacesScope } from "../../homeSpacesFlag";
 import { resetDriveStoreForTest } from "../driveStore";
 
 // Drive's page over a scripted core: what it shows of the core's `drive` and which calls it makes.
@@ -80,7 +81,8 @@ function deviceDrive(): DriveValue {
 /** The page over a core holding `drive`; `answer` answers each call and may change `drive`, which the page is then sent. */
 function renderDrive(
   drive: DriveValue,
-  answer: (name: string, params: Record<string, unknown>) => unknown = () => null
+  answer: (name: string, params: Record<string, unknown>) => unknown = () => null,
+  { homeSpaces = false } = {}
 ) {
   const core = createScriptedCore({
     values: (topic) => (topic.topic === "drive" ? drive : undefined),
@@ -94,7 +96,9 @@ function renderDrive(
   render(
     core.wrap(
       <>
-        <DriveRoute />
+        <HomeSpacesScope enabled={homeSpaces}>
+          <DriveRoute />
+        </HomeSpacesScope>
         <Toaster />
       </>
     )
@@ -893,6 +897,26 @@ it("shows node error banner with Retry and hides local sync status when node fai
 
   await user.click(within(banner).getByTestId("drive-node-retry"));
   await waitFor(() => expect(core.sentTo("drive.restart")).toHaveLength(1));
+});
+
+it("puts the folders beside the canvas in Home Spaces, the filter in its header and local sync over the folders", async () => {
+  const { core, user } = renderDrive(deviceDrive(), undefined, { homeSpaces: true });
+  const filter = await screen.findByTestId("drive-filter-trigger");
+  const canvas = within(screen.getByTestId("drive-canvas"));
+  const sidebar = within(screen.getByTestId("drive-sidebar"));
+
+  expect(canvas.getByTestId("drive-filter-trigger")).toBe(filter);
+  expect(sidebar.getByTestId("drive-sync-trigger")).toBeInTheDocument();
+  expect(sidebar.getByTestId("drive-space-rail")).toBeInTheDocument();
+  // First in the row it shares with the transfer button.
+  expect(
+    filter.compareDocumentPosition(canvas.getByTestId("drive-transfer-toggle")) &
+      Node.DOCUMENT_POSITION_FOLLOWING
+  ).toBeTruthy();
+
+  await user.click(filter);
+  expect(await screen.findByRole("menu")).toBeInTheDocument();
+  expect(core.sentTo("drive.setView")).toHaveLength(0);
 });
 
 it("toggles folder selection instead of opening the folder while multi-selecting", async () => {

@@ -145,12 +145,12 @@ test "Shell & WindowBar: search pill opens palette, Back/Forward reactivity, wor
   t.run_for(200.0)
   let rail_en = t.query(view::Role::Button, label=msg("nav_tasks")) is Some(_)
   debug_assert(rail_zh && rail_en && zh_tasks != "Tasks", "LeftRail updates live across EN <-> ZH")
-  // Narrow viewport on Home keeps the fixed 44px rail and folds deck
+  // Narrow viewport on Home keeps the fixed 44px rail and shows the chat alone
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   m.act(comma_app_state::AppAction::Resized(480.0, 760.0, 100.0))
   t.resize(480.0, 760.0)
   t.run_for(250.0)
-  debug_assert(t.query(view::Role::Button, label=msg("nav_home")) is Some(_) && m.folds.get().tasks, "narrow viewport keeps fixed rail and folds deck")
+  debug_assert(t.query(view::Role::Button, label=msg("nav_home")) is Some(_) && t.query(view::Role::Group, label=msg("home_greet_panel")) is None, "a narrow window keeps the icon rail and gives the rest to the chat")
   t.dispose()
 }
 

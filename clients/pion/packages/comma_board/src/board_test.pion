@@ -7,6 +7,7 @@ fn sample_asset(path : String) -> BoardAsset {
     source_conversation_id: "cnv1_demo",
     source_message_id: "msg_1",
     source_attachment_index: 0,
+    source_blob_uuid: "",
   }
 }
 
@@ -521,6 +522,7 @@ test "smart placement: derived vertical stack (max 3), collision shift, split_la
     source_conversation_id: "t1",
     source_message_id: "m1",
     source_attachment_index: 0,
+    source_blob_uuid: "",
   }
   let src = BoardNode::new_image("src", "Hero", 0.0, 0.0, 200.0, 120.0, 400, 240, 1, asset, 1000L)
   let nodes : Array[BoardNode] = [src]
@@ -591,6 +593,7 @@ test "ensure_pair_in_view: still when safe, 300ms zoom-out when zoomed fullscree
     source_conversation_id: "t1",
     source_message_id: "m1",
     source_attachment_index: 0,
+    source_blob_uuid: "",
   }
   let doc = BoardDoc::new("wb_pair", "Pair", "t1", 1000L)
   let eng = BoardEngine::new(doc)
@@ -922,4 +925,263 @@ test "P1-5: ticket server_offset_ms is unclamped, calibrates BoardEngine HLC, an
   debug_assert(vrects.length() == 1 && vrects[0].activity_id == "a_run", "Failed and Canceled skipped from virtual_placeholders")
   let exp_v = place_standalone_node(400.0, 300.0, [existing])
   debug_assert((vrects[0].x, vrects[0].y) == exp_v, "sourceless virtual placeholder uses place_standalone_node")
+}
+
+test "Carbon R2 P2-2: canvas background and show_grid same-ms 3-way merge is commutative" {
+  let base = BoardDoc::{
+    ..BoardDoc::new("wb_tie", "Tie", "t_tie", 1000L),
+    canvas: BoardCanvas::{ background: "default", show_grid: false },
+    updated_at_ms: 1000L,
+  }
+  let a = BoardDoc::{
+    ..base,
+    canvas: BoardCanvas::{ background: "#112233", show_grid: true },
+    updated_at_ms: 5000L,
+  }
+  let b = BoardDoc::{
+    ..base,
+    canvas: BoardCanvas::{ background: "#AABBCC", show_grid: false },
+    updated_at_ms: 5000L,
+  }
+  // Test show_grid tie-break with base = true vs A = false, B = true as well as base = false vs A = true, B = false.
+  let ab = merge_boards_at(base, a, b, 5000L)
+  let ba = merge_boards_at(base, b, a, 5000L)
+  debug_assert(ab.canvas.background == ba.canvas.background, "canvas.background same-ms merge commutes: \{ab.canvas.background} vs \{ba.canvas.background}")
+  debug_assert(ab.canvas.background == "#AABBCC", "lexicographically larger background wins: \{ab.canvas.background}")
+  debug_assert(ab.canvas.show_grid == ba.canvas.show_grid, "canvas.show_grid same-ms merge commutes")
+
+  // Both changed show_grid from base (e.g. preset vs hex and true vs false at same updated_at_ms).
+  let base2 = BoardDoc::{ ..base, canvas: BoardCanvas::{ background: "paper", show_grid: false } }
+  let a2 = BoardDoc::{ ..base2, canvas: BoardCanvas::{ background: "slate", show_grid: true }, updated_at_ms: 6000L }
+  let b2 = BoardDoc::{ ..base2, canvas: BoardCanvas::{ background: "cream", show_grid: false }, updated_at_ms: 6000L }
+  let ab2 = merge_boards_at(base2, a2, b2, 6000L)
+  let ba2 = merge_boards_at(base2, b2, a2, 6000L)
+  debug_assert(ab2.canvas == ba2.canvas, "canvas struct same-ms merge commutes")
+  debug_assert(ab2.canvas.background == "slate", "slate > cream wins deterministically")
+  debug_assert(ab2.canvas.show_grid == true, "show_grid true wins over false deterministically")
+}
+
+test "Staging fix: place_at_viewport_center places at center when free and avoids overlap with minimal displacement" {
+  // Empty board -> exact (cx - w*0.5, cy - h*0.5)
+  let p0 = place_at_viewport_center(360.0, 270.0, 900.0, 600.0, [])
+  debug_assert(p0 == (720.0, 465.0), "free viewport center lands at (cx - w/2, cy - h/2): (\{p0.0}, \{p0.1})")
+
+  // Occupied center -> minimal-displacement non-overlapping placement near center (not tossed to (0, 0))
+  let blocker = BoardNode::new_image("b1", "B1", 720.0, 465.0, 360.0, 270.0, 360, 270, 1, BoardAsset::empty(), 1000L)
+  let p1 = place_at_viewport_center(360.0, 270.0, 900.0, 600.0, [blocker])
+  debug_assert(p1 != (720.0, 465.0), "avoids overlapping center node")
+  let overlaps = p1.0 < blocker.x + blocker.w + collision_margin &&
+    p1.0 + 360.0 > blocker.x - collision_margin &&
+    p1.1 < blocker.y + blocker.h + collision_margin &&
+    p1.1 + 270.0 > blocker.y - collision_margin
+  debug_assert(!overlaps, "placed node does not overlap blocker: (\{p1.0}, \{p1.1})")
+  let dist = ((p1.0 - 720.0) * (p1.0 - 720.0) + (p1.1 - 465.0) * (p1.1 - 465.0)).sqrt()
+  debug_assert(dist < 500.0, "minimal displacement near viewport center: dist=\{dist}")
+}
+
+test "Staging fix: BoardEngine hovered_handle detects single-node resize corners and working crop corners" {
+  let eng = BoardEngine::new(BoardDoc::new("b_hov", "Hover", "t1", 1000L))
+  let n = BoardNode::new_image("n1", "N1", 100.0, 200.0, 300.0, 200.0, 300, 200, 1, BoardAsset::empty(), 1000L)
+  let _ = eng.add_node(n, select=true, 1000L)
+
+  // All 4 corners of selected node
+  debug_assert(eng.update_hovered_handle(100.0, 200.0) && eng.hovered_handle == Some(CornerHandle::TopLeft), "TopLeft hit")
+  debug_assert(!eng.update_hovered_handle(101.0, 201.0), "same handle returns false (no redundant repaint)")
+  debug_assert(eng.update_hovered_handle(400.0, 200.0) && eng.hovered_handle == Some(CornerHandle::TopRight), "TopRight hit")
+  debug_assert(eng.update_hovered_handle(100.0, 400.0) && eng.hovered_handle == Some(CornerHandle::BottomLeft), "BottomLeft hit")
+  debug_assert(eng.update_hovered_handle(400.0, 400.0) && eng.hovered_handle == Some(CornerHandle::BottomRight), "BottomRight hit")
+  debug_assert(eng.update_hovered_handle(250.0, 300.0) && eng.hovered_handle is None, "interior clears hovered_handle")
+
+  // Crop mode uses working crop rect corners
+  debug_assert(eng.enter_crop("n1"), "enter crop")
+  debug_assert(eng.set_working_crop(BoardCrop::{ u0: 0.2, v0: 0.25, u1: 0.8, v1: 0.75 }), "set working crop")
+  // Crop rect is x=160..340, y=250..350
+  debug_assert(eng.update_hovered_handle(160.0, 250.0) && eng.hovered_handle == Some(CornerHandle::TopLeft), "Crop TopLeft hit")
+  debug_assert(eng.update_hovered_handle(340.0, 350.0) && eng.hovered_handle == Some(CornerHandle::BottomRight), "Crop BottomRight hit")
+  debug_assert(eng.update_hovered_handle(100.0, 200.0) && eng.hovered_handle is None, "Outer node corner does not hit inset crop handle")
+}
+
+test "Wave 2: place_batch_grid normalizes aspect ratios, centers on empty board, and appends right of existing nodes without moving them" {
+  // Empty board with 3 items -> cols = 2, row 0 has 2 items, row 1 has 1 item.
+  // Wide 4000x500 -> clamped to (420, 160); Portrait 500x4000 -> clamped to (160, 420); Square 1000x1000 -> (420, 420).
+  let rects = place_batch_grid([(4000, 500), (500, 4000), (1000, 1000)], [])
+  debug_assert(rects.length() == 3, "3 rects returned")
+  debug_assert((rects[0].w - 420.0).abs() < 0.01 && (rects[0].h - 160.0).abs() < 0.01, "wide clamped to 420x160")
+  debug_assert((rects[1].w - 160.0).abs() < 0.01 && (rects[1].h - 420.0).abs() < 0.01, "tall clamped to 160x420")
+  debug_assert((rects[2].w - 420.0).abs() < 0.01 && (rects[2].h - 420.0).abs() < 0.01, "square 420x420")
+  // Row 0 top-aligned, gap 28.0; Row 1 starts at row0.y + max(160, 420) + 28 = row0.y + 448.0
+  debug_assert((rects[0].y - rects[1].y).abs() < 0.01, "row 0 top aligned")
+  debug_assert((rects[1].x - (rects[0].x + rects[0].w + 28.0)).abs() < 0.01, "row 0 col gap 28")
+  debug_assert((rects[2].y - (rects[0].y + 420.0 + 28.0)).abs() < 0.01, "row 1 uses tallest card in row 0")
+  // Grid centered around (0, 0)
+  let total_w = 420.0 + 28.0 + 160.0
+  let total_h = 420.0 + 28.0 + 420.0
+  debug_assert((rects[0].x - (-total_w * 0.5)).abs() < 0.01 && (rects[0].y - (-total_h * 0.5)).abs() < 0.01, "empty board centered around (0, 0)")
+
+  // Non-empty board: existing node at (100, 50, 200, 300) -> max_x = 300, min_y = 50 -> batch starts at (364, 50).
+  let existing = [
+    BoardNode::new_image("e1", "E1", 100.0, 50.0, 200.0, 300.0, 200, 300, 1, BoardAsset::empty(), 1000L),
+    BoardNode::new_image("e2", "E2", -20.0, 120.0, 100.0, 100.0, 100, 100, 2, BoardAsset::empty(), 1000L),
+  ]
+  let rects2 = place_batch_grid([(1600, 900), (1600, 900)], existing)
+  debug_assert((rects2[0].x - 364.0).abs() < 0.01 && (rects2[0].y - 50.0).abs() < 0.01, "non-empty board starts at (max_x+64, min_y)")
+  debug_assert((rects2[1].x - (364.0 + 420.0 + 28.0)).abs() < 0.01 && (rects2[1].y - 50.0).abs() < 0.01, "second item in row 0")
+
+  // Column count progression: 1->1, 4->2, 5->3, 10->4
+  let r5 = place_batch_grid([(100, 100), (100, 100), (100, 100), (100, 100), (100, 100)], [])
+  debug_assert((r5[2].y - r5[0].y).abs() < 0.01 && r5[3].y > r5[0].y + 100.0, "5 items -> 3 columns")
+  let r10 = place_batch_grid([(100, 100), (100, 100), (100, 100), (100, 100), (100, 100), (100, 100), (100, 100), (100, 100), (100, 100), (100, 100)], [])
+  debug_assert((r10[3].y - r10[0].y).abs() < 0.01 && r10[4].y > r10[0].y + 100.0, "10 items -> 4 columns")
+}
+
+test "Wave 2: source_blob_uuid codec backwards compat and find_live_node_by_media skips tombstones" {
+  // Empty source_blob_uuid is omitted from JSON; non-empty roundtrips cleanly.
+  let a_plain = BoardAsset::{ ..BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-a.png" }
+  let n_plain = BoardNode::new_image("n_plain", "Plain", 0.0, 0.0, 100.0, 100.0, 100, 100, 1, a_plain, 1000L)
+  let raw_plain = encode_board(BoardDoc::{ ..BoardDoc::new("wb_test_blob", "B", "c1", 1000L), nodes: [n_plain] })
+  debug_assert(!raw_plain.contains("source_blob_uuid"), "empty source_blob_uuid omitted from JSON")
+
+  let a_blob = BoardAsset::{
+    file_path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-b.png",
+    mime_type: "image/png",
+    source_conversation_id: "home",
+    source_message_id: "m_router",
+    source_attachment_index: 1,
+    source_blob_uuid: "blob-uuid-42",
+  }
+  let n_blob = BoardNode::new_image("n_blob", "Blob", 0.0, 0.0, 100.0, 100.0, 100, 100, 2, a_blob, 1000L)
+  let doc = BoardDoc::{ ..BoardDoc::new("wb_test_blob", "B", "c1", 1000L), nodes: [n_plain, n_blob] }
+  let raw = encode_board(doc)
+  debug_assert(raw.contains("\"source_blob_uuid\":\"blob-uuid-42\""), "non-empty source_blob_uuid encoded")
+  match decode_board(raw) {
+    Ok(dec) => {
+      debug_assert(dec.nodes[0].asset.source_blob_uuid == "", "missing field decodes as empty")
+      debug_assert(dec.nodes[1].asset.source_blob_uuid == "blob-uuid-42", "source_blob_uuid decoded")
+      // Cross-surface dedup by source_blob_uuid even with different msg_id / file_path
+      match find_live_node_by_media(dec, "m_task_other", 0, "blob-uuid-42", "/uploads/cccccccccccccccccccccc-other.png") {
+        Some(hit) => debug_assert(hit.id == "n_blob", "dedup matched by source_blob_uuid")
+        None => debug_assert(false, "expected source_blob_uuid match")
+      }
+      // Dedup by (source_message_id, source_attachment_index)
+      match find_live_node_by_media(dec, "m_router", 1, "", "") {
+        Some(hit) => debug_assert(hit.id == "n_blob", "dedup matched by (msg_id, att_idx)")
+        None => debug_assert(false, "expected (msg_id, att_idx) match")
+      }
+      // Dedup by file_path
+      match find_live_node_by_media(dec, "", 0, "", "/uploads/aaaaaaaaaaaaaaaaaaaaaa-a.png") {
+        Some(hit) => debug_assert(hit.id == "n_plain", "dedup matched by file_path")
+        None => debug_assert(false, "expected file_path match")
+      }
+      // Tombstoned node is skipped
+      let dead_doc = BoardDoc::{ ..dec, tombstones: [("n_blob", BoardTombstone::{ hlc: "h1", deleted_at_ms: 1500L })] }
+      debug_assert(find_live_node_by_media(dead_doc, "m_router", 1, "blob-uuid-42", "") is None, "tombstoned node skipped")
+    }
+    Err(e) => debug_assert(false, "decode failed: \{e}")
+  }
+}
+
+test "Wave 2: reorder_nodes and can_reorder_nodes with multi-select order preservation, clamping, HLC, and field-level delta undo" {
+  let doc = BoardDoc::new("b_ord", "Order", "t1", 1000L)
+  let eng = BoardEngine::new(doc)
+  eng.set_hlc_actor("alice")
+  let na = BoardNode::new_image("a", "A", 0.0, 0.0, 100.0, 100.0, 100, 100, 1, BoardAsset::empty(), 1000L)
+  let nb = BoardNode::new_image("b", "B", 10.0, 0.0, 100.0, 100.0, 100, 100, 2, BoardAsset::empty(), 1000L)
+  let nc = BoardNode::new_image("c", "C", 20.0, 0.0, 100.0, 100.0, 100, 100, 3, BoardAsset::empty(), 1000L)
+  let nd = BoardNode::new_image("d", "D", 30.0, 0.0, 100.0, 100.0, 100, 100, 4, BoardAsset::empty(), 1000L)
+  let _ = eng.add_nodes_batch([na, nb, nc, nd], select=false, 1000L)
+  eng.dirty = false
+  let initial_undo = eng.undo_stack.length()
+
+  // Boundary no-ops: d is already front, a is already back -> can_reorder false, reorder false, zero dirty/undo
+  debug_assert(!eng.can_reorder_nodes(["d"], LayerOrderMode::Front), "d cannot move Front")
+  debug_assert(!eng.can_reorder_nodes(["d"], LayerOrderMode::Forward), "d cannot move Forward")
+  debug_assert(!eng.can_reorder_nodes(["a"], LayerOrderMode::Back), "a cannot move Back")
+  debug_assert(!eng.can_reorder_nodes(["a"], LayerOrderMode::Backward), "a cannot move Backward")
+  debug_assert(!eng.reorder_nodes(["d"], LayerOrderMode::Front, 1100L), "no-op returns false")
+  debug_assert(!eng.dirty && eng.undo_stack.length() == initial_undo, "no-op leaves dirty=false and undo untouched")
+
+  // Bring forward [a, c] from [a, b, c, d] -> [b, a, d, c] (relative order of a < c preserved)
+  debug_assert(eng.can_reorder_nodes(["a", "c"], LayerOrderMode::Forward), "can move [a, c] forward")
+  debug_assert(eng.reorder_nodes(["a", "c"], LayerOrderMode::Forward, 1200L), "move [a, c] forward")
+  debug_assert(eng.find_node("b").unwrap_or(na).z_index == 1, "b z=1")
+  debug_assert(eng.find_node("a").unwrap_or(na).z_index == 2, "a z=2")
+  debug_assert(eng.find_node("d").unwrap_or(na).z_index == 3, "d z=3")
+  debug_assert(eng.find_node("c").unwrap_or(na).z_index == 4, "c z=4")
+  // Verify field_hlcs.z_index advanced on modified node
+  let mut has_z_hlc = false
+  for kv in eng.find_node("a").unwrap_or(na).field_hlcs {
+    if kv.0 == "z_index" && kv.1 != "" { has_z_hlc = true }
+  }
+  debug_assert(has_z_hlc, "field_hlcs.z_index stamped")
+
+  // Simulate concurrent remote edit to `a.crop` before local Undo of reorder -> field-level delta undo preserves crop!
+  let remote_crop = BoardCrop::{ u0: 0.1, v0: 0.1, u1: 0.9, v1: 0.9 }
+  let patched : Array[BoardNode] = []
+  for n in eng.doc.nodes {
+    if n.id == "a" { patched.push(BoardNode::{ ..n, crop: remote_crop }) } else { patched.push(n) }
+  }
+  eng.doc = BoardDoc::{ ..eng.doc, nodes: patched }
+  debug_assert(eng.undo(1300L), "undo reorder")
+  let a_after_undo = eng.find_node("a").unwrap_or(na)
+  debug_assert(a_after_undo.z_index == 1, "undo restored a.z_index=1")
+  debug_assert(a_after_undo.crop == remote_crop, "field-level delta undo preserved concurrent remote crop")
+  debug_assert(eng.redo(1400L), "redo reorder")
+  debug_assert(eng.find_node("a").unwrap_or(na).z_index == 2 && eng.find_node("a").unwrap_or(na).crop == remote_crop, "redo restores z_index while preserving remote crop")
+
+  // Bring to front [b, a] from [b, a, d, c] -> [d, c, b, a] (relative order b < a preserved)
+  debug_assert(eng.reorder_nodes(["b", "a"], LayerOrderMode::Front, 1500L), "bring [b, a] to front")
+  debug_assert(eng.find_node("d").unwrap_or(na).z_index == 1 && eng.find_node("c").unwrap_or(na).z_index == 2, "d, c moved below")
+  debug_assert(eng.find_node("b").unwrap_or(na).z_index == 3 && eng.find_node("a").unwrap_or(na).z_index == 4, "b, a at front preserving relative order")
+
+  // Send to back [b, a] -> [b, a, d, c]
+  debug_assert(eng.reorder_nodes(["b", "a"], LayerOrderMode::Back, 1600L), "send [b, a] to back")
+  debug_assert(eng.find_node("b").unwrap_or(na).z_index == 1 && eng.find_node("a").unwrap_or(na).z_index == 2, "b, a at back preserving relative order")
+  // Send backward [d] -> [b, d, a, c]
+  debug_assert(eng.reorder_nodes(["d"], LayerOrderMode::Backward, 1700L), "send d backward")
+  debug_assert(eng.find_node("b").unwrap_or(na).z_index == 1 && eng.find_node("d").unwrap_or(na).z_index == 2 && eng.find_node("a").unwrap_or(na).z_index == 3 && eng.find_node("c").unwrap_or(na).z_index == 4, "d moved backward 1 slot")
+}
+
+test "failed_card_label_visible and failed_toast_targets: all branches match Electron/Web" {
+  // 1) failed_card_label_visible threshold (56 x 28)
+  debug_assert(failed_card_label_visible(56.0, 28.0), "exact threshold 56x28 is visible")
+  debug_assert(failed_card_label_visible(240.0, 180.0), "normal card is visible")
+  debug_assert(!failed_card_label_visible(55.9, 28.0), "width below 56 hides label")
+  debug_assert(!failed_card_label_visible(56.0, 27.9), "height below 28 hides label")
+  debug_assert(!failed_card_label_visible(0.0, 0.0), "zero dimensions hide label")
+
+  // 2) read_only or crop_active always suppresses toast
+  debug_assert(failed_toast_targets(true, false, ["f1"], ["f2"], "") == [], "read_only suppresses toast")
+  debug_assert(failed_toast_targets(false, true, ["f1"], ["f2"], "") == [], "crop_active suppresses toast")
+  debug_assert(failed_toast_targets(true, true, ["f1"], ["f2"], "") == [], "both read_only and crop_active suppress toast")
+
+  // 3) selected_failed_ids takes precedence over live_failed_ids unless dismissed
+  let sel_res = failed_toast_targets(false, false, ["f1", "f2"], ["f3"], "")
+  debug_assert(sel_res == ["f1", "f2"], "selected failed IDs returned when not dismissed")
+  debug_assert(
+    failed_toast_targets(false, false, ["f1", "f2"], ["f3"], "f1,f2") == [],
+    "matching dismissed_selection_key suppresses selected toast (does not fall back to live)",
+  )
+  debug_assert(
+    failed_toast_targets(false, false, ["f1", "f2"], ["f3"], "f1") == ["f1", "f2"],
+    "mismatched dismissed_selection_key still shows selected toast",
+  )
+
+  // 4) live_failed_ids shown when no failed card is selected
+  debug_assert(
+    failed_toast_targets(false, false, [], ["f3", "f4"], "f1") == ["f3", "f4"],
+    "live failed IDs returned when selection has no failed cards",
+  )
+
+  // 5) Neither selected nor live -> empty
+  debug_assert(failed_toast_targets(false, false, [], [], "") == [], "empty when no failed targets")
+
+  // 6) Returned array is an independent copy
+  let src_sel = ["f1"]
+  let copy_sel = failed_toast_targets(false, false, src_sel, [], "")
+  copy_sel.push("mutated")
+  debug_assert(src_sel.length() == 1, "selected return is a defensive copy")
+  let src_live = ["f2"]
+  let copy_live = failed_toast_targets(false, false, [], src_live, "")
+  copy_live.push("mutated")
+  debug_assert(src_live.length() == 1, "live return is a defensive copy")
 }

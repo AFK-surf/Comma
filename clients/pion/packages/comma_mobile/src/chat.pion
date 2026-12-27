@@ -108,6 +108,13 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
   parent.box(fn(col : view::View) -> Unit {
     let _ = col.gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
     comma_app::proactive_scope(col, model, msg)
+    let existing_apps : Array[String] = []
+    for p in msg.parts {
+      match p {
+        comma_app_state::Part::Card(comma_app_state::Card::MiniApp(a)) => existing_apps.push(a.app_id)
+        _ => ()
+      }
+    }
     for p in msg.parts {
       match p {
         comma_app_state::Part::Markdown(src) => {
@@ -161,6 +168,37 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
                     comma_ui::face(c, fn() { bubble_radius }, card, edge=fn() { (comma_tokens::border_width_default, border()) })
                     let _ = c.padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
                     let _ = task_row(c, t, fn() { open(t.id) })
+                  })
+                  row.switch_by(fn() { comma_app_state::task_mini_app(model.more.task_mini_apps.get(), id) }, fn(ma_slot : view::View, ma_opt : Option[comma_app_state::TaskMiniApp]) {
+                    match ma_opt {
+                      Some(ma) if !existing_apps.contains(ma.app_id) =>
+                        if ma.latest_version > 0L {
+                          let cg = if ma.is_collab { ma.group_id } else { "" }
+                          let ct = if ma.is_collab { id } else { "" }
+                          let _ = ma_slot.box(fn(wrap : view::View) -> Unit {
+                            let _ = wrap.margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+                            chat_card(wrap, model, comma_app_state::Card::MiniApp(comma_app_state::MiniAppCard::{
+                              id: "mini-app-task:" + id + ":" + ma.app_id + ":" + ma.latest_version.to_string(),
+                              app_id: ma.app_id,
+                              version: ma.latest_version,
+                              name: ma.name,
+                              summary: "",
+                              conversation_id: id,
+                              group_id: ma.group_id,
+                              review_version: ma.review_version,
+                              collab_group: cg,
+                              collab_task: ct,
+                              gone: "",
+                            }))
+                          })
+                        } else if t.state == comma_app_state::TaskState::InProgress {
+                          let _ = ma_slot.box(fn(wrap : view::View) -> Unit {
+                            let _ = wrap.margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+                            let _ = comma_app::mini_app_building_card(wrap, ma.name, fn() { open(t.id) }, status=fn() { comma_app::task_step_of(model, id) })
+                          })
+                        }
+                      _ => ()
+                    }
                   })
                 })
               }

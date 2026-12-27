@@ -28,6 +28,7 @@ defmodule CommaWeb.WhiteboardAiActivity do
 
   @table __MODULE__
   @board_index __MODULE__.BoardIndex
+  @salix_session_index __MODULE__.SalixSessionIndex
   @task_supervisor __MODULE__.TaskSupervisor
   @pg_group :whiteboard_ai_trackers
   @ttl_ms 90_000
@@ -253,41 +254,74 @@ defmodule CommaWeb.WhiteboardAiActivity do
   """
   @spec on_salix_activity(map()) :: :ok
   def on_salix_activity(act) when is_map(act) do
-    group_id = field(act, "agent_group_id", :agent_group_id)
-    conversation_id = field(act, "conversation_id", :conversation_id)
-
-    if is_binary(group_id) and group_id != "" and is_binary(conversation_id) and
-         conversation_id != "" and running?() do
-      board_id = Whiteboards.canonical_task_board_id(conversation_id)
+    if running?() do
+      group_id = blank_to_nil(field(act, "agent_group_id", :agent_group_id))
+      conversation_id = blank_to_nil(field(act, "conversation_id", :conversation_id))
+      agent_id = blank_to_nil(field(act, "agent_id", :agent_id))
+      session_id = blank_to_nil(field(act, "session_id", :session_id))
       phase = field(act, "phase", :phase)
       status = field(act, "status", :status)
       tool_name = field(act, "tool_name", :tool_name)
 
+      session_tracked? =
+        is_binary(agent_id) and is_binary(session_id) and table_ready?() and
+          :ets.member(@salix_session_index, {agent_id, session_id})
+
       cond do
-        phase == "execution" and status == "running" and tool_name in @media_tools ->
+        is_binary(group_id) and is_binary(conversation_id) and
+          phase == "execution" and status == "running" and tool_name in @media_tools ->
+          board_id = Whiteboards.canonical_task_board_id(conversation_id)
           GenServer.cast(__MODULE__, {:salix_start, group_id, board_id, act})
           :ok
 
-        phase == "execution" and status == "completed" ->
-          if tool_name in @media_tools or has_active_for_board?(group_id, board_id) do
-            GenServer.cast(__MODULE__, {:salix_finish_tool, group_id, board_id, act, "done"})
-          end
+        session_tracked? and status in ["failed", "canceled"] ->
+          GenServer.cast(
+            __MODULE__,
+            {:salix_session_terminal, agent_id, session_id, status, act}
+          )
 
           :ok
 
-        status in ["failed", "canceled"] ->
-          if has_active_for_board?(group_id, board_id) do
-            GenServer.cast(__MODULE__, {:salix_terminal, group_id, board_id, act, status})
-          end
+        session_tracked? and phase == "execution" and status == "completed" ->
+          GenServer.cast(
+            __MODULE__,
+            {:salix_session_terminal, agent_id, session_id, "done", act}
+          )
 
           :ok
 
-        phase == "idle" ->
-          if has_active_for_board?(group_id, board_id) do
-            GenServer.cast(__MODULE__, {:salix_idle, group_id, board_id, act})
-          end
-
+        session_tracked? and phase in ["idle", "thinking", "messaging"] ->
+          GenServer.cast(__MODULE__, {:salix_session_done, agent_id, session_id})
           :ok
+
+        is_binary(group_id) and is_binary(conversation_id) ->
+          board_id = Whiteboards.canonical_task_board_id(conversation_id)
+
+          cond do
+            phase == "execution" and status == "completed" ->
+              if tool_name in @media_tools or has_active_for_board?(group_id, board_id) do
+                GenServer.cast(__MODULE__, {:salix_finish_tool, group_id, board_id, act, "done"})
+              end
+
+              :ok
+
+            status in ["failed", "canceled"] ->
+              if has_active_for_board?(group_id, board_id) do
+                GenServer.cast(__MODULE__, {:salix_terminal, group_id, board_id, act, status})
+              end
+
+              :ok
+
+            phase in ["idle", "thinking", "messaging"] ->
+              if has_active_for_board?(group_id, board_id) do
+                GenServer.cast(__MODULE__, {:salix_idle, group_id, board_id, act})
+              end
+
+              :ok
+
+            true ->
+              :ok
+          end
 
         true ->
           :ok
@@ -356,6 +390,7 @@ defmodule CommaWeb.WhiteboardAiActivity do
   def init(_opts) do
     :ets.new(@table, [:named_table, :set, :protected, read_concurrency: true])
     :ets.new(@board_index, [:named_table, :bag, :protected, read_concurrency: true])
+    :ets.new(@salix_session_index, [:named_table, :bag, :protected, read_concurrency: true])
 
     pg_scope = CommaWeb.WhiteboardRealtimeSocket.pg_scope()
 
@@ -448,6 +483,11 @@ defmodule CommaWeb.WhiteboardAiActivity do
 
         :ets.insert(@table, {key, entry})
         :ets.insert(@board_index, {{group_id, board_id}, key})
+
+        if source_kind == :salix_tool and is_binary(agent_id) and is_binary(session_id) do
+          :ets.insert(@salix_session_index, {{agent_id, session_id}, key})
+        end
+
         broadcast_activity(group_id, board_id, activity, source_kind)
 
         state = %{state | monitors: monitors} |> ensure_tick_scheduled()
@@ -586,6 +626,14 @@ defmodule CommaWeb.WhiteboardAiActivity do
   def handle_cast({:salix_idle, group_id, board_id, act}, state) do
     scope = extract_salix_scope(act)
     {:noreply, finish_matching_salix_tools(group_id, board_id, scope, "done", state)}
+  end
+
+  def handle_cast({:salix_session_done, agent_id, session_id}, state) do
+    {:noreply, handle_salix_session_done(agent_id, session_id, state)}
+  end
+
+  def handle_cast({:salix_session_terminal, agent_id, session_id, terminal_phase, act}, state) do
+    {:noreply, handle_salix_session_terminal(agent_id, session_id, terminal_phase, act, state)}
   end
 
   def handle_cast({:ensure_board_enriched, group_id, board_id}, state) do
@@ -743,6 +791,11 @@ defmodule CommaWeb.WhiteboardAiActivity do
 
         :ets.insert(@table, {key, entry})
         :ets.insert(@board_index, {{group_id, board_id}, key})
+
+        if is_binary(agent_id) and is_binary(scope.session_id) do
+          :ets.insert(@salix_session_index, {{agent_id, scope.session_id}, key})
+        end
+
         broadcast_activity(group_id, board_id, activity, :salix_tool)
 
         state = ensure_tick_scheduled(state)
@@ -819,6 +872,47 @@ defmodule CommaWeb.WhiteboardAiActivity do
     |> Enum.reduce(state, fn {key, entry}, acc ->
       if (entry.source_kind == :salix_tool or String.starts_with?(entry.id, "tool_")) and
            salix_scope_matches?(entry, scope) do
+        finalize_entry(key, entry, terminal_phase, acc)
+      else
+        acc
+      end
+    end)
+  end
+
+  defp handle_salix_session_done(agent_id, session_id, state) do
+    lookup_salix_session_entries(agent_id, session_id)
+    |> Enum.reduce(state, fn {key, entry}, acc ->
+      if entry.source_kind == :salix_tool or String.starts_with?(entry.id, "tool_") do
+        finalize_entry(key, entry, "done", acc)
+      else
+        acc
+      end
+    end)
+  end
+
+  defp handle_salix_session_terminal(agent_id, session_id, terminal_phase, act, state) do
+    entries = lookup_salix_session_entries(agent_id, session_id)
+    tool_call_id = blank_to_nil(field(act, "tool_call_id", :tool_call_id))
+    tool_name = field(act, "tool_name", :tool_name)
+
+    target_id =
+      cond do
+        is_binary(tool_call_id) -> "tool_" <> tool_call_id
+        tool_name in @media_tools -> "tool_" <> tool_name
+        true -> nil
+      end
+
+    matching =
+      if is_binary(target_id) do
+        Enum.filter(entries, fn {_key, entry} -> entry.id == target_id end)
+      else
+        []
+      end
+
+    targets = if matching != [], do: matching, else: entries
+
+    Enum.reduce(targets, state, fn {key, entry}, acc ->
+      if entry.source_kind == :salix_tool or String.starts_with?(entry.id, "tool_") do
         finalize_entry(key, entry, terminal_phase, acc)
       else
         acc
@@ -967,6 +1061,9 @@ defmodule CommaWeb.WhiteboardAiActivity do
             :ets.insert(@table, {key, %{entry | activity: renewed}})
             broadcast_activity(entry.group_id, entry.board_id, renewed, entry.source_kind)
             state
+
+          not alive? ->
+            finalize_entry(key, entry, "canceled", state)
 
           entry.activity["expires_at_ms"] <= now ->
             finalize_entry(key, entry, "canceled", state)
@@ -1392,6 +1489,10 @@ defmodule CommaWeb.WhiteboardAiActivity do
     :ets.delete(@table, key)
     :ets.delete_object(@board_index, {{entry.group_id, entry.board_id}, key})
 
+    if is_binary(entry.agent_id) and is_binary(entry.session_id) do
+      :ets.delete_object(@salix_session_index, {{entry.agent_id, entry.session_id}, key})
+    end
+
     final_activity =
       Map.merge(entry.activity, %{
         "seq" => entry.activity["seq"] + 1,
@@ -1406,6 +1507,14 @@ defmodule CommaWeb.WhiteboardAiActivity do
     @board_index
     |> :ets.lookup({group_id, board_id})
     |> Enum.flat_map(fn {_board_key, key} ->
+      :ets.lookup(@table, key)
+    end)
+  end
+
+  defp lookup_salix_session_entries(agent_id, session_id) do
+    @salix_session_index
+    |> :ets.lookup({agent_id, session_id})
+    |> Enum.flat_map(fn {_session_key, key} ->
       :ets.lookup(@table, key)
     end)
   end
@@ -1585,7 +1694,10 @@ defmodule CommaWeb.WhiteboardAiActivity do
   defp running?, do: SystemsRuntime.Proc.whereis(__MODULE__) != nil
 
   defp table_ready?,
-    do: :ets.whereis(@table) != :undefined and :ets.whereis(@board_index) != :undefined
+    do:
+      :ets.whereis(@table) != :undefined and
+        :ets.whereis(@board_index) != :undefined and
+        :ets.whereis(@salix_session_index) != :undefined
 
   defp extract_id(attrs) do
     case blank_to_nil(field(attrs, "id", :id)) do

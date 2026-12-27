@@ -94,10 +94,11 @@ test "workspace faces: the rail and each account menu row show the person's pict
 
 test "workspace faces: the rail follows the workspace worked in, the person's initials without a picture" {
   let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
+  enable_home_spaces(m)
   wf_workspaces(m, "ws_own")
   let t = page(m)
   t.run_for(300.0)
-  let c = comma_ui::colors()
+  let c = comma_ui::in_chrome(fn() { comma_ui::colors() })
   let own = t.get(view::Role::Button, label="Default workspace").rect
   debug_assert(wf_tile(t, own, c.avatar_bg, 24.0) && wf_initials(t, own, comma_ui::initials(m.account.get().name), c.text_tertiary), "no picture: initials on the 24px rail avatar")
   wf_workspaces(m, "ws_acme")

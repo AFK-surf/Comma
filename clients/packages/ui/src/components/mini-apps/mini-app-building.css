@@ -1,0 +1,53 @@
+@keyframes comma-mini-app-skeleton-sweep {
+  0%,
+  35% {
+    transform: translate3d(-135%, 0, 0) skewX(-18deg);
+  }
+  100% {
+    transform: translate3d(235%, 0, 0) skewX(-18deg);
+  }
+}
+
+.comma-mini-app-building-phone {
+  contain: layout paint style;
+}
+
+.comma-mini-app-building-sheen {
+  position: absolute;
+  inset: 0;
+  width: 55%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgb(255 255 255 / 0.6) 50%,
+    transparent 100%
+  );
+  transform: translate3d(-135%, 0, 0) skewX(-18deg);
+  will-change: transform;
+  animation: comma-mini-app-skeleton-sweep var(--motion-duration-loading-shine, 1600ms)
+    var(--motion-loop-skeleton-shimmer) infinite;
+}
+
+:is(.dark, [data-theme="Dark mode"]) .comma-mini-app-building-sheen {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgb(255 255 255 / 0.07) 50%,
+    transparent 100%
+  );
+}
+
+:root[data-comma-surface-paused="true"] .comma-mini-app-building-sheen {
+  animation-play-state: paused;
+}
+
+:root[data-comma-reduced-motion="true"] .comma-mini-app-building-sheen {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-mini-app-building-sheen {
+    display: none;
+  }
+}

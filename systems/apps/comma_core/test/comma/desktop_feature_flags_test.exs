@@ -1,6 +1,7 @@
 defmodule Comma.DesktopFeatureFlagsTest do
   use Comma.DataCase, async: false
   alias Comma.DesktopFeatureFlags, as: Flags
+  alias Comma.HomeSpaces.Availability, as: HomeSpaces
   alias Comma.PointToAsk.Availability, as: Ask
   alias Comma.Proactivity.Availability, as: Proactivity
 
@@ -11,6 +12,8 @@ defmodule Comma.DesktopFeatureFlagsTest do
     SystemsRuntime.Test.put_env(:comma_core, :point_to_ask_user_ids, [])
     SystemsRuntime.Test.put_env(:comma_core, :proactivity_enabled, false)
     SystemsRuntime.Test.put_env(:comma_core, :proactivity_user_ids, [])
+    SystemsRuntime.Test.put_env(:comma_core, :home_spaces_enabled, false)
+    SystemsRuntime.Test.put_env(:comma_core, :home_spaces_user_ids, [])
     :ok
   end
 
@@ -209,6 +212,71 @@ defmodule Comma.DesktopFeatureFlagsTest do
     assert Proactivity.enabled_for?(user)
     assert Ask.enabled_for?(user)
     assert :counters.get(counter, 1) == after_refill
+  end
+
+  test "home_spaces_enabled defaults false, supports personal/global/admin override, and resolves owner_user_id via group_id" do
+    uid = Comma.Accounts.User.new_id()
+    user = %{"id" => uid, "kind" => "registered"}
+
+    group_id =
+      "grp1_home_flag_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    ws_id =
+      "wsp1_home_flag_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    Repo.insert!(%Comma.Accounts.User{
+      id: uid,
+      kind: "registered",
+      status: "active",
+      email: String.downcase("home-flag-#{uid}@example.com")
+    })
+
+    Repo.insert!(%Comma.Data.Workspace{
+      id: ws_id,
+      owner_user_id: uid,
+      salix_tenant_id: "ten1_home_flag",
+      salix_group_id: group_id,
+      group_generation: "test",
+      salix_router_agent_id: "agt1_home_flag_router_" <> uid,
+      salix_worker_agent_id: "agt1_home_flag_worker_" <> uid,
+      billing_owner_id: "acct_home_flag_" <> uid,
+      name: "Home Flag Workspace",
+      status: "active"
+    })
+
+    # Default off
+    refute HomeSpaces.enabled_for?(user)
+    refute Flags.home_spaces_enabled?(user)
+    refute HomeSpaces.enabled_for_ctx?(%{group_id: group_id})
+    assert {:error, :home_spaces_unavailable} = HomeSpaces.check(user)
+
+    # Personal opt-in turns it on for user and for ctx carrying only group_id
+    assert :ok = Flags.update_personal(user, %{"home_spaces_enabled" => true})
+    assert HomeSpaces.enabled_for?(user)
+    assert Flags.home_spaces_enabled?(user)
+    assert :ok = HomeSpaces.check(user)
+    assert HomeSpaces.enabled_for_ctx?(%{group_id: group_id})
+    refute HomeSpaces.enabled_for_ctx?(%{group_id: "grp1_other_unknown"})
+
+    # Admin explicit false suspends personal opt-in
+    assert {:ok, _} =
+             Flags.update_policy(%{
+               "expected_revision" => 0,
+               "overrides" => %{"home_spaces_enabled" => false}
+             })
+
+    refute HomeSpaces.enabled_for?(user)
+    refute HomeSpaces.enabled_for_ctx?(%{group_id: group_id})
+
+    # Admin global true enables for everyone
+    assert {:ok, _} =
+             Flags.update_policy(%{
+               "expected_revision" => 1,
+               "overrides" => %{"home_spaces_enabled" => true}
+             })
+
+    assert HomeSpaces.enabled_for?("any-other-user")
+    assert HomeSpaces.enabled_for_ctx?(%{group_id: "grp1_other_unknown"})
   end
 
   def count_personal_flag_query(_event, _measurements, metadata, counter) do

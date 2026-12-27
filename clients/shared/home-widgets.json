@@ -1,0 +1,844 @@
+{
+  "invar-updates": {
+    "version": 5,
+    "summary": "Invar 今天合入 11 个提交，最新发布 v0.1.4。",
+    "view": {
+      "type": "surface",
+      "title": "Invar 更新",
+      "icon": "github",
+      "children": [
+        {
+          "type": "metric",
+          "value": "11",
+          "unit": "个提交",
+          "when": "$size=regular"
+        },
+        {
+          "type": "chart",
+          "chart": "bar",
+          "labels": ["一", "二", "三", "四", "五", "六", "日"],
+          "highlight": "日",
+          "values": [3, 5, 2, 8, 4, 6, 11],
+          "when": "$size=regular"
+        },
+        {
+          "type": "grid",
+          "cols": 2,
+          "children": [
+            {
+              "type": "metric",
+              "value": "v0.1.4",
+              "caption": "icons，16 分钟前",
+              "label": "最新发布"
+            },
+            {
+              "type": "chart",
+              "chart": "bar",
+              "labels": ["一", "二", "三", "四", "五", "六", "日"],
+              "highlight": "日",
+              "values": [3, 5, 2, 8, 4, 6, 11],
+              "title": "本周提交"
+            }
+          ],
+          "when": "$size!=regular"
+        },
+        {
+          "type": "inset",
+          "children": [
+            {
+              "type": "list",
+              "items": [
+                {
+                  "title": "Keep a tile's rows whole when it is short",
+                  "people": ["Lin"],
+                  "at": "2024-07-03T09:30:40Z",
+                  "action": {
+                    "openUrl": "https://github.com/AFK-surf/invar/commits"
+                  }
+                },
+                {
+                  "title": "Ease the scroll edge under a sticky head",
+                  "people": ["Mei"],
+                  "at": "2024-07-03T06:46:40Z",
+                  "action": {
+                    "openUrl": "https://github.com/AFK-surf/invar/commits"
+                  }
+                },
+                {
+                  "title": "Fix RTL margins in reversed wraps",
+                  "people": ["Lin"],
+                  "at": "2024-07-02T09:46:40Z",
+                  "action": {
+                    "openUrl": "https://github.com/AFK-surf/invar/commits"
+                  }
+                }
+              ]
+            }
+          ],
+          "when": "$size=large"
+        },
+        {
+          "type": "stack",
+          "children": [
+            {
+              "type": "text",
+              "text": "最近提交",
+              "role": "label"
+            },
+            {
+              "type": "inset",
+              "children": [
+                {
+                  "type": "list",
+                  "items": [
+                    {
+                      "title": "Keep a tile's rows whole when it is short",
+                      "people": ["Lin"],
+                      "at": "2024-07-03T09:30:40Z",
+                      "action": {
+                        "openUrl": "https://github.com/AFK-surf/invar/commits"
+                      }
+                    },
+                    {
+                      "title": "Ease the scroll edge under a sticky head",
+                      "people": ["Mei"],
+                      "at": "2024-07-03T06:46:40Z",
+                      "action": {
+                        "openUrl": "https://github.com/AFK-surf/invar/commits"
+                      }
+                    },
+                    {
+                      "title": "Fix RTL margins in reversed wraps",
+                      "people": ["Lin"],
+                      "at": "2024-07-02T09:46:40Z",
+                      "action": {
+                        "openUrl": "https://github.com/AFK-surf/invar/commits"
+                      }
+                    },
+                    {
+                      "title": "Cut idle frames while a spring settles",
+                      "people": ["Sam"],
+                      "at": "2024-07-01T09:46:40Z",
+                      "action": {
+                        "openUrl": "https://github.com/AFK-surf/invar/commits"
+                      }
+                    },
+                    {
+                      "title": "Raise the text cache to 4 MB",
+                      "people": ["Mei"],
+                      "at": "2024-06-30T09:46:40Z",
+                      "action": {
+                        "openUrl": "https://github.com/AFK-surf/invar/commits"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "gap": "xs",
+          "when": "$size=expanded|chat"
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "总结这周的改动",
+              "action": {
+                "request": "总结 Invar 这周合入的改动"
+              },
+              "variant": "primary"
+            }
+          ],
+          "when": "$size=expanded|chat"
+        }
+      ]
+    }
+  },
+  "merge-checks": {
+    "version": 5,
+    "summary": "#412 已通过 7 项检查，还有 2 项在跑，约 4 分钟。",
+    "view": {
+      "type": "surface",
+      "title": "#412 合并检查",
+      "icon": "github",
+      "children": [
+        {
+          "type": "gauge",
+          "value": 7,
+          "max": 9,
+          "valueText": "7/9",
+          "label": "已通过",
+          "when": "$size=regular"
+        },
+        {
+          "type": "progress",
+          "label": "7 项通过，2 项在跑",
+          "value": 7,
+          "max": 9,
+          "steps": 9,
+          "valueText": "约 4 分钟",
+          "when": "$size!=regular"
+        },
+        {
+          "type": "inset",
+          "children": [
+            {
+              "type": "list",
+              "items": [
+                {
+                  "title": "Pion 编译与单测",
+                  "status": "active",
+                  "meta": "6:12"
+                },
+                {
+                  "title": "Web 浏览器测试",
+                  "status": "active",
+                  "meta": "2:40"
+                },
+                {
+                  "title": "类型与格式",
+                  "status": "done",
+                  "meta": "1:05"
+                }
+              ]
+            }
+          ],
+          "when": "$size!=regular"
+        }
+      ],
+      "status": "active"
+    }
+  },
+  "tokyo-weather": {
+    "version": 5,
+    "summary": "Tokyo is 11° with a few clouds; high 12°, low 4°, sunset 15:34.",
+    "view": {
+      "type": "surface",
+      "title": "Tokyo",
+      "icon": "partly-cloudy",
+      "children": [
+        {
+          "type": "gauge",
+          "value": 11,
+          "min": 4,
+          "max": 12,
+          "valueText": "11°",
+          "label": "Clouds",
+          "ends": ["4°", "12°"],
+          "when": "$size=regular"
+        },
+        {
+          "type": "grid",
+          "cols": 2,
+          "children": [
+            {
+              "type": "metric",
+              "value": "11°",
+              "caption": "Few clouds, high 12°"
+            },
+            {
+              "type": "chart",
+              "chart": "line",
+              "labels": ["09", "11", "13", "15", "17", "19", "21"],
+              "highlight": "15",
+              "values": [6, 9, 12, 11, 9, 7, 5]
+            }
+          ],
+          "when": "$size!=regular"
+        },
+        {
+          "type": "grid",
+          "cols": 3,
+          "children": [
+            {
+              "type": "inset",
+              "children": [
+                {
+                  "type": "metric",
+                  "value": "10%",
+                  "label": "Rain"
+                }
+              ]
+            },
+            {
+              "type": "inset",
+              "children": [
+                {
+                  "type": "metric",
+                  "value": "9",
+                  "unit": "km/h",
+                  "label": "Wind"
+                }
+              ]
+            },
+            {
+              "type": "inset",
+              "children": [
+                {
+                  "type": "metric",
+                  "value": "15:34",
+                  "label": "Sunset"
+                }
+              ]
+            }
+          ],
+          "when": "$size!=regular"
+        },
+        {
+          "type": "list",
+          "items": [
+            {
+              "icon": "sun",
+              "title": "Thursday",
+              "meta": "12° / 4°"
+            },
+            {
+              "icon": "rain",
+              "title": "Friday",
+              "meta": "9° / 6°"
+            },
+            {
+              "icon": "snow",
+              "title": "Saturday",
+              "meta": "3° / -1°"
+            }
+          ],
+          "when": "$size=expanded|chat"
+        }
+      ],
+      "source": "Open-Meteo",
+      "observedAt": "2024-07-03T09:46:40Z"
+    }
+  },
+  "order-report": {
+    "version": 5,
+    "summary": "昨天订单 ¥156,300，比前天多 12%，官网占 62%。",
+    "view": {
+      "type": "surface",
+      "title": "订单日报",
+      "children": [
+        {
+          "type": "metric",
+          "value": "156,300",
+          "unit": "¥",
+          "when": "$size=regular"
+        },
+        {
+          "type": "chart",
+          "chart": "line",
+          "labels": ["6/27", "6/28", "6/29", "6/30", "7/1", "7/2", "7/3"],
+          "when": "$size=regular",
+          "values": [96200, 101400, 98700, 120300, 117800, 139600, 156300]
+        },
+        {
+          "type": "grid",
+          "cols": 2,
+          "children": [
+            {
+              "type": "metric",
+              "value": "156,300",
+              "unit": "¥",
+              "delta": {
+                "value": "12%",
+                "direction": "up"
+              },
+              "caption": "比前天"
+            },
+            {
+              "type": "chart",
+              "chart": "line",
+              "labels": ["6/27", "6/28", "6/29", "6/30", "7/1", "7/2", "7/3"],
+              "values": [96200, 101400, 98700, 120300, 117800, 139600, 156300]
+            }
+          ],
+          "when": "$size!=regular"
+        },
+        {
+          "type": "progress",
+          "segments": [
+            {
+              "label": "官网",
+              "value": 62,
+              "valueText": "62%"
+            },
+            {
+              "label": "小程序",
+              "value": 27,
+              "valueText": "27%"
+            },
+            {
+              "label": "门店",
+              "value": 11,
+              "valueText": "11%"
+            }
+          ],
+          "when": "$size!=regular"
+        }
+      ],
+      "icon": "stripe"
+    }
+  },
+  "release-progress": {
+    "version": 5,
+    "summary": "1.4 发布还剩 3 项：2 项在做，1 项等确认。",
+    "view": {
+      "type": "surface",
+      "title": "1.4 发布",
+      "icon": "linear",
+      "children": [
+        {
+          "type": "metric",
+          "value": "5",
+          "unit": "/ 8 项",
+          "when": "$size=regular"
+        },
+        {
+          "type": "progress",
+          "value": 5,
+          "max": 8,
+          "steps": 8,
+          "when": "$size=regular"
+        },
+        {
+          "type": "progress",
+          "label": "还剩 3 项",
+          "valueText": "7 月 9 日",
+          "segments": [
+            {
+              "label": "完成",
+              "value": 5
+            },
+            {
+              "label": "在做",
+              "value": 2
+            },
+            {
+              "label": "等确认",
+              "value": 1,
+              "tone": "warning"
+            }
+          ],
+          "when": "$size!=regular",
+          "max": 8
+        },
+        {
+          "type": "inset",
+          "children": [
+            {
+              "type": "list",
+              "items": [
+                {
+                  "title": "更新安装包签名",
+                  "status": "active",
+                  "meta": "今天",
+                  "people": ["Lin"]
+                },
+                {
+                  "title": "回归 iOS 通知",
+                  "status": "active",
+                  "meta": "明天",
+                  "people": ["Mei"]
+                },
+                {
+                  "title": "商店截图",
+                  "status": "waiting",
+                  "meta": "等确认",
+                  "people": ["Sam"]
+                },
+                {
+                  "title": "深色图标导出",
+                  "status": "done",
+                  "meta": "昨天",
+                  "people": ["Mei"],
+                  "when": "$size=expanded|chat"
+                },
+                {
+                  "title": "更新日志",
+                  "status": "done",
+                  "meta": "7 月 1 日",
+                  "people": ["Lin"],
+                  "when": "$size=expanded|chat"
+                }
+              ]
+            }
+          ],
+          "when": "$size!=regular"
+        }
+      ],
+      "people": ["Lin", "Mei", "Sam"]
+    }
+  },
+  "reading-streak": {
+    "version": 5,
+    "summary": "已连续读书 4 天，近两周读了 12 天。",
+    "view": {
+      "type": "surface",
+      "title": "读书打卡",
+      "children": [
+        {
+          "type": "metric",
+          "value": "4",
+          "unit": "天连续",
+          "when": "$size=regular"
+        },
+        {
+          "type": "chart",
+          "chart": "dots",
+          "labels": [
+            "6/20",
+            "0",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10",
+            "11",
+            "今天"
+          ],
+          "highlight": "今天",
+          "when": "$size=regular",
+          "values": [1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1]
+        },
+        {
+          "type": "grid",
+          "cols": 2,
+          "children": [
+            {
+              "type": "metric",
+              "value": "4",
+              "unit": "天",
+              "label": "连续"
+            },
+            {
+              "type": "metric",
+              "value": "23",
+              "unit": "天",
+              "label": "近 30 天"
+            }
+          ],
+          "when": "$size!=regular"
+        },
+        {
+          "type": "chart",
+          "chart": "dots",
+          "labels": [
+            "6/4",
+            "0",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10",
+            "11",
+            "12",
+            "13",
+            "14",
+            "15",
+            "16",
+            "17",
+            "18",
+            "19",
+            "20",
+            "21",
+            "22",
+            "23",
+            "24",
+            "25",
+            "26",
+            "27",
+            "今天"
+          ],
+          "highlight": "今天",
+          "when": "$size!=regular",
+          "values": [
+            1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1,
+            0, 1, 1, 1, 1
+          ]
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "今天读了",
+              "action": {
+                "request": "记一笔：今天读书了"
+              },
+              "variant": "primary"
+            }
+          ],
+          "when": "$size!=regular"
+        }
+      ]
+    }
+  },
+  "daily-standup": {
+    "version": 5,
+    "summary": "下一场是 10:00 站会，今天共 4 件事。",
+    "view": {
+      "type": "surface",
+      "title": "今天",
+      "icon": "google-calendar",
+      "children": [
+        {
+          "type": "metric",
+          "value": "10:00",
+          "when": "$size=regular"
+        },
+        {
+          "type": "list",
+          "items": [
+            {
+              "title": "站会",
+              "subtitle": "还有 14 分钟",
+              "tone": "brand"
+            }
+          ],
+          "marker": "bar",
+          "when": "$size=regular"
+        },
+        {
+          "type": "list",
+          "items": [
+            {
+              "lead": "10:00",
+              "title": "站会",
+              "tone": "brand",
+              "subtitle": "Mei 卡在预发布密钥",
+              "people": ["Lin", "Mei", "Sam", "Ana"]
+            },
+            {
+              "lead": "11:30",
+              "title": "设计评审",
+              "subtitle": "首页卡片",
+              "people": ["Mei", "Ana"]
+            },
+            {
+              "lead": "14:00",
+              "title": "客户回访",
+              "subtitle": "30 分钟",
+              "icon": "google-meet"
+            },
+            {
+              "lead": "16:00",
+              "title": "写周报"
+            }
+          ],
+          "marker": "bar",
+          "when": "$size!=regular"
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "准备站会发言",
+              "action": {
+                "request": "根据我昨天做的事写站会发言"
+              },
+              "variant": "primary"
+            }
+          ],
+          "when": "$size=expanded|chat"
+        }
+      ],
+      "meta": "4 件事"
+    }
+  },
+  "blind-labeling": {
+    "version": 5,
+    "summary": "Blind comparison of two answers: 34 of 120 labeled.",
+    "view": {
+      "type": "surface",
+      "title": "Blind test",
+      "children": [
+        {
+          "type": "gauge",
+          "style": "arc",
+          "value": "{done}",
+          "max": 120,
+          "valueText": "{done}",
+          "label": "of 120",
+          "when": "$size=regular"
+        },
+        {
+          "type": "grid",
+          "cols": 2,
+          "children": [
+            {
+              "type": "inset",
+              "children": [
+                {
+                  "type": "metric",
+                  "value": "62%",
+                  "caption": "21 wins",
+                  "label": "Answer A"
+                }
+              ]
+            },
+            {
+              "type": "inset",
+              "children": [
+                {
+                  "type": "metric",
+                  "value": "38%",
+                  "caption": "13 wins",
+                  "label": "Answer B"
+                }
+              ]
+            }
+          ],
+          "when": "$size=large"
+        },
+        {
+          "type": "progress",
+          "label": "{done} of 120 labeled",
+          "value": "{done}",
+          "max": 120,
+          "when": "$size!=regular"
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "Continue",
+              "action": {
+                "expand": true
+              },
+              "variant": "primary"
+            },
+            {
+              "type": "button",
+              "label": "Share progress",
+              "action": {
+                "request": "Report my labeling progress:\n{$state}"
+              }
+            }
+          ],
+          "when": "$size=large"
+        },
+        {
+          "type": "text",
+          "text": "Rewrite this refund email so it is firm and kind.",
+          "bold": true,
+          "when": "$size=expanded|chat"
+        },
+        {
+          "type": "grid",
+          "cols": 2,
+          "children": [
+            {
+              "type": "inset",
+              "children": [
+                {
+                  "type": "text",
+                  "text": "Answer A",
+                  "role": "caption"
+                },
+                {
+                  "type": "text",
+                  "text": "We have refunded your order in full. You will see it within five days.",
+                  "when": "$size=expanded|chat"
+                }
+              ]
+            },
+            {
+              "type": "inset",
+              "children": [
+                {
+                  "type": "text",
+                  "text": "Answer B",
+                  "role": "caption"
+                },
+                {
+                  "type": "text",
+                  "text": "Per policy section 4 a refund may be issued at our discretion after review.",
+                  "when": "$size=expanded|chat"
+                }
+              ]
+            }
+          ],
+          "when": "$size=expanded|chat"
+        },
+        {
+          "type": "segmented",
+          "bind": "choice",
+          "options": [
+            {
+              "value": "a",
+              "label": "A is better"
+            },
+            {
+              "value": "b",
+              "label": "B is better"
+            },
+            {
+              "value": "tie",
+              "label": "Tie"
+            }
+          ],
+          "when": "$size=expanded|chat"
+        },
+        {
+          "type": "slider",
+          "bind": "sure",
+          "label": "How sure",
+          "min": 1,
+          "max": 5,
+          "when": "$size=expanded|chat"
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "Next pair",
+              "action": {
+                "set": {
+                  "choice": ""
+                }
+              },
+              "variant": "primary",
+              "when": "choice"
+            },
+            {
+              "type": "button",
+              "label": "Add one",
+              "action": {
+                "inc": "done",
+                "max": 120
+              }
+            },
+            {
+              "type": "button",
+              "label": "Send answers to Comma",
+              "action": {
+                "request": "Read my labels:\n{$state}"
+              }
+            }
+          ],
+          "when": "$size=expanded|chat"
+        }
+      ]
+    },
+    "state": {
+      "done": 34,
+      "choice": "",
+      "sure": 3,
+      "skipped": false
+    }
+  }
+}

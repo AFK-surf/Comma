@@ -63,7 +63,7 @@ defmodule Comma.RecommendationMemberSelection do
             base_facts =
               Map.take(
                 record,
-                ~w(identifier number dueDate priority start end attendeeCount attendeesSummary meetingUrl meetingPlatform organizerSelf allDay isAllDay status isCancelled responseStatus channelName userNames botUserIds channelNames groupDm updated_at updatedAt modifiedTime ts messageTimestamp)
+                ~w(identifier number dueDate priority start end attendeeCount attendeesSummary attendees meetingUrl meetingPlatform organizerSelf allDay isAllDay status isCancelled responseStatus channelName userNames botUserIds channelNames groupDm updated_at updatedAt modifiedTime ts messageTimestamp)
               )
               |> then(fn m ->
                 if record["draft"] == true, do: Map.put(m, "draft", true), else: m
@@ -122,7 +122,7 @@ defmodule Comma.RecommendationMemberSelection do
       display_facts =
         Map.drop(
           facts,
-          ~w(kind trust userNames channelNames botUserIds meetingUrl meetingPlatform organizerSelf allDay isAllDay status isCancelled responseStatus)
+          ~w(kind trust userNames channelNames botUserIds attendees meetingUrl meetingPlatform organizerSelf allDay isAllDay status isCancelled responseStatus)
         )
 
       candidate

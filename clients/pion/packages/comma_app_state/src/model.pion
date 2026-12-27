@@ -384,6 +384,7 @@ pub enum AppAction {
   ResizeSettled
   PointerDown
   Tick(Double)
+  TogglePageSidebar
   ToggleRightSidebar
   SetTasksView(TasksView)
   SetTaskFilter(Option[TaskState])
@@ -650,6 +651,8 @@ pub enum AppAction {
   AcceptSuggestion(String, String)
   // A thread's suggestion's chip chosen: its words sent.
   ChooseSuggestion(String, String)
+  // A suggestion's chip chosen where sends go direct (the menu bar chat panel): its words sent under a key, as SendDirect.
+  ChooseSuggestionDirect(String, String, String)
   // The message the next send of its thread replies to, or none.
   SetReplyTarget(ReplyTarget)
   // A card waiting for the person answered in its message's reply thread: the message, which of how many such cards it
@@ -781,7 +784,17 @@ pub struct AppModel {
   settings_ways : signals::Signal[(Bool, Bool)]
   settings_step : signals::Signal[(Int, Int)]
   window : signals::Signal[(Double, Double)]
+  // Legacy shell Home rail folds (used when `home_spaces_enabled` is false).
   folds : signals::Signal[RailFolds]
+  // Home's thread is drawn over the chat, the route too narrow to hold it beside (or threads are off).
+  home_thread_over : signals::Signal[Bool]
+  // The least Home's sidebar asks to be while it shows what needs the room (0: nothing asked): it grows to it and back
+  // to the reader's width, which this never changes.
+  side_min : signals::Signal[Double]
+  // The sidebar of the page the window shows, said by the window that draws it (None: a page without one); and a fold of
+  // it, or its way back, asked of the window: how many so far.
+  page_side : signals::Signal[Option[PageSideNow]]
+  page_side_asked : signals::Signal[Int]
   right_sidebar_open : signals::Signal[Bool]
   resize : signals::Signal[ResizeState]
   keys : signals::Signal[KeyState]
@@ -1127,6 +1140,10 @@ pub fn AppModel::new(
     task_opened: signals::signal([]),
     window: signals::signal((w, h)),
     folds: signals::signal(rail_folds_open),
+    home_thread_over: signals::signal(false),
+    side_min: signals::signal(0.0),
+    page_side: signals::signal(None),
+    page_side_asked: signals::signal(0),
     right_sidebar_open: signals::signal(false),
     resize: signals::signal(resize_still),
     keys: signals::signal(keys_idle),
@@ -1322,12 +1339,19 @@ pub fn AppModel::new(
 }
 
 ///|
+/// Whether the unified Home Spaces shell (`home_spaces_enabled` desktop flag) is active.
+pub fn AppModel::home_spaces_enabled(self : AppModel) -> Bool {
+  self.settings_feed.get().home_spaces_enabled
+}
+
+///|
 /// The Chat Sidebar's clamped width for the current window and route content minimum width.
 /// Recomputed dynamically on window resize, sidebar open, or route change so narrow viewports never crush route content.
 pub fn AppModel::clamped_sidebar_width(self : AppModel) -> Double {
   let (w, _) = self.window.get()
   let r = self.route.get()
-  sidebar_drawn_width(self.sidebar_width.get(), w, r.content_min_width())
+  let min_w = if self.home_spaces_enabled() { r.content_min_width() } else { r.legacy_content_min_width() }
+  sidebar_drawn_width(self.sidebar_width.get(), w, min_w)
 }
 
 ///|
@@ -1445,7 +1469,7 @@ fn AppModel::send_to_thread(self : AppModel, thread : String, words : String) ->
   }
 }
 
-// (Home's preferred left greeting rail width on this device: 300px default, clamped to rail_min floor)
+// (Home's preferred left greeting rail width on this device: 300px default, clamped to rail_min floor; legacy shell)
 pub fn AppModel::home_greet_width(self : AppModel) -> Double {
   match self.pref("homeGreetWidth", "").to_int() {
     Some(v) if v >= home_rail_min_width.to_int() => v.to_double()
@@ -1455,23 +1479,23 @@ pub fn AppModel::home_greet_width(self : AppModel) -> Double {
 
 ///|
 /// The width a reader dragged Home's Router thread to on this device (homeThreadWidth.ts `readHomeThreadWidth`): kept
-/// as `homeThreadWidth`, as Greeting's is; within [320, 640], else 380. The rail and the drawer share it; Home's folds
-/// still hold the thread's 380 floor beside the chat's 393.
+/// as `homeThreadWidth`; within [320, 640], else 380. Beside the chat and over it share it.
 pub fn AppModel::home_thread_width(self : AppModel) -> Double {
   normalize_home_thread_width(self.pref(home_thread_width_pref, ""))
 }
 
-// (Home's folds for the width now: 3-column Home — Greet | Router Chat | Decision Desk)
+// (Home's thread beside the chat or over it, and legacy 3-column Home rail folds, for the width now)
 fn AppModel::refold(self : AppModel) -> Unit {
-  let prev = signals::untracked(fn() { self.folds.get() })
   let w = signals::untracked(fn() { self.route_width() })
-  // (Home's thread takes the trailing rail beside the chat, Greeting yielding first; it holds its whole width or leaves
-  // the layout as a drawer over the chat: HomeFirstPrinciples.tsx `tasksFirst`, `tasksMinWidth`)
   let threads = signals::untracked(fn() { self.rt_enabled() })
+  let over = !threads || w < home_thread_canvas_width
+  if over != self.home_thread_over.untracked() {
+    self.home_thread_over.set(over)
+  }
+  let prev = signals::untracked(fn() { self.folds.get() })
   let thread_open = self.rt.open.untracked() != None
   let greet_width = signals::untracked(fn() { self.home_greet_width() })
   let greet_collapsed = signals::untracked(fn() { self.pref_on(home_greet_collapsed_pref, false) })
-  // (HomeFirstPrinciples: the Decision Deck lives in a separate window)
   let next = if threads {
     resolve_thread_rail_folds(prev, w, greet_width~, greet_collapsed~, tasks_collapsed=!thread_open, tasks_first=true, tasks_min_width=home_thread_sidebar_width)
   } else {
@@ -1639,7 +1663,8 @@ pub fn AppModel::menu_key(self : AppModel, press : KeyPress, typing : Bool) -> O
 ///|
 /// Whether `s` can be done now, from its keys, the application menu or the palette alike: a guest's Session has none of
 /// Search, New Task, the right sidebar or the floating Comma chat (`guestUnavailableShortcutIds`); New Task is for a
-/// Workspace (NewTaskDialogContext.tsx `available`); Back and Forward while there is somewhere to go.
+/// Workspace (NewTaskDialogContext.tsx `available`); Back and Forward while there is somewhere to go; the page's
+/// sidebar where the page has one and its canvas leaves it room.
 pub fn AppModel::shortcut_on(self : AppModel, s : Shortcut) -> Bool {
   let guest = self.more.guest_session.get()
   match s {
@@ -1648,6 +1673,7 @@ pub fn AppModel::shortcut_on(self : AppModel, s : Shortcut) -> Bool {
     // (the history moves with the route: read with it, so the menu follows)
     Shortcut::HistoryBack => self.can_back()
     Shortcut::HistoryForward => self.can_forward()
+    Shortcut::TogglePageSidebar => self.home_spaces_enabled() && (match self.page_side.get() { Some(side) => !side.crowded; None => false })
     _ => true
   }
 }
@@ -1820,6 +1846,7 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
     Shortcut::NewTask => self.dispatch(AppAction::OpenNewTask)
     Shortcut::HistoryBack => self.dispatch(AppAction::Back)
     Shortcut::HistoryForward => self.dispatch(AppAction::Forward)
+    Shortcut::TogglePageSidebar => self.dispatch(AppAction::TogglePageSidebar)
     Shortcut::ToggleRightSidebar => self.dispatch(AppAction::ToggleRightSidebar)
     // (on Home focuses embedded Router Chat; on other routes opens or closes floating Router: useAppShortcutListener)
     Shortcut::ToggleCommaChat => self.dispatch(AppAction::Surface(SurfaceAct::RouterToggle))
@@ -2087,6 +2114,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         SettingsAction::Do(SettingsCmd::SetPref(k, _)) if k == home_greet_collapsed_pref || k == home_desk_collapsed_pref || k == "homeGreetWidth" => {
           self.refold()
         }
+        SettingsAction::Loaded(_) => {
+          self.refold()
+        }
         _ => ()
       }
       fx
@@ -2181,6 +2211,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       let after = resize_step(before, ResizeEvent::Tick(at))
       if after != before {
         self.resize.set(after)
+      }
+      none
+    }
+    AppAction::TogglePageSidebar => {
+      if signals::untracked(fn() { self.shortcut_on(Shortcut::TogglePageSidebar) }) {
+        self.page_side_asked.set(self.page_side_asked.untracked() + 1)
       }
       none
     }
@@ -3164,7 +3200,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::ResizeSidebar(want) => {
       let (w, _) = signals::untracked(fn() { self.window.get() })
       let r = signals::untracked(fn() { self.route.get() })
-      self.sidebar_width.set(sidebar_width_for(want, w, r.content_min_width()))
+      let min_w = if signals::untracked(fn() { self.home_spaces_enabled() }) { r.content_min_width() } else { r.legacy_content_min_width() }
+      self.sidebar_width.set(sidebar_width_for(want, w, min_w))
       self.refold()
       none
     }
@@ -3761,7 +3798,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::NewTaskModelEffort(_, _) | AppAction::NewTaskStillfailModel(_, _) | AppAction::NewTaskModelsLoaded(_) | AppAction::NewTaskModelsLoading(_) | AppAction::NewTaskRestore(_, _) | AppAction::NewTaskStillfailRunsRestore(_) | AppAction::NewTaskRetry(_) | AppAction::NewTaskEdit(_) =>
     self.new_task_act(a)
     AppAction::Surface(sa) => self.surface(sa)
-    AppAction::SuggestionsLoaded(_, _, _) | AppAction::AcceptSuggestion(_, _) | AppAction::ChooseSuggestion(_, _) |
+    AppAction::SuggestionsLoaded(_, _, _) | AppAction::AcceptSuggestion(_, _) | AppAction::ChooseSuggestion(_, _) | AppAction::ChooseSuggestionDirect(_, _, _) |
     AppAction::SetReplyTarget(_) | AppAction::OpenCardThread(_, _, _) | AppAction::ReplyThreadTouched(_) | AppAction::ClearReplyTarget | AppAction::ReplyThreadLayer(_, _) | AppAction::RecommendationsLoaded(_) |
     AppAction::UpcomingMeetingsLoaded(_) |
     AppAction::PersonalMeetingBotsLoaded(_) | AppAction::PersonalMeetingFailedLoaded(_, _, _) |

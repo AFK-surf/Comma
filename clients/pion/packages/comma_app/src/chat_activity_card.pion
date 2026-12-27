@@ -273,6 +273,7 @@ pub fn activity_focus_card(layer : comma_ui::Layer, anchor : view::View, m : com
       open.set(false)
       open_task_in(Some(m), id)
     }
+    let press = tray_then_main1(anchor, press)
     // (`.comma-chat-activity-card-body`: `padding: xs`, the hover card's own `p-sm` given up for it)
     let _ = card.padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
     // (Tasks come or go: the card eases to its new height over spatial-move on surface-smooth-out)

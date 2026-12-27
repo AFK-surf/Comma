@@ -57,7 +57,8 @@ test "window bar: full screen gives up the traffic lights' slot; back and forwar
   t.set_window_inset(false)
   t.run_shown(200.0)
   let x1 = rect_of(t, view::Role::Button, back).0
-  debug_assert(x0 - x1 >= tw(16.0) - 0.5, "full screen: back moves left by the 64 slot and the inset's change: \{x0} -> \{x1}")
+  // (the 64 slot and its gap gone, `pl-sm` become `pl-[10px]`)
+  debug_assert((x0 - x1 - (tw(16.0) + comma_tokens::space_md + comma_tokens::space_sm - 10.0)).abs() < 0.5, "full screen: back moves left by the lights' slot: \{x0} -> \{x1}")
   t.ctx().set_full_screen(false)
   t.set_window_inset(true)
   t.run_shown(200.0)

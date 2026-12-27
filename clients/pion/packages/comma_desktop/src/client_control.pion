@@ -127,7 +127,7 @@ fn cc_global_patch_schema() -> json::Json {
 }
 
 fn cc_client_patch_schema() -> json::Json {
-  let ids = ["go-settings", "go-comma-assistant", "go-search", "go-inbox", "go-drive", "go-tasks", "go-plugins", "new-task", "history-back", "history-forward", "toggle-right-sidebar", "toggle-comma-chat"]
+  let ids = ["go-settings", "go-comma-assistant", "go-search", "go-inbox", "go-drive", "go-tasks", "go-plugins", "new-task", "history-back", "history-forward", "toggle-page-sidebar", "toggle-right-sidebar", "toggle-comma-chat"]
   let overrides : Array[(String, json::Json)] = []
   for id in ids { overrides.push((id, cs_app_binding())) }
   let fam = json::Json::obj([("type", json::Json::str("string")), ("minLength", json::Json::int(1L)), ("maxLength", json::Json::int(256L))])

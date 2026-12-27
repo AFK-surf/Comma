@@ -33,6 +33,7 @@ pub let catalog_max_width : Double = 700.0
 pub fn catalog_column(parent : view::View, gap : Double, label : String, body : (view::View) -> Unit) -> Unit {
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+    reaches_edge(page)
     let _ = comma_ui::scroll_area_node(page, fn(s : view::View) {
       let _ = s.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
       let _ = s.box(fn(col : view::View) -> Unit {
@@ -614,8 +615,11 @@ fn skills_catalog(parent : view::View, m : comma_app_state::AppModel, tab : sign
     comma_ui::cause(fn() { skill_open.set(Some(id)) })
   }
   let keys = fn() { skill_keys(m, family) }
-  let _ = parent.box(fn(page : view::View) -> Unit {
-    let _ = page.fill().clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=msg("plugins_title")))))
+  let _ = parent.box(fn(under : view::View) -> Unit {
+  let _ = under.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+  reaches_edge(under)
+  let _ = under.box(fn(page : view::View) -> Unit {
+    let _ = page.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=msg("plugins_title")))))
     let scroll = view::Scroll::list()
     // (ScrollArea `edgeEffect="mask"`: its edges fade as there is more past them)
     let _ = page.fades(view::Live::By(fn() {
@@ -641,6 +645,7 @@ fn skills_catalog(parent : view::View, m : comma_app_state::AppModel, tab : sign
       // (`pb-3xl`)
       let _ = f.height(view::Live::Is(Some(comma_tokens::space_3xl)))
     })
+  })
   })
 }
 

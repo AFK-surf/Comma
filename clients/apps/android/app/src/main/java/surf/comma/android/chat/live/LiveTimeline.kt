@@ -58,6 +58,9 @@ object LiveRowKinds {
     /** A Mini App Version's launch card, after the message that names it. The payload is the card's JSON. */
     const val MINI_APP = "mini.app"
 
+    /** Dedicated building placeholder under a Router Chat Task card while a Comma App's first version is building. */
+    const val MINI_APP_BUILDING = "mini.app.building"
+
     /**
      * Under a Router Chat root whose replies fold out of the main chat: the thread's bar, which opens the thread. The
      * payload is a [ThreadBarPayload].
@@ -612,13 +615,48 @@ private class RowBuilder(
                     LiveRowKinds.TaskRef(ref.conversationId, ref.title, ref.status, unavailable = false)))
             }
         } else {
+            val existingMiniAppIds = HashSet<String>()
+            for (part in message.parts) {
+                if (part is MessagePart.MiniApp) existingMiniAppIds.add(part.app.appId)
+            }
             message.refs.forEachIndexed { index, ref ->
                 add("$key#r$index", role, "", createdAt, LiveRowKinds.TASK_REF, LiveRowKinds.encode(
                     LiveRowKinds.TaskRef(ref.conversationId, ref.title, ref.status, unavailable = false)))
+                taskMiniAppRow("$key#rm$index", ref.conversationId, role, createdAt, existingMiniAppIds)
             }
             extraInlineCards.forEachIndexed { index, task ->
                 add("$key#ri$index", role, "", createdAt, LiveRowKinds.TASK_REF, LiveRowKinds.encode(task))
+                task.conversationId?.let { taskMiniAppRow("$key#rim$index", it, role, createdAt, existingMiniAppIds) }
             }
+        }
+    }
+
+    private fun taskMiniAppRow(
+        rowKey: String,
+        conversationId: String,
+        role: ChatRole,
+        createdAt: Long,
+        existingMiniAppIds: MutableSet<String>,
+    ) {
+        val summary = tasks.summary(conversationId) ?: return
+        val miniApp = summary.miniApp ?: return
+        if (!existingMiniAppIds.add(miniApp.appId)) return
+        if (miniApp.latestVersion > 0) {
+            val card = surf.comma.android.miniapps.MiniAppCardValue(
+                appId = miniApp.appId,
+                version = miniApp.latestVersion,
+                name = miniApp.name,
+                summary = "",
+                conversationId = conversationId,
+            )
+            add(rowKey, role, card.name, createdAt, LiveRowKinds.MINI_APP, card.json().toString())
+        } else if (summary.bucket == surf.comma.android.tasks.TaskStatusBucket.IN_PROGRESS) {
+            val payload = JSONObject()
+                .put("appId", miniApp.appId)
+                .put("name", miniApp.name)
+                .put("status", summary.progress.orEmpty())
+                .toString()
+            add(rowKey, role, miniApp.name, createdAt, LiveRowKinds.MINI_APP_BUILDING, payload)
         }
     }
 

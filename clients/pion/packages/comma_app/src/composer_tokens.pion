@@ -121,6 +121,19 @@ pub fn project_tokens(wire : String) -> (String, Array[ComposerToken]) {
   let mut byte_pos = 0
   let mut shown = 0
   while i < n {
+    if u_at(wire, i) == 0x2F && (i == 0 || is_space(u_at(wire, i - 1))) {
+      match tool_slash_at(wire, i) {
+        Some((label, wire_tok, end)) => {
+          b.write_string(label)
+          toks.push(ComposerToken::{ from: shown, to: shown + u_len(label), label, wire: wire_tok, detail: "" })
+          shown += u_len(label)
+          i = end
+          byte_pos += wire_tok.length()
+          continue
+        }
+        None => ()
+      }
+    }
     if u_at(wire, i) == 0x5B {
       match comma_protocol::parse_slack_mention_at(wire, byte_pos) {
         Some(sm) => {
@@ -158,6 +171,33 @@ pub fn project_tokens(wire : String) -> (String, Array[ComposerToken]) {
     byte_pos += ch.length()
   }
   (b.to_string(), toks)
+}
+
+// (a built-in `/` tool command starting at `i`, followed by whitespace or end-of-string: its pill label, wire form,
+// and end index in UTF-16 units)
+fn tool_slash_at(s : String, i : Int) -> Option[(String, String, Int)] {
+  let n = u_len(s)
+  let mut j = i + 1
+  while j < n {
+    let c = u_at(s, j)
+    let ok = (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || (c >= 0x30 && c <= 0x39) || ((c == 0x5F || c == 0x2D) && j > i + 1)
+    if !ok {
+      break
+    }
+    j += 1
+  }
+  if j <= i + 1 || (j < n && !is_space(u_at(s, j))) {
+    return None
+  }
+  let wire = u_slice(s, i, j)
+  let label = match lower_ascii(wire) {
+    "/computer-use" => "Computer use"
+    "/browser-use" => "Browser use"
+    "/new-task" => "New task"
+    "/mini-app-builder" => "New app"
+    _ => return None
+  }
+  Some((label, wire, j))
 }
 
 // (a `[label](comma:<kind>/…)` link starting at `i`: its label and where it ends; labels hold no brackets, as
@@ -365,6 +405,8 @@ pub fn token_glyph(wire : String) -> String {
     "WindowCursorIcon"
   } else if wire == "/browser-use" {
     "WindowAppIcon"
+  } else if wire == "/mini-app-builder" {
+    "SquareGridCircleIcon"
   } else {
     "CubeIcon"
   }

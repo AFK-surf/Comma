@@ -490,7 +490,7 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
 
       await waitFor(() => {
         expect(transcodeImage).toHaveBeenCalledTimes(1);
-        expect(uploadGroupFileStream).toHaveBeenCalledTimes(1);
+        expect(uploadGroupFileStream).toHaveBeenCalledTimes(2);
         expect(saved.doc?.nodes).toHaveLength(3);
       });
       expect(saved.doc?.nodes.map((n) => n.kind)).toEqual(["image", "image", "video"]);
@@ -1625,5 +1625,134 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
     expect(added.video?.poster_path).toBe(
       "/uploads/bbbbbbbbbbbbbbbbbbbbbb-promo-poster.png"
     );
+  });
+
+  it("P1-5: External Guest video editor keeps play/scrub/mute preview, hides trim/speed/split writes, and downloads original video without export error", async () => {
+    const board = createEmptyBoard({
+      id: "wb_guest_vid",
+      title: "Guest Video",
+      conversationId: "cnv_guest_vid",
+      nowMs: BASE_TS,
+    });
+    board.nodes.push({
+      id: "n_guest_vid",
+      kind: "video",
+      title: "Demo Clip",
+      x: 0,
+      y: 0,
+      w: 480,
+      h: 270,
+      natural_w: 1280,
+      natural_h: 720,
+      z_index: 1,
+      locked: false,
+      asset: {
+        file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-demo.mp4",
+        mime_type: "video/mp4",
+      },
+      crop: { ...FULL_CROP },
+      video: {
+        duration_ms: 12_000,
+        trim_start_ms: 1_000,
+        trim_end_ms: 8_000,
+        playback_rate: 1.5,
+        muted: false,
+        loop: true,
+      },
+      lineage: {
+        parent_node_id: null,
+        source_task_id: null,
+        action: null,
+        prompt: null,
+      },
+      pending_task: null,
+      updated_at_ms: BASE_TS,
+    });
+
+    const fetchGroupFileBlob = vi.fn(
+      async () => new Blob([new Uint8Array([1, 2, 3])], { type: "video/mp4" })
+    );
+    const putWhiteboard = vi.fn(async (_g, b) => ({
+      kind: "ok" as const,
+      board: b,
+      revision: "rev_2",
+    }));
+    const wbClient: WhiteboardClient = {
+      isGuest: true,
+      getWhiteboard: vi.fn(async () => ({
+        kind: "ok" as const,
+        board,
+        revision: "rev_1",
+      })),
+      putWhiteboard,
+      pinMessageAttachment: vi.fn(),
+      uploadGroupFile: vi.fn(),
+      fetchGroupFileBlob,
+      runImageOp: vi.fn(),
+    };
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:guest-download");
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      render(
+        <CommaI18nProvider locale="zh-CN">
+          <CommaAuthContext.Provider value={createFakeAuth()}>
+            <DraftSelectionsProvider>
+              <WhiteboardPanel
+                workspaceId="ws_1"
+                groupId="grp_1"
+                conversationId="cnv_guest_vid"
+                boardId="wb_guest_vid"
+                isGuest
+                hideAiActions
+                whiteboardClient={wbClient}
+              />
+            </DraftSelectionsProvider>
+          </CommaAuthContext.Provider>
+        </CommaI18nProvider>
+      );
+
+      const user = userEvent.setup();
+      await screen.findByTestId("whiteboard-item-count");
+      await user.click(screen.getByRole("button", { name: "下一项" }));
+      await screen.findByTestId("whiteboard-video-toolbar");
+
+      // Send to Chat is hidden for guests
+      expect(screen.queryByTestId("whiteboard-action-send-to-chat")).toBeNull();
+
+      // Clicking Download on an already-trimmed/speed-edited video downloads the original
+      // source directly instead of failing with video-export error
+      await user.click(screen.getByTestId("whiteboard-action-download"));
+      await waitFor(() =>
+        expect(fetchGroupFileBlob).toHaveBeenCalledWith(
+          "grp_1",
+          "/uploads/aaaaaaaaaaaaaaaaaaaaaa-demo.mp4"
+        )
+      );
+
+      // Open Video Editor Bar: play/scrub/mute/loop remain; split/reset-trim/speed/trim-handles are hidden
+      await user.click(screen.getByTestId("whiteboard-video-editor-toggle"));
+      await screen.findByTestId("whiteboard-video-editor");
+      expect(screen.getByTestId("whiteboard-video-play-toggle")).toBeInTheDocument();
+      expect(screen.getByTestId("whiteboard-trim-track")).toBeInTheDocument();
+      expect(screen.getByTestId("whiteboard-video-mute-toggle")).toBeInTheDocument();
+      expect(screen.getByTestId("whiteboard-video-loop-toggle")).toBeInTheDocument();
+
+      expect(screen.queryByTestId("whiteboard-video-split")).toBeNull();
+      expect(screen.queryByTestId("whiteboard-video-reset-trim")).toBeNull();
+      expect(screen.queryByTestId("whiteboard-video-speed")).toBeNull();
+      expect(screen.queryByTestId("whiteboard-trim-handle-start")).toBeNull();
+      expect(screen.queryByTestId("whiteboard-trim-handle-end")).toBeNull();
+
+      // Hotkey 's' must not split the video for a guest
+      fireEvent.keyDown(window, { key: "s" });
+      expect(putWhiteboard).not.toHaveBeenCalled();
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
   });
 });

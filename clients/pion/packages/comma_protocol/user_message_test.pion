@@ -61,6 +61,22 @@ test "format_user_mentions and split_user_task_mentions" {
   debug_assert(segs[1] == UserTextSegment::TaskRef("Fix bug", "cnv_42"), "task mention")
 }
 
+test "P-734: long Unicode labels, malformed targets and adjacent station links retain their exact boundaries" {
+  let title = StringBuilder::new()
+  for _ in 0..<48 { title.write_string("检查") }
+  let name = title.to_string()
+  let middle = "，请看 [broken](comma:task/bad/path) 和 [no\nid](comma:task/z) "
+  let raw = "先读 [" + name + "](comma:task/a.b-1)" + middle + "[本机](comma:task/station:st1:th1)[再读](comma:task/b_2)。"
+  debug_assert(split_user_task_mentions(raw) == [
+    UserTextSegment::Plain("先读 "),
+    UserTextSegment::TaskRef(name, "a.b-1"),
+    UserTextSegment::Plain(middle),
+    UserTextSegment::TaskRef("本机", "station:st1:th1"),
+    UserTextSegment::TaskRef("再读", "b_2"),
+    UserTextSegment::Plain("。"),
+  ], "no truncation, phantom targets or lost Unicode")
+}
+
 test "strip_comma_protocol_markers and hidden system/context messages" {
   let stripped = strip_comma_protocol_markers("Visible reply\n\n```comma:internal\nsecret\n```\n[[comma-protocol]]\ntrailing")
   debug_assert(stripped == "Visible reply", "markers stripped: \{stripped}")

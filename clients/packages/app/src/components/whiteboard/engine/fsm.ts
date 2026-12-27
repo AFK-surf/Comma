@@ -21,8 +21,10 @@ import {
 } from "./camera";
 import { HlcClock, recordTombstones } from "./collab";
 import {
+  canReorderNodes as canReorderNodesInList,
   cloneBoard,
   cloneNode,
+  computeReorderedNodeOrder,
   copyNodeField,
   createWhiteboardId,
   MERGEABLE_NODE_FIELDS,
@@ -39,6 +41,7 @@ import {
   type WhiteboardCrop,
   type WhiteboardDocument,
   type WhiteboardNode,
+  type WhiteboardReorderMode,
   type WorldRect,
 } from "./schema";
 import {
@@ -162,6 +165,8 @@ export class WhiteboardEngine {
   /** A background drawn but not saved (a color picker being dragged). */
   private backgroundPreview: WhiteboardBackground | null = null;
   private hoveredId: string | null = null;
+  private hoveredResizeHandle: { nodeId: string; handle: ResizeHandle } | null = null;
+  private hoveredCropHandle: CropHandle | null = null;
   private modifiers: ModifierState = {
     altKey: false,
     shiftKey: false,
@@ -247,6 +252,12 @@ export class WhiteboardEngine {
     return nodes.filter((n) => this.selectedIds.has(n.id));
   }
 
+  /** Hit-tests the topmost live node under `(screenX, screenY)` via the spatial grid. */
+  hitTestNodeAtScreen(screenX: number, screenY: number): WhiteboardNode | null {
+    const world = screenToWorld(this.camera, screenX, screenY);
+    return this.grid.hitTest(world.x, world.y);
+  }
+
   /**
    * Returns the active nodes being manipulated for selection chrome:
    * during Alt+Drag cloning returns the live clone previews, otherwise selected nodes.
@@ -316,10 +327,77 @@ export class WhiteboardEngine {
     return this.hoveredId;
   }
 
+  getHoveredResizeHandle(): Readonly<{ nodeId: string; handle: ResizeHandle }> | null {
+    return this.hoveredResizeHandle;
+  }
+
+  getActiveResizeHandle(): Readonly<{ nodeId: string; handle: ResizeHandle }> | null {
+    if (!this.resizeSession) return null;
+    return { nodeId: this.resizeSession.nodeId, handle: this.resizeSession.handle };
+  }
+
+  getHoveredCropHandle(): CropHandle | null {
+    return this.hoveredCropHandle;
+  }
+
+  /**
+   * Computes the Figma-aligned CSS cursor for the current pointer screen
+   * position without triggering any React state update.
+   */
+  getCursorAt(screenX: number, screenY: number, readOnly = false): string {
+    if (this.mode === "pan") return "grabbing";
+    if (this.isCloningDrag()) return "copy";
+    if (this.modifiers.spaceKey) return "grab";
+    if (!readOnly) {
+      if (this.mode === "crop" && this.cropSession) {
+        const handle =
+          this.cropSession.activeHandle ?? this.hitTestCropHandle(screenX, screenY);
+        switch (handle) {
+          case "nw":
+          case "se":
+            return "nwse-resize";
+          case "ne":
+          case "sw":
+            return "nesw-resize";
+          case "n":
+          case "s":
+            return "ns-resize";
+          case "e":
+          case "w":
+            return "ew-resize";
+          case "move":
+            return "move";
+          default:
+            return "default";
+        }
+      }
+      if (this.mode === "resize" && this.resizeSession) {
+        return this.resizeSession.handle === "nw" || this.resizeSession.handle === "se"
+          ? "nwse-resize"
+          : "nesw-resize";
+      }
+      if (this.mode === "idle") {
+        const hit = this.hitTestResizeHandle(screenX, screenY);
+        if (hit) {
+          return hit.handle === "nw" || hit.handle === "se"
+            ? "nwse-resize"
+            : "nesw-resize";
+        }
+      }
+    }
+    return "default";
+  }
+
   /** The pointer left the canvas: nothing is hovered any more. */
   clearHover(): void {
-    if (this.hoveredId === null) return;
+    const hadHover =
+      this.hoveredId !== null ||
+      this.hoveredResizeHandle !== null ||
+      this.hoveredCropHandle !== null;
+    if (!hadHover) return;
     this.hoveredId = null;
+    this.hoveredResizeHandle = null;
+    this.hoveredCropHandle = null;
     this.recomputeAltDistances();
     this.hooks.onRenderNeeded?.();
   }
@@ -911,6 +989,7 @@ export class WhiteboardEngine {
       altKey?: boolean;
       metaOrCtrlKey?: boolean;
       nowMs?: number;
+      readOnly?: boolean;
     } = {}
   ): void {
     if (!Number.isFinite(screenX) || !Number.isFinite(screenY)) return;
@@ -960,13 +1039,33 @@ export class WhiteboardEngine {
       return;
     }
 
-    if (this.mode === "crop" && this.cropSession?.activeHandle) {
-      this.updateCropDrag(world);
-      this.hooks.onRenderNeeded?.();
+    if (this.mode === "crop" && this.cropSession) {
+      if (this.cropSession.activeHandle) {
+        this.updateCropDrag(world);
+        this.hooks.onRenderNeeded?.();
+        return;
+      }
+      const nextCropHandle = options.readOnly
+        ? null
+        : this.hitTestCropHandle(screenX, screenY);
+      if (nextCropHandle !== this.hoveredCropHandle) {
+        this.hoveredCropHandle = nextCropHandle;
+        this.hooks.onRenderNeeded?.();
+      }
       return;
     }
 
-    // Idle hover + Alt distance measurement
+    // Idle hover + handle hover + Alt distance measurement (canvas-only redraw, zero React re-render)
+    const nextResizeHandle = options.readOnly
+      ? null
+      : this.hitTestResizeHandle(screenX, screenY);
+    const resizeHandleChanged =
+      nextResizeHandle?.nodeId !== this.hoveredResizeHandle?.nodeId ||
+      nextResizeHandle?.handle !== this.hoveredResizeHandle?.handle;
+    const cropHandleChanged = this.hoveredCropHandle !== null;
+    this.hoveredResizeHandle = nextResizeHandle;
+    this.hoveredCropHandle = null;
+
     const hit = this.grid.hitTest(world.x, world.y);
     const nextHover = hit ? hit.id : null;
     if (nextHover !== this.hoveredId) {
@@ -975,6 +1074,8 @@ export class WhiteboardEngine {
       this.hooks.onRenderNeeded?.();
     } else if (this.modifiers.altKey) {
       this.recomputeAltDistances();
+      this.hooks.onRenderNeeded?.();
+    } else if (resizeHandleChanged || cropHandleChanged) {
       this.hooks.onRenderNeeded?.();
     }
   }
@@ -1152,6 +1253,8 @@ export class WhiteboardEngine {
     }
 
     this.mode = "idle";
+    this.hoveredResizeHandle = null;
+    this.hoveredCropHandle = null;
     this.activeGuides = [];
     this.activeEqualSpacing = [];
     this.hooks.onRenderNeeded?.();
@@ -1165,6 +1268,7 @@ export class WhiteboardEngine {
   selectNodes(ids: readonly string[]): void {
     const valid = new Set(this.doc.nodes.map((n) => n.id));
     this.selectedIds = new Set(ids.filter((id) => valid.has(id)));
+    this.hoveredResizeHandle = null;
     this.recomputeAltDistances();
     this.hooks.onRenderNeeded?.();
     this.hooks.onUiStateChanged?.();
@@ -1172,6 +1276,7 @@ export class WhiteboardEngine {
 
   selectAll(): void {
     this.selectedIds = new Set(this.doc.nodes.map((n) => n.id));
+    this.hoveredResizeHandle = null;
     this.hooks.onRenderNeeded?.();
     this.hooks.onUiStateChanged?.();
   }
@@ -1179,6 +1284,7 @@ export class WhiteboardEngine {
   clearSelection(): void {
     if (this.selectedIds.size === 0) return;
     this.selectedIds.clear();
+    this.hoveredResizeHandle = null;
     this.activeAltDistances = [];
     this.hooks.onRenderNeeded?.();
     this.hooks.onUiStateChanged?.();
@@ -1198,6 +1304,75 @@ export class WhiteboardEngine {
       afterSelection,
       nowMs
     );
+  }
+
+  /** Atomically appends multiple nodes in a single undo entry and single persist commit. */
+  addNodes(nodes: readonly WhiteboardNode[], nowMs: number, select = true): void {
+    if (nodes.length === 0) return;
+    const beforeNodes = this.doc.nodes.map(cloneNode);
+    const beforeSelection = [...this.selectedIds];
+    const nextNodes = nodes.map(cloneNode);
+    const afterNodes = [...beforeNodes, ...nextNodes];
+    const afterSelection = select ? nextNodes.map((n) => n.id) : beforeSelection;
+    this.commitNodesMutation(
+      "add-nodes",
+      beforeNodes,
+      afterNodes,
+      beforeSelection,
+      afterSelection,
+      nowMs
+    );
+  }
+
+  /** Returns true when `ids` can move in the requested z-order direction. */
+  canReorderNodes(ids: readonly string[], mode: WhiteboardReorderMode): boolean {
+    return canReorderNodesInList(this.doc.nodes, ids, mode);
+  }
+
+  /**
+   * Reorders `ids` in z-order (`front` | `forward` | `backward` | `back`) with
+   * field-level HLC and delta undo. No-ops cleanly when order is unchanged.
+   */
+  reorderNodes(
+    ids: readonly string[],
+    mode: WhiteboardReorderMode,
+    nowMs: number
+  ): boolean {
+    const reordered = computeReorderedNodeOrder(this.doc.nodes, ids, mode);
+    if (!reordered) return false;
+
+    const newZById = new Map<string, number>();
+    for (let i = 0; i < reordered.length; i += 1) {
+      newZById.set(reordered[i]!.id, i);
+    }
+
+    const beforeNodes = this.doc.nodes.map(cloneNode);
+    let anyZChanged = false;
+    const afterNodes = beforeNodes.map((node) => {
+      const nextZ = newZById.get(node.id);
+      if (nextZ === undefined || nextZ === node.z_index) {
+        return cloneNode(node);
+      }
+      anyZChanged = true;
+      return {
+        ...cloneNode(node),
+        z_index: nextZ,
+        updated_at_ms: nowMs,
+      };
+    });
+
+    if (!anyZChanged) return false;
+
+    const selection = [...this.selectedIds];
+    this.commitNodesMutation(
+      "reorder-nodes",
+      beforeNodes,
+      afterNodes,
+      selection,
+      selection,
+      nowMs
+    );
+    return true;
   }
 
   updateNode(

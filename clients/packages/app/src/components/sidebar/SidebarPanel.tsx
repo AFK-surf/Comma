@@ -1,5 +1,8 @@
 import { useCommaMessages } from "@comma/i18n/react";
+import { cx } from "@comma/ui/components/utils";
 import type { CSSProperties, ReactNode } from "react";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
+import { SpaceChrome } from "../shell/SpaceChrome";
 import { commaSidebarRailWidth } from "../shellGeometry";
 
 /**
@@ -7,6 +10,7 @@ import { commaSidebarRailWidth } from "../shellGeometry";
  */
 export function CommaSidebarPanel({ children }: { children: ReactNode }) {
   const messages = useCommaMessages();
+  const homeSpaces = useHomeSpacesEnabled();
   const sidebarStyle = {
     "--comma-sidebar-rail-width": `${commaSidebarRailWidth}px`,
   } as CSSProperties;
@@ -19,10 +23,17 @@ export function CommaSidebarPanel({ children }: { children: ReactNode }) {
     >
       <aside
         aria-label={messages.shell_app_sidebar()}
-        className="comma-sidebar flex h-full min-h-0 min-w-0 flex-col bg-window"
+        className={cx(
+          "comma-sidebar flex h-full min-h-0 min-w-0 flex-col",
+          !homeSpaces && "bg-window"
+        )}
         data-testid="comma-sidebar"
       >
-        {children}
+        {homeSpaces ? (
+          <SpaceChrome className="flex min-h-0 flex-1 flex-col">{children}</SpaceChrome>
+        ) : (
+          children
+        )}
       </aside>
     </div>
   );

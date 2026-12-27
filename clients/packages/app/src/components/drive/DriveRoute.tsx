@@ -5,17 +5,10 @@ import { AiInputDropOverlay } from "@comma/ui/components/ai-input";
 import { ContentHeader } from "@comma/ui/components/content-header";
 import { toast } from "@comma/ui/components/toast";
 import { useNavigate, useSearch } from "@tanstack/react-router";
-import {
-  useCallback,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-} from "react";
+import { cx } from "@comma/ui/components/utils";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { revealLabel } from "../../runtime-files/fileDownloads";
-import { RailResizeHandle, useRailWidth } from "../railResize";
-import { commaDriveSpaceRailWidth } from "../shellGeometry";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
 import { useCall } from "@comma/core-client";
 import {
   driveSidebarHost,
@@ -32,8 +25,14 @@ import {
 import { resolveWorkspaceChat } from "../chat/useWorkspaceChat";
 import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import type { DriveFileMenuAction } from "./DriveFileMenu";
-import { driveFileWritable, driveSpacesRoot } from "./driveStore";
+import {
+  driveFileWritable,
+  driveSpacesRoot,
+  type DriveVersionPolicy,
+} from "./driveStore";
+import { DriveBreadcrumb } from "./DriveBreadcrumb";
 import { DriveFileList } from "./DriveFileList";
+import { DriveRailLayout, DriveSplitLayout } from "./DriveLayout";
 import { DriveSelectionBar } from "./DriveSelectionBar";
 import { DriveDeleteDialog } from "./DriveDeleteDialog";
 import { DriveFolderNameDialog } from "./DriveFolderNameDialog";
@@ -45,7 +44,8 @@ import {
 import { DriveSyncFoldersDialog } from "./DriveSyncFoldersDialog";
 import { DriveSyncHistoryDialog } from "./DriveSyncHistoryDialog";
 import { DriveStopSharingDialog } from "./DriveStopSharingDialog";
-import { DriveToolbar } from "./DriveToolbar";
+import { DriveSyncPanel } from "./DriveSyncPanel";
+import { DriveFileActions, DriveFilterMenu, DriveToolbar } from "./DriveToolbar";
 import { DriveTransferPanel } from "./DriveTransferPanel";
 import {
   getDriveStore,
@@ -90,12 +90,7 @@ export function DriveRoute() {
   const nodeReady = node && snapshot.node.status === "ready";
   const revealSearch = useSearch({ strict: false });
   const routeRef = useRef<HTMLElement>(null);
-  // The reader may widen the space rail up to half the window; its divider resets it.
-  const spaceRailRef = useRef<HTMLDivElement | null>(null);
-  const { width: spaceRailWidth, setWidth: setSpaceRailWidth } = useRailWidth(
-    "comma.driveSpaceRailWidth",
-    commaDriveSpaceRailWidth
-  );
+  const homeSpaces = useHomeSpacesEnabled();
   const call = useCall();
   const routerFloating = useOptionalRouterChatFloatingActions();
   const transferDeps = useMemo(
@@ -703,24 +698,6 @@ export function DriveRoute() {
 
   const selectedFiles = spaceFiles.filter((file) => selectedFileIds.has(file.id));
   const hasSelection = selectedFiles.length > 0;
-  const [spaceRailCollapsed, setSpaceRailCollapsed] = useState(false);
-  useLayoutEffect(() => {
-    if (!hasSelection) return;
-    const route = routeRef.current;
-    const bar = route?.querySelector<HTMLElement>('[data-slot="selection-bar"]');
-    if (!route || !bar) return;
-    const measure = () => {
-      // Compare against the pane WITH the rail, even while it is hidden. Using
-      // the expanded pane here would toggle the rail on every resize delivery.
-      setSpaceRailCollapsed(bar.offsetWidth > route.clientWidth - spaceRailWidth);
-    };
-    measure();
-    // Two fixed elements per mounted Drive route; no per-file observation.
-    const observer = new ResizeObserver(measure);
-    observer.observe(route);
-    observer.observe(bar);
-    return () => observer.disconnect();
-  }, [hasSelection, spaceRailWidth]);
 
   const onToggleFiles = useCallback(
     (files: readonly DriveFile[], selected: boolean) => {
@@ -816,157 +793,185 @@ export function DriveRoute() {
     },
     { id: "drive-download", enabled: selectedFiles.length > 0, run: downloadSelected },
   ]);
+  const spaceName = selectedSpace?.name ?? "";
+  const filterActions = {
+    devices: snapshot.devices,
+    onSelectDevice: (deviceId: string) =>
+      void call("drive.setView", { originDeviceId: deviceId }).catch(() => undefined),
+    onSelectVersionPolicy: (policy: DriveVersionPolicy) =>
+      void call("drive.setView", { versionPolicy: policy }).catch(() => undefined),
+    originDeviceId: snapshot.originDeviceId,
+    versionPolicy: snapshot.versionPolicy,
+  };
+  const fileActions = {
+    onToggleTransfers: () =>
+      transfersOpen ? setTransfersOpen(false) : openTransfers(),
+    onUploadFiles: openFilePicker,
+    onUploadFolder: () => folderInputRef.current?.click(),
+    transferToggleRef,
+    writable: selectedSpaceWritable,
+  };
+  const spaceRail = (
+    <DriveSpaceRail
+      canAddFolder={nodeActive}
+      canUploadFolder={selectedSpaceWritable}
+      onMenuAction={onSpaceMenuAction}
+      onRailAction={onRailAction}
+      onSelect={(spaceId) => {
+        store.selectSpace(spaceId);
+        setFolderPath([]);
+      }}
+      onSyncedChange={onSpaceSyncedChange}
+      selectedSpaceId={snapshot.selectedSpaceId}
+      spaces={snapshot.spaces}
+    />
+  );
+  const filePane = (
+    <div
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+      data-drop-active={dropZone.active ? "true" : undefined}
+      data-testid="drive-file-pane"
+      {...dropZone.handlers}
+    >
+      <DriveFileList
+        files={spaceFiles}
+        revealFileId={revealFileId}
+        folderPath={folderPath}
+        onDownload={runDownload}
+        onNavigate={setFolderPath}
+        onMenuAction={onFileMenuAction}
+        onOpen={openPreview}
+        onSelectionMenuAction={(action) => {
+          if (action === "ask-comma-agent") void askCommaAgent(selectedFiles);
+          else if (action === "download-all") downloadSelected();
+          else if (action === "keep-offline") keepOfflineSelected();
+          else deleteSelected();
+        }}
+        onToggleFiles={onToggleFiles}
+        onToggleSelected={onToggleSelected}
+        onNeedThumbnail={(file) =>
+          void ensureDriveFileThumbnail(store, call, file).catch(() => {})
+        }
+        onRetryNode={() =>
+          void call("drive.restart", {}).catch((error: unknown) =>
+            nodeRejected(messages.drive_node_error_title(), error)
+          )
+        }
+        onUploadFiles={openFilePicker}
+        node={snapshot.node}
+        selectedFileIds={selectedFileIds}
+        selecting={selectedFiles.length > 0}
+        pinnable={nodeActive && selectedSpace?.remote !== true}
+        selectionKeptOffline={selectionKeptOffline}
+        spaceName={homeSpaces ? undefined : spaceName}
+        truncated={selectedSpace?.truncated === true}
+        writable={selectedSpaceWritable}
+      />
+      {selectedFiles.length > 0 ? (
+        <DriveSelectionBar
+          count={selectedFiles.length}
+          onAskCommaAgent={() => void askCommaAgent(selectedFiles)}
+          onClear={clearSelection}
+          onDelete={deleteSelected}
+          onDownloadAll={downloadSelected}
+          writable={selectedSpaceWritable}
+        />
+      ) : null}
+      {/* The same overlay the composer shows: one drop target across
+          the app, this one naming the folder the files will land in. */}
+      <AiInputDropOverlay
+        active={dropZone.active}
+        subtitle={messages.drive_drop_hint({ name: dropTargetName })}
+        title={messages.drive_drop_title()}
+      />
+    </div>
+  );
   return (
     <section
       aria-label={messages.drive_region()}
-      className="relative flex h-full min-h-0 w-full min-w-0 flex-1 bg-main-panel-bg"
+      className={cx(
+        "relative flex h-full min-h-0 w-full min-w-0 flex-1",
+        !homeSpaces && "bg-main-panel-bg"
+      )}
       data-testid="drive-route"
       ref={routeRef}
     >
-      <div className="flex min-w-0 flex-1 flex-col">
-        {/* The toolbar is the header: the sidebar entry already names the
-            route, so the row carries the controls instead of a title. The
-            header's own right padding already reserves the global sidebar
-            toggle's column and leaves a `lg` gap before it; pulling the
-            toolbar back by `xs` lands Add files `md` (8px) from the toggle. */}
-        {/* No padding override here: the header's own `padding-inline-start`
-            is `max(xl, --comma-content-header-leading-inset)`, and that inset is
-            what keeps the row clear of the macOS window controls once the
-            sidebar collapses. A `pl-*` utility outranks it and puts the
-            toolbar under the traffic lights. */}
-        <ContentHeader>
-          <DriveToolbar
-            className="-mr-xs flex-1"
-            device={nodeActive}
-            devices={snapshot.devices}
-            localSyncAvailable={nodeReady}
-            localSyncEnabled={snapshot.localSyncEnabled}
-            localSyncRoot={snapshot.localSyncRoot}
-            onLocalSyncEnabledChange={onLocalSyncEnabledChange}
-            onOpenLocalRoot={openLocalRoot}
-            onOpenSyncHistory={() => setSyncHistoryOpen(true)}
-            onSelectDevice={(deviceId) =>
-              void call("drive.setView", { originDeviceId: deviceId }).catch(
-                () => undefined
-              )
-            }
-            onSelectVersionPolicy={(policy) =>
-              void call("drive.setView", { versionPolicy: policy }).catch(
-                () => undefined
-              )
-            }
-            onToggleTransfers={() =>
-              transfersOpen ? setTransfersOpen(false) : openTransfers()
-            }
-            transferToggleRef={transferToggleRef}
-            onUploadFiles={openFilePicker}
-            onUploadFolder={() => folderInputRef.current?.click()}
-            originDeviceId={snapshot.originDeviceId}
-            versionPolicy={snapshot.versionPolicy}
-            writable={selectedSpaceWritable}
-          />
-        </ContentHeader>
-        {/* The space rail runs the full body height beside the list. */}
-        <div className="flex min-h-0 min-w-0 flex-1">
-          <div
-            className="comma-drive-space-rail-slot"
-            data-folded={hasSelection && spaceRailCollapsed ? "true" : "false"}
-            inert={hasSelection && spaceRailCollapsed}
-            ref={spaceRailRef}
-            style={
-              {
-                "--comma-drive-space-rail-width": `${spaceRailWidth}px`,
-              } as CSSProperties
-            }
-          >
-            <RailResizeHandle
-              edge="inside"
-              hint={messages.rail_resize_hint()}
-              label={messages.drive_space_rail_resize()}
-              minWidth={commaDriveSpaceRailWidth}
-              onWidthChange={setSpaceRailWidth}
-              rail={spaceRailRef}
-              testId="drive-space-rail-resize"
-              variable="--comma-drive-space-rail-width"
-              width={spaceRailWidth}
-            />
-            <DriveSpaceRail
-              canAddFolder={nodeActive}
-              canUploadFolder={selectedSpaceWritable}
-              onMenuAction={onSpaceMenuAction}
-              onRailAction={onRailAction}
-              onSelect={(spaceId) => {
-                store.selectSpace(spaceId);
-                setFolderPath([]);
-              }}
-              onSyncedChange={onSpaceSyncedChange}
-              selectedSpaceId={snapshot.selectedSpaceId}
-              spaces={snapshot.spaces}
-            />
-          </div>
-          <div
-            className="relative flex min-h-0 min-w-0 flex-1 flex-col"
-            data-drop-active={dropZone.active ? "true" : undefined}
-            data-testid="drive-file-pane"
-            {...dropZone.handlers}
-          >
-            <DriveFileList
-              files={spaceFiles}
-              revealFileId={revealFileId}
-              folderPath={folderPath}
-              onDownload={runDownload}
-              onNavigate={setFolderPath}
-              onMenuAction={onFileMenuAction}
-              onOpen={openPreview}
-              onSelectionMenuAction={(action) => {
-                if (action === "ask-comma-agent") void askCommaAgent(selectedFiles);
-                else if (action === "download-all") downloadSelected();
-                else if (action === "keep-offline") keepOfflineSelected();
-                else deleteSelected();
-              }}
-              onToggleFiles={onToggleFiles}
-              onToggleSelected={onToggleSelected}
-              onNeedThumbnail={(file) =>
-                void ensureDriveFileThumbnail(store, call, file).catch(() => {})
-              }
-              onRetryNode={() =>
-                void call("drive.restart", {}).catch((error: unknown) =>
-                  nodeRejected(messages.drive_node_error_title(), error)
-                )
-              }
-              onUploadFiles={openFilePicker}
-              node={snapshot.node}
-              selectedFileIds={selectedFileIds}
-              selecting={selectedFiles.length > 0}
-              pinnable={nodeActive && selectedSpace?.remote !== true}
-              selectionKeptOffline={selectionKeptOffline}
-              spaceName={
-                snapshot.spaces.find((space) => space.id === snapshot.selectedSpaceId)
-                  ?.name ?? ""
-              }
-              truncated={selectedSpace?.truncated === true}
-              writable={selectedSpaceWritable}
-            />
-            {selectedFiles.length > 0 ? (
-              <DriveSelectionBar
-                count={selectedFiles.length}
-                onAskCommaAgent={() => void askCommaAgent(selectedFiles)}
-                onClear={clearSelection}
-                onDelete={deleteSelected}
-                onDownloadAll={downloadSelected}
-                writable={selectedSpaceWritable}
+      {homeSpaces ? (
+        <DriveSplitLayout
+          canvasPage={snapshot.selectedSpaceId || null}
+          hasSelection={hasSelection}
+          header={
+            <ContentHeader className="justify-between">
+              <DriveBreadcrumb
+                className="min-w-0"
+                onNavigate={(depth) => setFolderPath(folderPath.slice(0, depth))}
+                path={folderPath}
+                spaceName={spaceName}
               />
-            ) : null}
-            {/* The same overlay the composer shows: one drop target across
-                the app, this one naming the folder the files will land in. */}
-            <AiInputDropOverlay
-              active={dropZone.active}
-              subtitle={messages.drive_drop_hint({ name: dropTargetName })}
-              title={messages.drive_drop_title()}
-            />
-          </div>
-        </div>
-      </div>
+              <div className="flex shrink-0 items-center gap-md">
+                {nodeActive ? <DriveFilterMenu {...filterActions} trailing /> : null}
+                <DriveFileActions {...fileActions} />
+              </div>
+            </ContentHeader>
+          }
+          routeRef={routeRef}
+          spaces={
+            <>
+              <ContentHeader>
+                <h1 className="m-0 min-w-0 flex-1 truncate text-sm font-medium leading-5 tracking-[-0.14px] text-primary">
+                  {messages.drive_region()}
+                </h1>
+                {nodeReady ? (
+                  <DriveSyncPanel
+                    enabled={snapshot.localSyncEnabled}
+                    localRoot={snapshot.localSyncRoot}
+                    onEnabledChange={onLocalSyncEnabledChange}
+                    onOpenHistory={() => setSyncHistoryOpen(true)}
+                    onOpenLocally={openLocalRoot}
+                  />
+                ) : null}
+              </ContentHeader>
+              {spaceRail}
+            </>
+          }
+        >
+          {filePane}
+        </DriveSplitLayout>
+      ) : (
+        <DriveRailLayout
+          hasSelection={hasSelection}
+          // The toolbar is the header: the sidebar entry already names the
+          // route, so the row carries the controls instead of a title. The
+          // header's own right padding already reserves the global sidebar
+          // toggle's column and leaves a `lg` gap before it; pulling the
+          // toolbar back by `xs` lands Add files `md` (8px) from the toggle.
+          // No padding override here: the header's own `padding-inline-start`
+          // is `max(xl, --comma-content-header-leading-inset)`, and that inset is
+          // what keeps the row clear of the macOS window controls once the
+          // sidebar collapses. A `pl-*` utility outranks it and puts the
+          // toolbar under the traffic lights.
+          header={
+            <ContentHeader>
+              <DriveToolbar
+                className="-mr-xs flex-1"
+                device={nodeActive}
+                localSyncAvailable={nodeReady}
+                localSyncEnabled={snapshot.localSyncEnabled}
+                localSyncRoot={snapshot.localSyncRoot}
+                onLocalSyncEnabledChange={onLocalSyncEnabledChange}
+                onOpenLocalRoot={openLocalRoot}
+                onOpenSyncHistory={() => setSyncHistoryOpen(true)}
+                {...filterActions}
+                {...fileActions}
+              />
+            </ContentHeader>
+          }
+          routeRef={routeRef}
+          spaces={spaceRail}
+        >
+          {filePane}
+        </DriveRailLayout>
+      )}
       {deleteTarget ? (
         <DriveDeleteDialog
           files={deleteTarget}

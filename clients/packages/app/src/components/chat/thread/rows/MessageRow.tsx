@@ -289,6 +289,7 @@ export const MessageRow = memo(function MessageRow({
           composer it flew out of. */}
       {userReplyPreview}
       <MessageBlockExtras
+        compactQuote={parsed.fromWhiteboardSelection}
         groupId={groupId}
         message={messageForExtras}
         onOpenConversationRef={onOpenConversationRef}

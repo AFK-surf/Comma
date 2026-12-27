@@ -1,0 +1,114 @@
+// Glass for what stands on the system's backdrop: `comma_ui` stays free of `lg` so Android and Web never pull `lg`
+// transitively. Where the host supports system glass pieces (`ui::system_glass_here()`, macOS 26+), capsules mount
+// `ui::NativeView::system_glass` directly; otherwise apps standing on a system backdrop (`comma_desktop`,
+// `comma_ui_shots`) provide `comma_liquid::backdrop_liquid()` through `backdrop_liquid` before building the tree
+// (clients/pion/AGENTS.md, Rules).
+
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Liquid Glass kit supplied by `comma_liquid` for floating capsules and scroll edges on a system backdrop.
+pub struct BackdropLiquid {
+  pub capsule : (view::View, () -> Bool, () -> Bool) -> Unit
+  pub scroll_edge : (Bool) -> paint::Glass
+}
+
+///|
+/// Context carrying the optional `BackdropLiquid` kit. Without a provider (`None`), the `lg` fallback of
+/// `backdrop_glass_capsule` and `backdrop_scroll_edge` draws no glass and leaves the view's own face untouched.
+pub let backdrop_liquid : ui::Context[Option[BackdropLiquid]] = ui::Context::new(fn() { None }, physical=true)
+
+///|
+/// Whether floating controls on the system's backdrop use the host's own system glass pieces (`ui::system_glass_here()`)
+/// rather than Invar's canvas-sampled `lg`. False on hosts without system glass pieces and during offscreen shots.
+pub fn backdrop_glass_pieces() -> Bool {
+  ui::system_glass_here()
+}
+
+///|
+/// `v`, a capsule that floats on the system's backdrop (the macOS menu bar chat panel's composer, name, and call
+/// button), over either:
+/// - the host's own system glass piece (`backdrop_glass_pieces()` true): conditionally mounts a `NativeView::system_glass`
+///   child only while `on_backdrop()` is true, filling `v` out-of-flow with `radius()` corners and `strength()` alpha,
+///   punching a destination-out hole before `v`'s content children so text and icons paint on top (call before adding
+///   `v`'s children); system glass pieces may overlap, with later-painted pieces on top. Because the hole erases
+///   everything painted on the canvas before it and the native glass sits below the canvas, canvas content underneath
+///   does not show through;
+/// - Invar's canvas-sampled Liquid Glass (`backdrop_glass_pieces()` false): delegates to `backdrop_liquid` when
+///   provided. Off the backdrop (`!on_backdrop()`) `v` keeps the solid face it has everywhere else; on the backdrop
+///   with no kit provided this is a no-op and `v` stays as the caller styled it (bare if the caller cleared its
+///   ground for glass). Never place a `v` over or under another Liquid Glass (the frost of `backdrop_scroll_edge`
+///   may pass under it).
+pub fn backdrop_glass_capsule(
+  v : view::View,
+  on_backdrop : () -> Bool,
+  radius~ : () -> Double,
+  strength~ : () -> Double = fn() { 1.0 },
+) -> Unit {
+  if !backdrop_glass_pieces() {
+    match signals::untracked(fn() { backdrop_liquid.get(v) }) {
+      Some(k) => (k.capsule)(v, on_backdrop, is_dark)
+      None => ()
+    }
+    return
+  }
+  v.show(on_backdrop, fn(slot : view::View) -> Unit {
+    let clamped = fn() -> Double {
+      let s = strength()
+      if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s }
+    }
+    let piece = ui::NativeView::system_glass(style=ui::GlassStyle::Regular, dark=is_dark())
+    let nv = ui::native(slot, piece, corners=fn() {
+      let r = radius()
+      (r, r, r, r)
+    })
+    let _ = nv
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .points(view::Live::Is(false))
+      .presses(view::Live::Is(false))
+      .alpha(view::Live::By(clamped))
+    nv.reacts(is_dark, fn(d : Bool) -> Unit {
+      piece.glass_dark(Some(d))
+    }, at_start=false)
+  }, contents=true)
+}
+
+///|
+/// The soft edge what scrolls under a header goes out through at the top of `parent`, where the header floats on the
+/// system's backdrop (the macOS menu bar chat panel's avatar, name and call button): Invar's scroll edge, blurring
+/// all the window drew before it across `parent`'s width and `depth` deep (a rim that is to stay sharp there is drawn
+/// after it), whole from the top and less and less over the `ramp` at its foot, its veil taken off: the system's
+/// glass is the ground there, and nothing of a page's is there to veil with. At `strength()` (0: none of it), and
+/// only while `on_backdrop()` and `backdrop_liquid` is provided: where the host gives no backdrop or no kit is
+/// provided nothing is drawn, and what scrolls there fades as its own view says. Drawn only: the pointer, a press and
+/// what is let go there go to what is under it. A frost, under the capsules that float over it as Invar's page shell
+/// lays its scroll edge under its bars: never Liquid Glass, so `backdrop_glass_capsule`'s may stand over it.
+pub fn backdrop_scroll_edge(parent : view::View, depth : Double, ramp : Double, on_backdrop : () -> Bool, strength~ : () -> Double = fn() { 1.0 }) -> view::View {
+  let kit = signals::untracked(fn() { backdrop_liquid.get(parent) })
+  parent.box(fn(band : view::View) -> Unit {
+    let _ = band
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+      .height(view::Live::Is(Some(depth)))
+      .fades(view::Live::Is((0.0, 0.0, 0.0, ramp)))
+      .points(view::Live::Is(false))
+      .presses(view::Live::Is(false))
+    let _ = band.box(fn(frost : view::View) -> Unit {
+      let _ = frost
+        .width_share(view::Live::Is(1.0))
+        .height_share(view::Live::Is(1.0))
+        .glass(view::Live::By(fn() {
+          let s = strength()
+          match kit {
+            Some(k) if on_backdrop() && s > 0.001 => {
+              let made = (k.scroll_edge)(is_dark())
+              Some(paint::Glass::{ ..made, tint: 0L, solid: 0L, saturation: 1.0, strength: if s < 1.0 { s } else { 1.0 } })
+            }
+            _ => None
+          }
+        }))
+    })
+  })
+}

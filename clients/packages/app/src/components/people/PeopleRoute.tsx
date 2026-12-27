@@ -45,6 +45,8 @@ import {
   useOptionalRegisterChatSidebarHost,
 } from "../chat-sidebar/ChatSidebarContext";
 import { useNearbyPeople } from "../nearby/useNearbyPeople";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
+import { RouteSplit } from "../shell/RouteSplit";
 import { commaInboxConversationRailWidth } from "../shellGeometry";
 import { useNewTaskDialog } from "../tasks/station/NewTaskDialogContext";
 import { openTaskTarget } from "../tasks/openTaskTarget";
@@ -89,6 +91,7 @@ function startPane(handed: string | undefined): Pane {
  */
 export function PeopleRoute() {
   const m = useCommaMessages();
+  const homeSpaces = useHomeSpacesEnabled();
   const call = useCall();
   const navigate = useNavigate();
   const { enabled: peopleEnabled, loading: peopleLoading } = usePeopleEnabledState();
@@ -224,95 +227,128 @@ export function PeopleRoute() {
       </div>
     );
 
-  return (
-    <div
-      className="flex min-h-0 min-w-0 flex-1 bg-main-panel-bg"
-      data-testid="people-route"
-    >
-      <aside
-        aria-label={m.people_title()}
-        className="relative flex h-full min-h-0 shrink-0 flex-col border-r-[0.5px] border-primary bg-main-panel-bg"
-        style={{ width: commaInboxConversationRailWidth }}
+  const sidebar = (
+    <>
+      <ContentHeader className="justify-between">
+        <h1 className="m-0 text-sm font-medium leading-5 tracking-[-0.14px] text-primary">
+          {m.people_title()}
+        </h1>
+        {/* A Team workspace's people are its colleagues: none is added here. */}
+        {isTeamWorkspace ? null : (
+          <AddMenu
+            disabled={value == null}
+            onStartByEmail={() => setPane({ kind: "start", with: [], byEmail: true })}
+            workspace={workspace}
+          />
+        )}
+      </ContentHeader>
+      <ScrollArea
+        className="min-h-0 flex-1"
+        contentClassName={cx("flex min-h-full flex-col py-xs", !homeSpaces && "px-xs")}
+        edgeEffect="mask"
+        orientation="vertical"
+        scrollbarVisibility="scroll"
       >
-        <ContentHeader className="justify-between">
-          <h1 className="m-0 text-sm font-medium leading-5 tracking-[-0.14px] text-primary">
-            {m.people_title()}
-          </h1>
-          {/* A Team workspace's people are its colleagues: none is added here. */}
-          {isTeamWorkspace ? null : (
-            <AddMenu
-              disabled={value == null}
-              onStartByEmail={() => setPane({ kind: "start", with: [], byEmail: true })}
-              workspace={workspace}
-            />
-          )}
-        </ContentHeader>
-        <ScrollArea
-          className="min-h-0 flex-1"
-          contentClassName="flex min-h-full flex-col px-xs py-xs"
-          edgeEffect="mask"
-          orientation="vertical"
-          scrollbarVisibility="scroll"
+        {people === null && value?.error ? (
+          // The read failed: say so and offer it again, instead of reading forever.
+          <div
+            className="flex flex-1 flex-col items-center justify-center gap-lg px-xl text-center"
+            data-testid="people-load-failed"
+          >
+            <span className="text-sm text-balance text-tertiary">
+              {m.people_load_failed()}
+            </span>
+            <Button
+              hierarchy="secondary-gray"
+              onPress={() =>
+                void call("taskRequests.refresh", {}).catch(() => undefined)
+              }
+              size="medium"
+            >
+              {m.common_retry()}
+            </Button>
+          </div>
+        ) : people === null ? (
+          // As Inbox shows it is reading: its own loading, in the sidebar's middle.
+          <PageLoading indicator="spinner" label={m.people_loading()} />
+        ) : people.length === 0 ? null : (
+          <ListBox
+            aria-label={m.people_title()}
+            className={cx(
+              "m-0 flex flex-col p-0 outline-none",
+              homeSpaces ? "gap-xxs" : "gap-px"
+            )}
+            dependencies={[pane]}
+            items={sorted}
+            onSelectionChange={(keys) => {
+              if (keys === "all") return;
+              const [id] = [...keys];
+              if (id !== undefined) openPerson(String(id));
+            }}
+            selectedKeys={open ? [open.id] : []}
+            selectionMode="single"
+          >
+            {(person) => <PersonRow person={person} />}
+          </ListBox>
+        )}
+      </ScrollArea>
+      {people && people.length === 0 ? (
+        // As Inbox says it has nothing: on the sidebar's own middle, level with the detail pane's words beside it.
+        <InboxState overlay testId="people-empty" title={m.people_empty_title()} />
+      ) : null}
+    </>
+  );
+
+  if (!homeSpaces)
+    return (
+      <div
+        className="flex min-h-0 min-w-0 flex-1 bg-main-panel-bg"
+        data-testid="people-route"
+      >
+        <aside
+          aria-label={m.people_title()}
+          className="relative flex h-full min-h-0 shrink-0 flex-col border-r-[0.5px] border-primary bg-main-panel-bg"
+          style={{ width: commaInboxConversationRailWidth }}
         >
-          {people === null && value?.error ? (
-            // The read failed: say so and offer it again, instead of reading forever.
-            <div
-              className="flex flex-1 flex-col items-center justify-center gap-lg px-xl text-center"
-              data-testid="people-load-failed"
-            >
-              <span className="text-sm text-balance text-tertiary">
-                {m.people_load_failed()}
-              </span>
-              <Button
-                hierarchy="secondary-gray"
-                onPress={() =>
-                  void call("taskRequests.refresh", {}).catch(() => undefined)
-                }
-                size="medium"
-              >
-                {m.common_retry()}
-              </Button>
-            </div>
-          ) : people === null ? (
-            // As Inbox shows it is reading: its own loading, in the rail's middle.
-            <PageLoading indicator="spinner" label={m.people_loading()} />
-          ) : people.length === 0 ? null : (
-            <ListBox
-              aria-label={m.people_title()}
-              className="m-0 flex flex-col gap-px p-0 outline-none"
-              dependencies={[pane]}
-              items={sorted}
-              onSelectionChange={(keys) => {
-                if (keys === "all") return;
-                const [id] = [...keys];
-                if (id !== undefined) openPerson(String(id));
-              }}
-              selectedKeys={open ? [open.id] : []}
-              selectionMode="single"
-            >
-              {(person) => <PersonRow person={person} />}
-            </ListBox>
+          {sidebar}
+        </aside>
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col">{detail}</section>
+      </div>
+    );
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1" data-testid="people-route">
+      <RouteSplit
+        canvasPage={
+          pane.kind === "none" ? null : pane.kind === "person" ? pane.id : "start"
+        }
+        label={m.people_title()}
+        page="people"
+        sidebar={sidebar}
+      >
+        <section
+          className={cx(
+            "flex min-h-0 min-w-0 flex-1 flex-col",
+            pane.kind !== "start" && "comma-people-detail"
           )}
-        </ScrollArea>
-        {people && people.length === 0 ? (
-          // As Inbox says it has nothing: on the rail's own middle, level with the detail pane's words beside it.
-          <InboxState overlay testId="people-empty" title={m.people_empty_title()} />
-        ) : null}
-      </aside>
-      <section className="flex min-h-0 min-w-0 flex-1 flex-col">{detail}</section>
+        >
+          {detail}
+        </section>
+      </RouteSplit>
     </div>
   );
 }
 
 /** One person in the list: their face and their name. */
 function PersonRow({ person }: { person: TaskRequestContact }) {
+  const homeSpaces = useHomeSpacesEnabled();
   const name = nameOf(person);
   const avatar = useAvatarUrl(person.avatar ?? undefined);
   return (
     <ListBoxItem
       className={({ isFocusVisible, isSelected }) =>
         cx(
-          "flex min-w-0 cursor-default items-center gap-md rounded-lg px-md py-sm outline-none",
+          "flex min-w-0 cursor-default items-center gap-md py-sm outline-none",
+          homeSpaces ? "rounded-md px-lg" : "rounded-lg px-md",
           isSelected ? "bg-sidebar-bg-item" : "hover:bg-sidebar-bg-item",
           isFocusVisible && "shadow-focus-gray"
         )
@@ -443,6 +479,7 @@ function AddMenu({
   workspace: string | undefined;
 }) {
   const m = useCommaMessages();
+  const homeSpaces = useHomeSpacesEnabled();
   const { createInvite, dialogs, enter, nearby } = useAddPeople(workspace);
   return (
     <>
@@ -450,7 +487,9 @@ function AddMenu({
         <Tooltip content={m.people_add()} placement="bottom">
           <AriaButton
             aria-label={m.people_add()}
-            className={taskToolbarIconButtonClassName}
+            className={
+              homeSpaces ? "comma-chrome-icon-button" : taskToolbarIconButtonClassName
+            }
             isDisabled={disabled}
           >
             <PlusIcon />

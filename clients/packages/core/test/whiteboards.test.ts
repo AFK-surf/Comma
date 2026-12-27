@@ -263,8 +263,11 @@ describe("whiteboard core calls", () => {
         });
     });
     let seenPath = "";
+    let seenContentType = "";
     host.api.on("PUT", "/v1/comma/groups/grp_1/files", (req) => {
       seenPath = req.path;
+      seenContentType =
+        req.headers?.find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "";
       return json(201, {
         path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-IMG_4821.mov",
         name: "IMG_4821.mov",
@@ -280,6 +283,7 @@ describe("whiteboard core calls", () => {
         mimeType: "video/quicktime",
       });
       expect(seenPath).toContain("name=IMG_4821.mov&size=4");
+      expect(seenContentType).toBe("application/octet-stream");
       expect(streamed).toEqual({
         path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-IMG_4821.mov",
         name: "IMG_4821.mov",

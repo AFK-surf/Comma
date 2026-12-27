@@ -1,9 +1,11 @@
 @layer components {
   /* The page follows the theme in dark mode; light mode keeps the artwork's own page colors, each file's
      fallbacks. The badge keeps its color in both. */
-  :where(.dark, [data-theme="Dark mode"]) .comma-file-type-icon {
-    --file-type-icon-page: var(--color-bg-popup-secondary);
-    --file-type-icon-edge: var(--color-fg-quinary);
+  .comma-file-type-icon {
+    @variant dark {
+      --file-type-icon-page: var(--color-bg-popup-secondary);
+      --file-type-icon-edge: var(--color-fg-quinary);
+    }
   }
 }
 
@@ -36,41 +38,51 @@
     overflow: visible;
   }
 
-  :where(.dark, [data-theme="Dark mode"]) .comma-file-paper-icon {
-    --file-paper-top: var(--color-fg-senary);
-    --file-paper-bottom: color-mix(
-      in srgb,
-      var(--color-fg-senary) 72%,
-      var(--color-bg-quaternary)
-    );
-    --file-paper-edge: var(--color-alpha-white-10);
-    --file-paper-flap-fold: color-mix(
-      in srgb,
-      var(--color-fg-senary) 62%,
-      var(--color-fg-quinary)
-    );
-    --file-paper-flap-tip: color-mix(
-      in srgb,
-      var(--color-fg-senary) 85%,
-      var(--color-fg-quinary)
-    );
-    --file-paper-flap-edge: color-mix(in srgb, var(--color-base-white) 6%, transparent);
-    --file-paper-flap-shadow: color-mix(
-      in srgb,
-      var(--color-base-black) 50%,
-      transparent
-    );
-    --file-paper-shadow: color-mix(in srgb, var(--color-base-black) 50%, transparent);
-    --file-paper-contact: color-mix(in srgb, var(--color-base-black) 35%, transparent);
-    --file-paper-glyph: color-mix(
-      in srgb,
-      var(--color-text-secondary) 50%,
-      var(--color-fg-tertiary)
-    );
-    --file-paper-label: color-mix(
-      in srgb,
-      var(--color-text-secondary) 35%,
-      var(--color-fg-tertiary)
-    );
+  .comma-file-paper-icon {
+    @variant dark {
+      --file-paper-top: var(--color-fg-senary);
+      --file-paper-bottom: color-mix(
+        in srgb,
+        var(--color-fg-senary) 72%,
+        var(--color-bg-quaternary)
+      );
+      --file-paper-edge: var(--color-alpha-white-10);
+      --file-paper-flap-fold: color-mix(
+        in srgb,
+        var(--color-fg-senary) 62%,
+        var(--color-fg-quinary)
+      );
+      --file-paper-flap-tip: color-mix(
+        in srgb,
+        var(--color-fg-senary) 85%,
+        var(--color-fg-quinary)
+      );
+      --file-paper-flap-edge: color-mix(
+        in srgb,
+        var(--color-base-white) 6%,
+        transparent
+      );
+      --file-paper-flap-shadow: color-mix(
+        in srgb,
+        var(--color-base-black) 50%,
+        transparent
+      );
+      --file-paper-shadow: color-mix(in srgb, var(--color-base-black) 50%, transparent);
+      --file-paper-contact: color-mix(
+        in srgb,
+        var(--color-base-black) 35%,
+        transparent
+      );
+      --file-paper-glyph: color-mix(
+        in srgb,
+        var(--color-text-secondary) 50%,
+        var(--color-fg-tertiary)
+      );
+      --file-paper-label: color-mix(
+        in srgb,
+        var(--color-text-secondary) 35%,
+        var(--color-fg-tertiary)
+      );
+    }
   }
 }

@@ -96,16 +96,30 @@ pub fn slot_in_view_state(v : view::View) -> Int {
 }
 
 ///|
-/// The generated UI `w` in `parent`, `m` taking what its page asks of the app. The node.
-pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget) -> view::View {
+/// The generated UI `w` in `parent`, `m` taking what its page asks of the app. `size`: where it is drawn, a chat message
+/// unless said; at a tile's `parent` is a column that bounds its height (`Regular` a square, `Large` one to two cells) and gives the
+/// scoped colors.
+/// `themed`: it stands in a region with a colour of its own, a Space's (a `ThemeScope` with a hue), which a view's
+/// drawings take where they name no tone, and its accent too.
+/// `expand` opens a tile's widget as a workspace. A host whose widget changes as it is shown takes `ui_widget_live_node`.
+/// The node.
+pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget, size~ : ViewSize = ViewSize::Chat, themed~ : Bool = false, expand? : () -> Unit) -> view::View {
+  ui_widget_kept_node(parent, m, w, size, themed, expand, DuvKept::new())
+}
+
+// (`kept`: what its view carries over from the version before, `ui_widget_live_node`)
+fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget, size : ViewSize, themed : Bool, expand : Option[() -> Unit], kept : DuvKept) -> view::View {
   let load_scope = w.state_key + "\n" + w.id
   parent.box(fn(n : view::View) -> Unit {
     let _ = n.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
+    if size.is_tile() {
+      let _ = duv_tile_part(n, size)
+    }
     let height = signals::signal(ui_height_of(load_scope))
     let proposal = signals::signal("")
     match parse_declarative_view(w.payload_json) {
       DeclarativeParse::Declarative(view_root, init_state) => {
-        declarative_ui_view_node(n, m, w, view_root, init_state, proposal)
+        declarative_ui_view_node(n, m, w, view_root, init_state, proposal, kept, size~, themed~, expand?=expand)
       }
       // (a view this client cannot draw: its summary and the failure notice, as DeclarativeUiView.tsx's budget
       // failure shows; never the host's web view)

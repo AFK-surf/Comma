@@ -56,3 +56,6 @@ xml = { workspace = true }
 # (the picture of an area of a PDF page asked about, sent as a PNG)
 png = { workspace = true }
 collections = { workspace = true }
+
+[dev-dependencies]
+comma_liquid = { workspace = true }

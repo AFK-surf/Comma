@@ -1521,6 +1521,33 @@ fn has_attachment_block(msg : comma_protocol::SalixMessage) -> Bool {
   false
 }
 
+// Keep a whole run of mentions together. The words between two chips belong to the latter, so a single
+// mention has the same shape as before and every occurrence has its own target.
+fn push_task_mentions(parts : Array[comma_app_state::Part], segments : Array[comma_protocol::UserTextSegment]) -> Bool {
+  let lead = StringBuilder::new()
+  let mut previous : Option[(String, String)] = None
+  for s in segments {
+    match s {
+      comma_protocol::UserTextSegment::Plain(w) => lead.write_string(w)
+      comma_protocol::UserTextSegment::TaskRef(_, id) => {
+        match previous {
+          Some((before, tid)) => parts.push(comma_app_state::Part::TaskMention(before, tid, ""))
+          None => ()
+        }
+        previous = Some((lead.to_string(), id))
+        lead.reset()
+      }
+    }
+  }
+  match previous {
+    Some((before, tid)) => {
+      parts.push(comma_app_state::Part::TaskMention(before, tid, lead.to_string()))
+      true
+    }
+    None => false
+  }
+}
+
 fn user_parts_of_decoded(decoded : comma_protocol::DecodedUserMessage) -> Array[comma_app_state::Part] {
   let parts : Array[comma_app_state::Part] = []
   for q in decoded.quotes {
@@ -1533,45 +1560,12 @@ fn user_parts_of_decoded(decoded : comma_protocol::DecodedUserMessage) -> Array[
     Some(cmd) => "/" + cmd
     None => comma_protocol::format_user_mentions(decoded.body)
   }
-  let mut first_task = -1
-  if body.trim().to_string() != "" {
-    let segs = comma_protocol::split_user_task_mentions(body)
-    for i, s in segs {
-      match s {
-        comma_protocol::UserTextSegment::TaskRef(_, _) if first_task < 0 => first_task = i
-        _ => ()
-      }
-    }
-    if first_task < 0 {
-      parts.push(comma_app_state::Part::Said(body))
-    } else {
-      // Emit Part::TaskMention for the inline task reference (keeping any leading/trailing text cleanly).
-      let before = StringBuilder::new()
-      let after = StringBuilder::new()
-      let mut task_id = ""
-      for i, s in segs {
-        if i < first_task {
-          match s {
-            comma_protocol::UserTextSegment::Plain(p) => before.write_string(p)
-            comma_protocol::UserTextSegment::TaskRef(title, _) => before.write_string(title)
-          }
-        } else if i == first_task {
-          match s {
-            comma_protocol::UserTextSegment::TaskRef(_, tid) => task_id = tid
-            _ => ()
-          }
-        } else {
-          match s {
-            comma_protocol::UserTextSegment::Plain(p) => after.write_string(p)
-            comma_protocol::UserTextSegment::TaskRef(title, _) => after.write_string(title)
-          }
-        }
-      }
-      parts.push(comma_app_state::Part::TaskMention(before.to_string(), task_id, after.to_string()))
-    }
+  let named = body.contains("](comma:task/") && push_task_mentions(parts, comma_protocol::split_user_task_mentions(body))
+  if !named && body.trim().to_string() != "" {
+    parts.push(comma_app_state::Part::Said(body))
   }
   // (kept too where it names a `/skill`: what the bubble draws as mentions is read out of it, never out of the words)
-  if decoded.command is None && decoded.body.trim().to_string() != "" && (decoded.body != body || first_task >= 0 || !comma_protocol::skill_mention_matches(decoded.body).is_empty()) {
+  if decoded.command is None && decoded.body.trim().to_string() != "" && (decoded.body != body || named || !comma_protocol::skill_mention_matches(decoded.body).is_empty()) {
     parts.push(comma_app_state::Part::CopyBody(decoded.body))
   }
   parts
@@ -1681,6 +1675,62 @@ fn mark_superseded_codes(rows : Array[comma_core::ChatRow], out : Array[comma_ap
   }
 }
 
+// taskPresentations.ts: only messages that announce Tasks share this thread's set. A block is always an
+// output. A mention adds a card once, unless the message itself lists Tasks (including a short bare list).
+fn present_tasks(msg : comma_protocol::SalixMessage, parts : Array[comma_app_state::Part], seen : Map[String, Bool], quick~ : Bool = false) -> Unit {
+  let refs = msg.conversation_refs()
+  if refs.is_empty() { return }
+  let blocks : Array[String] = []
+  let inline_ids : Array[String] = []
+  let block_set : Map[String, Bool] = Map::new()
+  let inline_set : Map[String, Bool] = Map::new()
+  let mention = fn(id : String) {
+    if id != "" && !inline_set.contains(id) {
+      inline_set.set(id, true)
+      inline_ids.push(id)
+    }
+  }
+  for b in refs {
+    let id = comma_protocol::task_ref_id(b)
+    if id == "" { continue }
+    if b.get_str("presentation") == Some("inline") {
+      if quick { mention(id) }
+    } else if !block_set.contains(id) {
+      block_set.set(id, true)
+      blocks.push(id)
+    }
+  }
+  if !quick {
+    for p in parts {
+      match p { comma_app_state::Part::TaskMention(_, id, _) => mention(id); _ => () }
+    }
+  }
+  // Only a repeat below the threshold needs a Markdown read to decide whether to show a card.
+  let all = inline_ids.length() >= comma_app::chat_task_list_threshold
+  let mut listed : Array[String] = []
+  if !quick && !all {
+    for id in inline_ids {
+      if seen.contains(id) && !block_set.contains(id) { listed = comma_app::listed_task_ids(parts); break }
+    }
+  }
+  // Keep Quick Chat's createdTasks order (inline, then explicit). An agent's outputs lead its mentions.
+  let emit = fn(id : String) {
+    if msg.message_id != "" { parts.push(comma_app_state::Part::TaskCard(id)) }
+  }
+  if !quick { for id in blocks { emit(id) } }
+  for id in inline_ids {
+    let show = if block_set.contains(id) { quick } else { all || !seen.contains(id) || listed.contains(id) }
+    if show {
+      emit(id)
+    }
+    seen.set(id, true)
+  }
+  for id in blocks {
+    if quick && !inline_set.contains(id) { emit(id) }
+    seen.set(id, true)
+  }
+}
+
 fn assistant_parts_of(
   msg : comma_protocol::SalixMessage,
   conv_id~ : String = "",
@@ -1689,6 +1739,7 @@ fn assistant_parts_of(
   collab_group~ : String = "",
   collab_task~ : String = "",
   offers~ : Map[String, comma_protocol::DeviceSetupOffer] = Map::new(),
+  seen~ : Map[String, Bool] = Map::new(),
 ) -> Array[comma_app_state::Part] {
   match comma_protocol::parse_salix_turn_failure(msg) {
     Some(tf) => return [comma_app_state::Part::TurnFailed(comma_app_state::TurnFailure::{ reason: tf.reason, error: tf.error, code: tf.code })]
@@ -1699,53 +1750,51 @@ fn assistant_parts_of(
     Some(mark) => parts.push(comma_app_state::Part::Proactive(mark))
     None => ()
   }
-  let has_platform = match msg.raw.get("platform_message") {
-    Some(json::Json::Null) | None => false
-    Some(_) => true
-  }
-  let clean = fn(words : String) -> String { if has_platform { words } else { comma_protocol::strip_comma_protocol_markers(words) } }
   // (a device setup offer is the device's name where it stands among the words (MessageInlineElements.tsx
   // `"device-setup-offer"`), as its latest update says it)
-  let visible_raw = StringBuilder::new()
+  let words = StringBuilder::new()
+  let alone = StringBuilder::new()
   let pieces : Array[(String, Bool)] = []
+  let text : Array[comma_protocol::UserTextSegment] = []
   let mut offered = false
-  for p in msg.visible_pieces() {
+  for p in msg.agent_pieces() {
     match p {
       comma_protocol::MessagePiece::Words(t) => {
-        visible_raw.write_string(t)
-        pieces.push((clean(t), false))
+        words.write_string(t)
+        alone.write_string(t)
+        pieces.push((t, false))
+      }
+      comma_protocol::MessagePiece::InlineTask(title, id) => {
+        text.push(comma_protocol::UserTextSegment::Plain(words.to_string()))
+        words.reset()
+        text.push(comma_protocol::UserTextSegment::TaskRef(title, id))
+        let label = if id == "" { comma_app::msg("chat_ref_task_unavailable") } else if title == "" { comma_app::msg("chat_ref_task") } else { title }
+        pieces.push((label, true))
       }
       comma_protocol::MessagePiece::SetupOffer(made) => {
         let name = match offers.get(made.offer_id) { Some(now) if now.replaces(made) => now.name; _ => made.name }
-        visible_raw.write_string(comma_protocol::setup_offer_name_markdown(name))
+        words.write_string(comma_protocol::setup_offer_name_markdown(name))
         pieces.push((name, true))
         offered = true
       }
     }
   }
-  let stripped = clean(visible_raw.to_string())
-  if stripped.trim().to_string() != "" {
+  let stripped = words.to_string()
+  if !text.is_empty() {
+    text.push(comma_protocol::UserTextSegment::Plain(stripped))
+    let _ = push_task_mentions(parts, text)
+    parts.push(comma_app_state::Part::Pieces(alone.to_string(), pieces))
+  } else if stripped.trim().to_string() != "" {
     parts.push(comma_app_state::Part::Markdown(stripped))
-    if offered {
-      parts.push(comma_app_state::Part::Pieces(clean(msg.visible_text()), pieces))
-    }
+    if offered { parts.push(comma_app_state::Part::Pieces(alone.to_string(), pieces)) }
   }
+  present_tasks(msg, parts, seen)
   let from_agent = match msg.agent_id {
     Some(id) => id != ""
     None => false
   }
-  // (taskPresentations.ts `messageTaskPresentations`: a Task named again in the same message has one card)
-  let carded : Array[String] = []
   for p in msg.content {
     match p {
-      comma_protocol::ContentPart::Other("conversation_ref", block) =>
-        match block.get_str("conversation_id") {
-          Some(cid) if cid != "" && !carded.contains(cid) => {
-            carded.push(cid)
-            parts.push(comma_app_state::Part::TaskCard(cid))
-          }
-          _ => ()
-        }
       comma_protocol::ContentPart::Other("mini_app", block) =>
         match comma_protocol::decode_mini_app_block(block, from_agent~) {
           Some(b) => {
@@ -1842,6 +1891,7 @@ fn thread_rows_of(
   for r in rows {
     match r { comma_core::ChatRow::Message(msg) => held.push(msg); _ => () }
   }
+  let seen : Map[String, Bool] = Map::new()
   let offers = comma_protocol::latest_setup_offers(held)
   for r in rows {
     match r {
@@ -1872,45 +1922,13 @@ fn thread_rows_of(
             (user_parts_of_decoded(decoded), decoded.files.length() > 0)
           }
           if comma_protocol::message_type(msg) == Some("quick_chat") {
-            // Match React `conversationChannel.ts:4392-4411,4643-4671` & `inlineElementContract.ts:162-197`:
-            // inline `agent_task` refs first (excluding `unavailable: true`), then non-inline `agent_task` refs,
-            // excluding non-task kinds (e.g. `user_chat`) and deduplicating by `conversation_id`.
-            let seen_task_ids : Map[String, Bool] = Map::new()
-            let deferred_refs : Array[String] = []
-            for p in msg.content {
-              match p {
-                comma_protocol::ContentPart::Other("conversation_ref", block) => {
-                  let unavailable = block.get_bool("unavailable").unwrap_or(false)
-                  let kind = block.get_str("kind").unwrap_or("")
-                  let pres = block.get_str("presentation").unwrap_or("")
-                  match block.get_str("conversation_id") {
-                    Some(cid) if cid != "" && !unavailable && kind == "agent_task" =>
-                      if pres == "inline" {
-                        if !seen_task_ids.contains(cid) {
-                          seen_task_ids.set(cid, true)
-                          parts.push(comma_app_state::Part::TaskCard(cid))
-                        }
-                      } else {
-                        deferred_refs.push(cid)
-                      }
-                    _ => ()
-                  }
-                }
-                _ => ()
-              }
-            }
-            for cid in deferred_refs {
-              if !seen_task_ids.contains(cid) {
-                seen_task_ids.set(cid, true)
-                parts.push(comma_app_state::Part::TaskCard(cid))
-              }
-            }
+            present_tasks(msg, parts, seen, quick=true)
           }
           if parts.length() > 0 || decoded_files || has_attachment_block(msg) {
             out.push(comma_app_state::Message::{ id: msg.message_id, from: "", at_ms: at, parts })
           }
         } else {
-          let parts = assistant_parts_of(msg, conv_id~, group_id~, review_version~, collab_group~, collab_task~, offers~)
+          let parts = assistant_parts_of(msg, conv_id~, group_id~, review_version~, collab_group~, collab_task~, offers~, seen~)
           let shows = parts.length() > 1 || (parts.length() == 1 && !(parts[0] is comma_app_state::Part::Proactive(_)))
           if shows || has_attachment_block(msg) {
             // (the Router is never "delegator" to the reader (AssistantResponseRow `actorSourceLabel`): its name, Comma's)

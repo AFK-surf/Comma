@@ -1,0 +1,81 @@
+/* Home in the Home Spaces shell (HomeDesk.tsx): the greeting and the daily
+   reminders are the page's sidebar, on the window's chrome. home-desk.css draws
+   what is in them; this file holds what the chrome changes. */
+
+.comma-fp-side {
+  /* What the greeting and the reminders read from the desk's own block. */
+  --comma-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --fp-card-bg: var(--color-bg-popup-primary);
+  --fp-eyebrow-h: var(--text-sm--line-height);
+  --fp-hairline: var(--color-border-secondary);
+
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  padding-block: var(--spacing-md) var(--comma-chrome-footer-inset);
+
+  @variant dark {
+    --fp-card-bg: color-mix(
+      in srgb,
+      var(--color-bg-popup-secondary) 42%,
+      var(--color-bg-popup-primary)
+    );
+  }
+}
+
+.comma-fp-side[data-onboarding-hold] {
+  opacity: 0;
+  transition: none;
+}
+
+.comma-fp-side:not([data-onboarding-hold]) {
+  transition: opacity var(--motion-duration-enter) var(--motion-easing-smooth-out);
+}
+
+.comma-fp-side .comma-fp-daily {
+  --fp-daily-action-hover-bg: var(--comma-chrome-selected);
+}
+
+/* Faces overlap here: each is whole, so none shows the one under it. */
+.comma-fp-side .comma-fp-daily-row {
+  --color-avatar-bg: color-mix(
+    in srgb,
+    var(--comma-chrome-ink) var(--shell-ink-selected),
+    var(--comma-chrome-bg)
+  );
+  --comma-face-ring: var(--comma-chrome-bg);
+}
+
+.comma-fp-side
+  .comma-fp-daily-row-shell[data-menu-open="true"]
+  .comma-fp-daily-row--has-actions {
+  --comma-face-ring: color-mix(
+    in srgb,
+    var(--comma-chrome-ink) var(--shell-ink-hover),
+    var(--comma-chrome-bg)
+  );
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-fp-side
+    :is(
+      .comma-fp-daily-row:hover:not(:disabled),
+      .comma-fp-daily-row-shell:hover .comma-fp-daily-row--has-actions
+    ) {
+    --comma-face-ring: color-mix(
+      in srgb,
+      var(--comma-chrome-ink) var(--shell-ink-hover),
+      var(--comma-chrome-bg)
+    );
+  }
+}
+
+.comma-fp-side .comma-fp-daily-footer-action {
+  min-height: var(--comma-chrome-footer-height);
+}
+
+.comma-fp-side .comma-fp-daily-connect {
+  background: var(--comma-chrome-surface);
+}

@@ -1,0 +1,225 @@
+// Wave 2 state tests:
+// - resolve_router_media_target_task 4-level deterministic resolution + zero guessing
+// - source_blob_uuid cross-surface deduplication & Router Chat -> Task whiteboard pin
+// - Task Properties batch apply (4-way concurrency cap, partial failure resilience, single SaveBoard, double-click lock)
+
+import "comma_board"
+import "signals"
+
+fn w2_model() -> (AppModel, Array[WorkCmd]) {
+  let m = AppModel::new(chat=[], tasks=[])
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("whiteboardEnabled", "true"))))
+  let cmds : Array[WorkCmd] = []
+  let _ = m.on_effect(fn(fx : Effect) {
+    match fx {
+      Effect::More(MoreCmd::Work(cmd)) => cmds.push(cmd)
+      _ => ()
+    }
+  })
+  (m, cmds)
+}
+
+test "Wave 2: resolve_router_media_target_task strictly follows 4-level resolution and never guesses unrelated tasks" {
+  let (m, _) = w2_model()
+  let home_msgs : Array[Message] = [
+    Message::{ id: "m0", from: "", at_ms: 100L, parts: [Part::Said("old request")] },
+    Message::{ id: "m1", from: "Comma", at_ms: 200L, parts: [Part::TaskCard("t_old")] },
+    Message::{ id: "m2", from: "", at_ms: 300L, parts: [Part::Said("unrelated question")] },
+    Message::{ id: "m3", from: "Comma", at_ms: 400L, parts: [Part::Markdown("here is a standalone chart")] },
+    Message::{ id: "m4", from: "Comma", at_ms: 500L, parts: [Part::TaskCard("t_inline"), Part::Markdown("img")] },
+    Message::{ id: "m5", from: "Comma", at_ms: 600L, parts: [Part::TaskMention("Started", "t_parent", "")] },
+    Message::{ id: "m6", from: "Comma", at_ms: 700L, parts: [Part::Markdown("reply image")] },
+    Message::{ id: "m7", from: "", at_ms: 800L, parts: [Part::Said("thread root")] },
+    Message::{ id: "m8", from: "Comma", at_ms: 900L, parts: [Part::TaskCard("t_thread")] },
+    Message::{ id: "m9", from: "Comma", at_ms: 1000L, parts: [Part::Markdown("thread image")] },
+    Message::{ id: "m10", from: "", at_ms: 1100L, parts: [Part::Said("next prompt")] },
+    Message::{ id: "m11", from: "Comma", at_ms: 1200L, parts: [Part::TaskCard("t_run")] },
+    Message::{ id: "m12", from: "Comma", at_ms: 1300L, parts: [Part::Markdown("contiguous image")] },
+  ]
+  m.chat.set(home_msgs)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatReplies([
+    ReplyLink::{ message: "m6", reply_to: "m5", thread_root: "m5" },
+    ReplyLink::{ message: "m8", reply_to: "m7", thread_root: "m7" },
+    ReplyLink::{ message: "m9", reply_to: "m7", thread_root: "m7" },
+  ]))))
+
+  // Level 1: inline Task card
+  debug_assert(resolve_router_media_target_task(m, "m4") == Some("t_inline"), "Level 1 inline TaskCard")
+  // Level 2: direct reply_to
+  debug_assert(resolve_router_media_target_task(m, "m6") == Some("t_parent"), "Level 2 direct reply_to")
+  // Level 3: shared thread_root earlier assistant message
+  debug_assert(resolve_router_media_target_task(m, "m9") == Some("t_thread"), "Level 3 same reply thread")
+  // Level 4: contiguous preceding assistant run without reply_to
+  debug_assert(resolve_router_media_target_task(m, "m12") == Some("t_run"), "Level 4 contiguous assistant run")
+  // Level 5: stops at user message m2 -> never guesses t_old!
+  debug_assert(resolve_router_media_target_task(m, "m3") is None, "Level 5 stops at user message, zero guessing")
+  debug_assert(resolve_router_media_target_task(m, "missing") is None, "unknown message returns None")
+}
+
+test "Wave 2: Router Chat media opens target Task whiteboard, pins from home_conv_id, and deduplicates across surfaces via source_blob_uuid" {
+  let (m, cmds) = w2_model()
+  let task_id = "t_design"
+  let bid = default_conversation_board_id(task_id)
+  let slot = m.board_slot(bid, title="Whiteboard", conversation_id=task_id)
+  slot.load_state = BoardLoadState::Loaded
+
+  // Feed blob UUID for Router Chat attachment att:m_router:0
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatFileBlobs([
+    ("att:m_router:0", "blob-cross-surface-99"),
+  ]))))
+
+  // Open from Router Chat -> targets task_id, pins from home_conv_id ("conv_home_1")
+  let got_bid = m.open_or_focus_media_in_board(
+    task_id,
+    "hero.png",
+    "",
+    "att:m_router:0",
+    "image/png",
+    1200,
+    800,
+    "m_router",
+    0,
+    false,
+    0,
+    1000L,
+    source_conversation_id="conv_home_1",
+  )
+  debug_assert(got_bid == bid, "opened target task board")
+  debug_assert(signals::untracked(fn() { m.route.get() }) == Route::Chat(task_id), "navigated to target Task route")
+  let mut pin_key = ""
+  let mut pin_conv = ""
+  for c in cmds {
+    match c {
+      WorkCmd::PinBoardFile(pk, conv, msg, idx) => {
+        pin_key = pk
+        pin_conv = conv
+        debug_assert(msg == "m_router" && idx == 0, "pinned router message attachment")
+      }
+      _ => ()
+    }
+  }
+  debug_assert(pin_key != "" && pin_conv == "conv_home_1", "PinBoardFile used home source_conversation_id")
+
+  // Complete wb_pin -> node inserted with source_blob_uuid
+  let pinned_path = "/uploads/aaaaaaaaaaaaaaaaaaaaaa-hero.png"
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Work(WorkFeed::Ended(WorkEnd::{
+    op: "wb_pin",
+    task: "",
+    key: pin_key,
+    ok: true,
+    status: 200,
+    code: "",
+    words: "",
+    says: [("path", pinned_path), ("name", "hero.png")],
+  })))))
+  debug_assert(slot.engine.doc.nodes.length() == 1, "1 node inserted")
+  debug_assert(slot.engine.doc.nodes[0].asset.source_blob_uuid == "blob-cross-surface-99", "source_blob_uuid persisted on BoardAsset")
+
+  // Now open the SAME media from Task Chat with different message_id & empty path, matching only by source_blob_uuid -> zero new PinBoardFile, zero new node!
+  cmds.clear()
+  let _ = m.open_or_focus_media_in_board(
+    task_id,
+    "hero.png",
+    "",
+    "att:m_task_copy:0",
+    "image/png",
+    1200,
+    800,
+    "m_task_copy",
+    0,
+    false,
+    0,
+    2000L,
+    source_blob_uuid="blob-cross-surface-99",
+  )
+  let mut saw_extra_pin = false
+  for c in cmds {
+    if c is WorkCmd::PinBoardFile(_, _, _, _) { saw_extra_pin = true }
+  }
+  debug_assert(!saw_extra_pin, "no redundant PinBoardFile when matched by source_blob_uuid")
+  debug_assert(slot.engine.doc.nodes.length() == 1, "still 1 node after cross-surface dedup")
+  debug_assert(slot.engine.selected == [slot.engine.doc.nodes[0].id], "existing node focused & selected")
+}
+
+test "Wave 2: apply_task_media_to_whiteboard caps 4 concurrent pins, skips single failure, prevents double-click, and emits exactly 1 SaveBoard" {
+  let (m, cmds) = w2_model()
+  let task_id = "t_batch"
+  let bid = default_conversation_board_id(task_id)
+  let slot = m.board_slot(bid, title="Whiteboard", conversation_id=task_id)
+  slot.load_state = BoardLoadState::Loaded
+
+  // Messages: user msg u1 (must be ignored), agent msgs a1, a2 with 5 generated media items (4 images + 1 video) + 1 local uploading file (ignored).
+  m.threads.set([(task_id, [
+    Message::{ id: "u1", from: "", at_ms: 100L, parts: [Part::Said("make 5")] },
+    Message::{ id: "a1", from: "Comma", at_ms: 200L, parts: [Part::Markdown("batch 1")] },
+    Message::{ id: "a2", from: "Comma", at_ms: 300L, parts: [Part::Markdown("batch 2")] },
+  ])])
+  let mk_f = fn(msg : String, idx : Int, name : String, kind : String, local : Bool) {
+    ChatFile::{ message: msg, index: idx, name, mime: if kind == "video" { "video/mp4" } else { "image/png" }, kind, path: "", size: 100L, local, hosted: false }
+  }
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatFiles([
+    mk_f("u1", 0, "user.png", "image", false),
+    mk_f("a1", 0, "img1.png", "image", false),
+    mk_f("a1", 1, "img2.png", "image", false),
+    mk_f("a1", 2, "uploading.png", "image", true),
+    mk_f("a2", 0, "img3.png", "image", false),
+    mk_f("a2", 1, "img4.png", "image", false),
+    mk_f("a2", 2, "clip5.mp4", "video", false),
+  ]))))
+  debug_assert(m.task_generated_media(task_id).length() == 5, "5 generated non-local media items extracted")
+  debug_assert(m.task_unapplied_media(task_id).length() == 5, "all 5 unapplied initially")
+
+  // Trigger batch apply -> double-click guard rejects second call; at most 4 pins dispatched initially!
+  debug_assert(m.apply_task_media_to_whiteboard(task_id, 1000L), "batch apply started")
+  debug_assert(m.is_board_batch_applying(task_id), "batch applying lock active")
+  debug_assert(!m.apply_task_media_to_whiteboard(task_id, 1001L), "double-click blocked while in-flight")
+
+  let pin_keys : Array[String] = []
+  for c in cmds {
+    match c {
+      WorkCmd::PinBoardFile(pk, _, _, _) => pin_keys.push(pk)
+      _ => ()
+    }
+  }
+  debug_assert(pin_keys.length() == 4, "concurrency capped at 4 initial PinBoardFile commands, got \{pin_keys.length()}")
+
+  // Fail pin #2 (single failure must skip without blocking the rest), succeed pins #0, #1, #3 -> should pump pin #4!
+  let end_pin = fn(pk : String, ok : Bool, suffix : String) {
+    let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Work(WorkFeed::Ended(WorkEnd::{
+      op: "wb_pin",
+      task: "",
+      key: pk,
+      ok,
+      status: if ok { 200 } else { 500 },
+      code: if ok { "" } else { "err" },
+      words: "",
+      says: if ok { [("path", "/uploads/aaaaaaaaaaaaaaaaaaaa" + suffix + ".png"), ("name", suffix)] } else { [] },
+    })))))
+  }
+  end_pin(pin_keys[0], true, "01-a")
+  // Now 5th pin should have been pumped!
+  let mut fifth_pk = ""
+  for c in cmds {
+    match c {
+      WorkCmd::PinBoardFile(pk, _, _, _) if !pin_keys.contains(pk) => fifth_pk = pk
+      _ => ()
+    }
+  }
+  debug_assert(fifth_pk != "", "5th pin pumped as soon as a slot freed")
+  end_pin(pin_keys[1], false, "fail") // skipped!
+  end_pin(pin_keys[2], true, "03-c")
+  end_pin(pin_keys[3], true, "04-d")
+  end_pin(fifth_pk, true, "05-e")
+
+  debug_assert(!m.is_board_batch_applying(task_id), "lock released after finalize")
+  debug_assert(slot.engine.doc.nodes.length() == 4, "4 succeeded nodes inserted atomically (1 failed skipped)")
+  debug_assert(slot.engine.selected.length() == 4, "all 4 newly inserted nodes selected")
+  let mut save_count = 0
+  for c in cmds {
+    match c {
+      WorkCmd::SaveBoard(_, _, _, _) | WorkCmd::SaveBoardCollab(_, _, _, _, _, _) => save_count += 1
+      _ => ()
+    }
+  }
+  debug_assert(save_count == 1, "exactly 1 SaveBoard emitted for the whole batch, got \{save_count}")
+}

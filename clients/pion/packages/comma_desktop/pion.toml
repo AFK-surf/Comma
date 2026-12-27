@@ -19,6 +19,7 @@ comma_tokens = { workspace = true }
 comma_icons = { workspace = true }
 comma_i18n = { workspace = true }
 comma_ui = { workspace = true }
+comma_liquid = { workspace = true }
 comma_app_state = { workspace = true }
 comma_app = { workspace = true }
 comma_bridge = { workspace = true }

@@ -1773,7 +1773,7 @@ fn mini_app_task_review_version(m : comma_app_state::AppModel, conv_id : String,
   }
   let task_in_review = match comma_app_state::find_task(m.tasks.get(), conv_id) {
     Some(t) => t.state == comma_app_state::TaskState::NeedsReview
-    None => false
+    None => chat_task_ref(m, conv_id, "").state == comma_app_state::TaskState::NeedsReview
   }
   let mut feed_rv : Int64 = 0L
   let mut feed_in_review = false
@@ -1996,6 +1996,169 @@ fn mini_app_message_card(parent : view::View, m : comma_app_state::AppModel, car
         })
       })
     })
+  })
+}
+
+pub fn task_step_of(m : comma_app_state::AppModel, id : String) -> String {
+  for s in m.more.task_steps.get() {
+    if s.0 == id {
+      return s.1
+    }
+  }
+  ""
+}
+
+///|
+/// Dedicated placeholder card shown alongside a Comma App build Task while its first version is being built
+/// (`MiniAppBuildingCard` in `MiniAppCard.tsx`). Matches `mini_app_message_card` geometry: `width_xs` (384px),
+/// 240px launch stage with a 234px phone silhouette and subtle skeleton layout, plus a 64px footer with the app
+/// icon tile, title, live building status, and spinner.
+pub fn mini_app_building_card(parent : view::View, title : String, on_open : () -> Unit, status~ : () -> String = fn() { "" }) -> view::View {
+  let label = msg("mini_app_building_open") + " " + title
+  parent.box(fn(box_ : view::View) -> Unit {
+    let hovered = signals::signal(false)
+    let hand = comma_ui::eased_by(box_, fn() { hovered.get() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = box_
+      .width(view::Live::Is(Some(comma_tokens::width_xs)))
+      .max_width(view::Live::Is(Some(comma_tokens::width_xs)), within=true)
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .radius(view::Live::Is(comma_tokens::radius_2xl))
+      .clips(view::Live::Is(true))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
+    comma_ui::face(box_, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let _ = plain_button(box_, fn() { label }, on_open, fn(card_btn : view::View) -> Unit {
+      card_btn.reacts(fn() { comma_ui::lit(card_btn, fn() { true }) }, fn(v : Bool) { hovered.set(v) })
+      let _ = card_btn.min_width(view::Live::Is(Some(0.0)))
+      // 240px launch stage (`COVER_HEIGHT = 240`), `pt-xl`, 234px phone silhouette (`390 * 0.6`).
+      let _ = card_btn.box(fn(stage : view::View) -> Unit {
+        let _ = stage
+          .height(view::Live::Is(Some(240.0)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::End))
+          .padding(view::Live::Is((0.0, comma_tokens::space_xl, 0.0, 0.0)))
+          .corners(view::Live::Is(Some((comma_tokens::radius_2xl, comma_tokens::radius_2xl, 0.0, 0.0))))
+          .clips(view::Live::Is(true))
+          .ground(view::Live::By(fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_quaternary, hand.shown(stage), c.bg_tertiary) }))
+        let _ = stage.box(fn(phone : view::View) -> Unit {
+          let _ = phone
+            .width(view::Live::Is(Some(234.0)))
+            .height(view::Live::Is(Some(240.0 - comma_tokens::space_xl)))
+            .gap(view::Live::Is(comma_tokens::space_md))
+            .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, 0.0)))
+            .clips(view::Live::Is(true))
+          comma_ui::face(phone, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+          let _ = phone.corners(view::Live::Is(Some((comma_tokens::radius_2xl, comma_tokens::radius_2xl, 0.0, 0.0))))
+          // Top bar skeleton
+          let _ = phone.box(fn(bar : view::View) -> Unit {
+            let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between))
+            let _ = bar.box(fn(p1 : view::View) -> Unit {
+              let _ = p1.width(view::Live::Is(Some(comma_ui::tw(12.0)))).height(view::Live::Is(Some(comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+            })
+            let _ = bar.box(fn(dot : view::View) -> Unit {
+              let _ = dot.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+            })
+          })
+          // Centered Comma App emblem + title/subtitle skeleton
+          let _ = phone.box(fn(hero : view::View) -> Unit {
+            let _ = hero.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((0.0, comma_tokens::space_xl, 0.0, comma_tokens::space_md)))
+            let _ = hero.box(fn(tile : view::View) -> Unit {
+              let _ = tile.width(view::Live::Is(Some(comma_ui::tw(10.0)))).height(view::Live::Is(Some(comma_ui::tw(10.0)))).radius(view::Live::Is(comma_tokens::radius_xl)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+              let _ = comma_ui::icon_node(tile, ic("SquareGridCircleIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_quaternary })
+            })
+            let _ = hero.box(fn(l1 : view::View) -> Unit {
+              let _ = l1.width(view::Live::Is(Some(comma_ui::tw(24.0)))).height(view::Live::Is(Some(comma_tokens::space_md + comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+            })
+            let _ = hero.box(fn(l2 : view::View) -> Unit {
+              let _ = l2.width(view::Live::Is(Some(comma_ui::tw(16.0)))).height(view::Live::Is(Some(comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+            })
+          })
+          // Content skeleton blocks
+          let _ = phone.box(fn(blocks : view::View) -> Unit {
+            let _ = blocks.gap(view::Live::Is(comma_tokens::space_sm))
+            let _ = blocks.box(fn(b1 : view::View) -> Unit {
+              let _ = b1.height(view::Live::Is(Some(comma_ui::tw(10.0)))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+            })
+            let _ = blocks.box(fn(pair : view::View) -> Unit {
+              let _ = pair.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+              let _ = pair.box(fn(c1 : view::View) -> Unit {
+                let _ = c1.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(comma_ui::tw(8.0)))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+              })
+              let _ = pair.box(fn(c2 : view::View) -> Unit {
+                let _ = c2.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(comma_ui::tw(8.0)))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+              })
+            })
+          })
+          // Single GPU-composited soft-gradient skeleton sheen overlay: paint-only (`offset` on 1 node,
+          // `laid == 0`, resident clock sleeps during the idle 35% pause and stays off under reduced motion).
+          let _ = phone.box(fn(sheen : view::View) -> Unit {
+            let period = comma_tokens::ms_loading_shine
+            let band_w = 140.0
+            let half_w = band_w / 2.0
+            let _ = sheen
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+              .row(view::Live::Is(true))
+              .width(view::Live::Is(Some(band_w)))
+              .points(view::Live::Is(false))
+              .offset(view::Live::By(fn() {
+                if ui::reduced_motion() {
+                  return (-band_w, 0.0)
+                }
+                let t = sheen.cycle_resident(period, wake_from=0.35 * period)
+                let u = if t <= 0.35 {
+                  0.0
+                } else {
+                  let s = (t - 0.35) / 0.65
+                  // Smooth cubic ease-in-out matching CSS cubic-bezier(0.4, 0, 0.2, 1)
+                  s * s * (3.0 - 2.0 * s)
+                }
+                (-band_w + u * (234.0 + band_w), 0.0)
+              }))
+            let _ = sheen.box(fn(left : view::View) -> Unit {
+              let _ = left
+                .width(view::Live::Is(Some(half_w)))
+                .points(view::Live::Is(false))
+                .gradient(view::Live::By(fn() {
+                  let white = 0xFFFFFFFFL
+                  let peak = if comma_ui::is_dark() { 0.07 } else { 0.60 }
+                  Some(paint::linear_gradient(from=comma_ui::alpha(white, 0.0), to=comma_ui::alpha(white, peak), angle=90.0))
+                }))
+            })
+            let _ = sheen.box(fn(right : view::View) -> Unit {
+              let _ = right
+                .width(view::Live::Is(Some(half_w)))
+                .points(view::Live::Is(false))
+                .gradient(view::Live::By(fn() {
+                  let white = 0xFFFFFFFFL
+                  let peak = if comma_ui::is_dark() { 0.07 } else { 0.60 }
+                  Some(paint::linear_gradient(from=comma_ui::alpha(white, peak), to=comma_ui::alpha(white, 0.0), angle=90.0))
+                }))
+            })
+          })
+        })
+      })
+      // 64px footer (`h-16`), `px-lg gap-md`: 40px icon tile, app title + building status, trailing spinner.
+      let _ = card_btn.box(fn(foot : view::View) -> Unit {
+        let _ = foot
+          .row(view::Live::Is(true))
+          .height(view::Live::Is(Some(64.0)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(comma_tokens::space_md))
+          .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+        let _ = foot.box(fn(rule : view::View) -> Unit {
+          let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+        })
+        let _ = foot.box(fn(tile : view::View) -> Unit {
+          let _ = tile.width(view::Live::Is(Some(comma_ui::tw(10.0)))).height(view::Live::Is(Some(comma_ui::tw(10.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_xl)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+          let _ = comma_ui::icon_node(tile, ic("SquareGridCircleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
+        })
+        let _ = foot.box(fn(meta : view::View) -> Unit {
+          let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(meta, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+          let _ = words_node(meta, fn() { let s = status(); if s != "" { s } else { msg("mini_app_building_status") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+        })
+      })
+    }, hover_ground=false)
   })
 }
 

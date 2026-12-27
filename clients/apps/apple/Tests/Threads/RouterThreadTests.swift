@@ -992,7 +992,7 @@ import CommaCore
         XCTAssertEqual(plain.subtitle, "Sent two reminders.")
         XCTAssertNil(plain.footer)
         XCTAssertEqual(item(task([:], status: "completed")).subtitle, String(localized: TaskBucket.done.label))
-        XCTAssertEqual(item(task([:], status: "completed")).badge, InboxBadge(icon: "central-circle-check-fill", tone: .success))
+        XCTAssertEqual(item(task([:], status: "completed")).badge, InboxBadge(icon: "central-circle-check-fill", tone: .success, shape: .round))
         // Asked from Slack: Slack's mark. Asked for by a person: their face.
         XCTAssertEqual(item(task(["origin": "slack"])).avatar, .origin("slack"))
         XCTAssertEqual(item(task(["origin": "task_request", "requestedBy": ["name": "Ada"]] as [String: Any])).avatar,
@@ -1007,7 +1007,7 @@ import CommaCore
         XCTAssertNil(made.footer)
         XCTAssertEqual(made.title, "Invoice reminders")
         XCTAssertEqual(made.subtitle, "Rotated keys on build-01.")
-        XCTAssertEqual(made.badge, InboxBadge(icon: "central-bubble-alert-fill", tone: .warning))
+        XCTAssertEqual(made.badge, InboxBadge(icon: "central-exclamation-circle-fill", tone: .warning, shape: .round))
         XCTAssertEqual(item(task(thread, status: "ready_for_review")).subtitle, String(localized: TaskBucket.needsReview.label))
 
         // Together: who spoke, with their face (the member's own name for their own words) and the people badge.
@@ -1057,6 +1057,8 @@ import CommaCore
         XCTAssertEqual(try alpha(avatar, at: CGPoint(x: 10, y: 16)), 255, "The avatar itself is solid")
         XCTAssertEqual(try alpha(avatar, at: CGPoint(x: 29, y: 29)), 255, "The badge fills the hole's middle")
         XCTAssertEqual(try alpha(InboxAvatarView(avatar: .origin(nil), badge: nil), at: gap), 255, "No badge, no hole")
+        let running = InboxAvatarView(avatar: .origin(nil), badge: .status(.inProgress, spins: false))
+        XCTAssertEqual(try alpha(running, at: CGPoint(x: 29, y: 29)), 0, "A loader has no ground")
 
         // Right to left, the badge and its hole stand together on the mirrored corner: the layout mirrors both.
         let mirrored = avatar.environment(\.layoutDirection, .rightToLeft)

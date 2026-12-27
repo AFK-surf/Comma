@@ -865,8 +865,7 @@ test "Cycle 20 parity: lazy task_progress_text_node step swaps, direct board_car
   let mh = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks=[])
   let th = page(mh, w=1440.0, h=900.0)
   th.run_shown(300.0)
-  let h_lbl = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
-  let hr = th.get(view::Role::Button, label=h_lbl).rect
+  let hr = seam_rect(th, msg("home_greet_panel"))
   th.move_to(hr.0 + hr.2 * 0.5, hr.1 + hr.3 * 0.5)
   th.run_shown(300.0)
   th.move_to(10.0, 10.0)

@@ -27,6 +27,7 @@ import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { Toggle } from "@comma/ui/components/toggle";
 import { Tooltip } from "@comma/ui/components/tooltip";
 import { useRef, type RefObject } from "react";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
 import { commaDriveSpaceRailWidth } from "../shellGeometry";
 import { useDriveContextMenu } from "./DriveItemMenu";
 import type { DriveSpace } from "./driveStore";
@@ -197,6 +198,7 @@ function DriveSpaceRow({
   space: DriveSpace;
 }) {
   const messages = useCommaMessages();
+  const homeSpaces = useHomeSpacesEnabled();
   const rowRef = useRef<HTMLDivElement | null>(null);
   const menu = useDriveContextMenu();
 
@@ -205,7 +207,8 @@ function DriveSpaceRow({
       <div
         className={cx(
           // Instant hover, like the file rows beside it.
-          "group/drive-space relative flex h-7 w-full min-w-0 cursor-default items-center gap-md rounded-md px-md py-xs text-left outline-none",
+          "group/drive-space relative flex h-7 w-full min-w-0 cursor-default items-center gap-md rounded-md text-left outline-none",
+          homeSpaces ? "px-lg" : "px-md py-xs",
           "focus-visible:shadow-focus-gray",
           active || menu.isOpen
             ? "bg-sidebar-bg-item text-sidebar-text-highlight"
@@ -308,12 +311,17 @@ export function DriveSpaceRail({
   spaces: readonly DriveSpace[];
 }) {
   const messages = useCommaMessages();
+  const homeSpaces = useHomeSpacesEnabled();
   const railRef = useRef<HTMLElement | null>(null);
   const railMenu = useDriveContextMenu();
   return (
     <nav
       aria-label={messages.drive_spaces()}
-      className="flex shrink-0 flex-col border-r-[0.5px] border-primary"
+      className={
+        homeSpaces
+          ? "flex min-h-0 flex-1 flex-col"
+          : "flex shrink-0 flex-col border-r-[0.5px] border-primary"
+      }
       data-testid="drive-space-rail"
       onContextMenu={(event) => {
         // Rows stop propagation of their own right click; anything that
@@ -325,14 +333,24 @@ export function DriveSpaceRail({
         );
       }}
       ref={railRef}
-      // The Drive route's slot sizes the rail, which the reader may widen (`railResize.tsx`).
-      style={{
-        flexBasis: `var(--comma-drive-space-rail-width, ${commaDriveSpaceRailWidth}px)`,
-        width: `var(--comma-drive-space-rail-width, ${commaDriveSpaceRailWidth}px)`,
-      }}
+      // The page's sidebar is as wide as the rail; elsewhere the Drive route's slot sizes it, which the reader may
+      // widen (`railResize.tsx`).
+      style={
+        homeSpaces
+          ? undefined
+          : {
+              flexBasis: `var(--comma-drive-space-rail-width, ${commaDriveSpaceRailWidth}px)`,
+              width: `var(--comma-drive-space-rail-width, ${commaDriveSpaceRailWidth}px)`,
+            }
+      }
     >
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="flex flex-col gap-xxs px-md py-lg">
+      <ScrollArea
+        className="min-h-0 flex-1"
+        {...(homeSpaces ? { edgeEffect: "mask" as const } : {})}
+      >
+        <div
+          className={cx("flex flex-col gap-xxs", homeSpaces ? "py-xs" : "px-md py-lg")}
+        >
           {spaces.map((space) => (
             <DriveSpaceRow
               active={space.id === selectedSpaceId}

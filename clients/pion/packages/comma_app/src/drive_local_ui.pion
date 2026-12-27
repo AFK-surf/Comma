@@ -14,8 +14,6 @@ import "signals"
 import "ui"
 import "view"
 
-// Leading Drive toolbar controls when a local Synchronicity node is active:
-// device/version-policy filter menu + `DriveSyncPanel` trigger & popover.
 fn drive_local_toolbar_controls(
   lead : view::View,
   f : Frame,
@@ -23,23 +21,43 @@ fn drive_local_toolbar_controls(
   sync_picker_open : signals::Signal[Bool],
   sync_history_open : signals::Signal[Bool],
 ) -> Unit {
+  drive_sidebar_controls(lead, f, sync_open, sync_picker_open, sync_history_open, legacy=true)
+}
+
+// On the sidebar's header, over the folders, while a local Synchronicity node is active (DriveToolbar.tsx
+// `DriveSidebarControls`): whether this device keeps them (`DriveSyncPanel`'s trigger & popover), then whose copy they
+// show (the device/version-policy filter menu).
+fn drive_sidebar_controls(
+  lead : view::View,
+  f : Frame,
+  sync_open : signals::Signal[Bool],
+  sync_picker_open : signals::Signal[Bool],
+  sync_history_open : signals::Signal[Bool],
+  legacy~ : Bool = false,
+) -> Unit {
   let m = f.model
   lead.show(fn() { m.ui.drive_local.get().is_active() }, fn(box : view::View) -> Unit {
     let _ = box.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-    // Device & version-policy filter menu (`DriveFilterMenu`)
-    drive_filter_menu(box, f)
+    if legacy {
+      drive_filter_menu_legacy(box, f)
+    }
     // (`DriveRoute.tsx` `localSyncAvailable={nodeReady}`: the sync pill and its panel only while the node is ready)
     box.show(fn() { m.ui.drive_local.get().is_ready() }, fn(box : view::View) -> Unit {
-      // `DriveSyncPanel` trigger pill
+      // `DriveSyncPanel` trigger
       let sync_btn = plain_button(box, fn() {
         if m.ui.drive_local.get().local_sync_enabled { msg("drive_sync_on") } else { msg("drive_sync_off") }
       }, fn() {
         comma_ui::cause(fn() { sync_open.set(!signals::untracked(fn() { sync_open.get() })) })
       }, fn(b : view::View) {
-        let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+        let hand = comma_ui::eased_by(b, fn() { (if legacy { false } else { sync_open.get() }) || comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
         let enabled = fn() { m.ui.drive_local.get().local_sync_enabled }
-        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).padding(comma_ui::inside_border(b, comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))
-        comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary, hand.shown(b), c.button_secondary_bg) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        if legacy {
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).padding(comma_ui::inside_border(b, comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))
+          comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary, hand.shown(b), c.button_secondary_bg) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        } else {
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_ui::tw(6.0)))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+          comma_ui::face(b, fn() { comma_tokens::radius_sm }, fn() { comma_ui::row_ground(false, hand.shown(b)) })
+        }
         b.switch_by(enabled, fn(ic_slot : view::View, on : Bool) -> Unit {
           let _ = comma_ui::icon_node(ic_slot, ic(if on { "CloudCheckIcon" } else { "CloudOffIcon" }), comma_tokens::space_xl, fn() {
             let c = comma_ui::colors()
@@ -50,7 +68,11 @@ fn drive_local_toolbar_controls(
           let _ = w.padding(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0)))
           let _ = words_node(w, fn() { if enabled() { msg("drive_sync_on") } else { msg("drive_sync_off") } }, comma_tokens::type_mini, fn() {
             let c = comma_ui::colors()
-            if enabled() { c.fg_success_primary } else { c.button_secondary_fg }
+            if legacy {
+              if enabled() { c.fg_success_primary } else { c.button_secondary_fg }
+            } else {
+              c.text_secondary
+            }
           }, weight=comma_tokens::weight_medium, max_lines=1)
         })
       })
@@ -529,9 +551,9 @@ fn drive_versions_panel(parent : view::View, m : comma_app_state::AppModel, fl :
   })
 }
 
-// (DriveToolbar.tsx `DriveFilterMenu`: one icon-only Filter2Icon button (`taskToolbarIconButtonClassName`), `bg-tertiary
-// text-primary` while the listing is read from a device other than this one or under the strict policy (`isFiltered`).
-// Its menu (`w-56 bg-popup-secondary px-sm py-sm shadow-2xl`, `spacing.xs` under it at its start) names what can be
+// (DriveToolbar.tsx `DriveFilterMenu`: one icon-only secondary button in the canvas's header, as high as those beside it
+// (`driveSecondaryButton size-7 p-0!`, Filter2Icon `size-4 text-quaternary`), `bg-tertiary` while the listing is read from a device other than this one or under the strict policy (`isFiltered`).
+// Its menu (`w-56 bg-popup-secondary px-sm py-sm shadow-2xl`, `placement="bottom end"`, `spacing.xs` under it) names what can be
 // filtered: Device (DevicesIcon) and Conflicts (BranchIcon), each row `h-8` showing what is in force and a chevron
 // (`shortcut`: `text-xs text-quaternary` + ChevronRightSmallIcon `size-4`, `gap-xs`), opening its single-select panel
 // at its end, level with its top (`offset={0} placement="right top"`) after the submenu's wait.)
@@ -543,7 +565,24 @@ fn drive_filter_menu(box : view::View, f : Frame) -> Unit {
     let loc = m.ui.drive_local.get()
     loc.origin_device_id != loc.own_device_id() || loc.version_policy != comma_app_state::DriveVersionPolicy::PolicyNewest
   }
+  let btn = drive_button(box, msg("drive_filters"), false, lead="Filter2Icon", fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, glyph_only=true, on=filtered)
+  drive_filter_float(f, btn, open, close, along=view::Along::End)
+}
+
+fn drive_filter_menu_legacy(box : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
+  let filtered = fn() {
+    let loc = m.ui.drive_local.get()
+    loc.origin_device_id != loc.own_device_id() || loc.version_policy != comma_app_state::DriveVersionPolicy::PolicyNewest
+  }
   let btn = toolbar_icon_button(box, "Filter2Icon", fn() { msg("drive_filters") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=filtered)
+  drive_filter_float(f, btn, open, close, along=view::Along::Start)
+}
+
+fn drive_filter_float(f : Frame, btn : view::View, open : signals::Signal[Bool], close : () -> Unit, along~ : view::Along = view::Along::End) -> Unit {
+  let m = f.model
   let h = f.layer.holder(btn)
   let subs : Array[comma_ui::SubmenuGroup] = []
   h.reacts(fn() { open.get() }, fn(o : Bool) {
@@ -555,7 +594,7 @@ fn drive_filter_menu(box : view::View, f : Frame) -> Unit {
   h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Dismiss") })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
     let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
-    let _ = p.beside(btn.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs)
+    let _ = p.beside(btn.id(), side=view::Side::Bottom, along~, offset=comma_tokens::space_xs)
     let _ = p.width(view::Live::Is(Some(comma_ui::tw(56.0)))).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
     filter_surface(p, e)
     subs.clear()

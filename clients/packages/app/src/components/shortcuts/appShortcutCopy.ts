@@ -50,6 +50,10 @@ const copyMessages: Record<AppShortcutId, { title: Message; description: Message
     title: messages.settings_history_forward,
     description: messages.settings_history_forward_description,
   },
+  "toggle-page-sidebar": {
+    title: messages.settings_toggle_page_sidebar,
+    description: messages.settings_toggle_page_sidebar_description,
+  },
   "toggle-right-sidebar": {
     title: messages.settings_toggle_right_sidebar,
     description: messages.settings_toggle_right_sidebar_description,

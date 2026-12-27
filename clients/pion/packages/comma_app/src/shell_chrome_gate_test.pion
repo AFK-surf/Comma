@@ -41,8 +41,9 @@ test "right sidebar toggle switches outlined and filled icon" {
     for d in t.drawn() {
       if d.x >= r.0 - 2.0 && d.x <= r.0 + r.2 + 2.0 && d.y >= r.1 - 2.0 && d.y <= r.1 + r.3 + 2.0 {
         match d.image {
-          Some((k, _, _)) => return k
-          None => ()
+          // (both glyphs are there, the one shown over the other faded out)
+          Some((k, _, _)) if d.alpha > 0.5 => return k
+          _ => ()
         }
       }
     }

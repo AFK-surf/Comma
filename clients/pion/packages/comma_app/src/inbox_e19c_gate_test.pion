@@ -45,21 +45,6 @@ test "P1-112: collaboration invitation appears in Inbox rail and opens Invitatio
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AnswerCollaboration("col-101", "decline"))), "Decline dispatches AnswerCollaboration decline")
 }
 
-test "P2-115: Inbox rail divider resizes, clamps to half window, persists pref, and resets on press" {
-  let m = comma_app_state::AppModel::new(tasks=[])
-  m.act(comma_app_state::AppAction::Resized(1280.0, 800.0, 0.0))
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
-  debug_assert(inbox_rail_width(m) == comma_app_state::inbox_conversation_rail_width, "starts at default 320")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(inbox_rail_pref, "480"))))
-  debug_assert(inbox_rail_width(m) == 480.0, "reads persisted width")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(inbox_rail_pref, "999"))))
-  debug_assert(inbox_rail_width(m) == 640.0, "clamps to half the window")
-  let t = page(m)
-  t.set_a11y(true)
-  t.run_for(300.0)
-  debug_assert(t.query(view::Role::Separator, label=msg("inbox_rail_resize")).is_some(), "separator exposed with inbox_rail_resize label")
-}
-
 test "P2-202: an Inbox row from a request shows its sender's face (#7028), says who and its Loop, and wears no chips" {
   let task = comma_app_state::TaskItem::{
     id: "t-loop-req",

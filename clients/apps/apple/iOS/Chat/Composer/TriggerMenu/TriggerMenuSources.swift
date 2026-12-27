@@ -27,6 +27,7 @@ struct TriggerMenuItem: Identifiable, Equatable {
         /// One of the choices behind a model's row: its default (nil) or a thinking effort it takes.
         case effort(MentionModel, effort: String?)
         case skill(Skill)
+        case tool(id: String, icon: String, insertion: String)
         case command(name: String, body: String)
     }
 
@@ -77,8 +78,13 @@ enum TriggerMenuSources {
         case .skill:
             let skills = TriggerMenuSection(id: "workspace-skills", title: "Skills", items: skillItems(input, match: match),
                                             loading: input.skillsLoading && input.skills.isEmpty)
-            all = input.isRouter ? [TriggerMenuSection(id: "salix-commands", title: "Agent commands",
-                                                       items: commandItems, loading: false), skills] : [skills]
+            all = input.isRouter
+                ? [
+                    TriggerMenuSection(id: "tools", title: "Tools", items: toolItems, loading: false),
+                    TriggerMenuSection(id: "salix-commands", title: "Agent commands", items: commandItems, loading: false),
+                    skills,
+                ]
+                : [skills]
         }
         return all.compactMap { section in
             let items = ComposerMenuFilter.filter(section.items, query: match.query) { $0.candidate }
@@ -159,6 +165,25 @@ enum TriggerMenuSources {
                                                                     searchText: skill.skillID,
                                                                     description: detail ?? skill.location))
         }
+    }
+
+    private static var toolItems: [TriggerMenuItem] {
+        let label = String(localized: "New app")
+        let detail = String(localized: "Build a Comma App")
+        return [
+            TriggerMenuItem(
+                kind: .tool(id: "mini-app-builder", icon: "icon-square-grid", insertion: "/mini-app-builder"),
+                id: "tool-mini-app-builder",
+                label: label,
+                detail: detail,
+                candidate: ComposerMenuCandidate(
+                    id: "tool-mini-app-builder",
+                    label: label,
+                    searchText: "mini-app-builder new-app",
+                    description: detail
+                )
+            )
+        ]
     }
 
     private static var commandItems: [TriggerMenuItem] {

@@ -1,13 +1,14 @@
-// Shell chrome state gates: the Inbox list page keeps its left rail down to its 320px floor while an open conversation
-// needs 560px (P2-079).
+// Shell chrome state gates: the least a route's content gets beside the icon rail and the Chat Sidebar.
 
-test "Inbox breakpoint: route content minimums keep the fixed 44px rail across narrow and wide frames" {
-  debug_assert(Route::Place(Nav::Inbox).content_min_width() == inbox_conversation_rail_width, "Inbox list min width is 320")
-  debug_assert(Route::InboxOpen("req-1").content_min_width() == inbox_conversation_rail_width + default_primary_content_min_width, "InboxOpen min width is 560")
+import "comma_tokens"
+
+test "a page with a sidebar keeps its canvas's least; every other page the default" {
+  for r in [Route::Home, Route::Chat("c-1"), Route::Place(Nav::Inbox), Route::InboxOpen("req-1"), Route::Place(Nav::People), Route::Place(Nav::Drive)] {
+    debug_assert(r.content_min_width() == comma_tokens::shell_canvas_min_width, "the canvas's 425")
+  }
+  debug_assert(Route::Place(Nav::Apps).content_min_width() == default_primary_content_min_width, "Apps: 240")
   let m = AppModel::new(route=Route::Place(Nav::Inbox), w=560.0, h=800.0)
-  debug_assert(m.route_width() == 560.0 - left_rail_width - 4.0, "at 560px, Inbox list reserves the fixed 44px rail + 4px gutter")
+  debug_assert(m.route_width() == 560.0 - left_rail_width - 4.0, "at 560 the icon rail and the gutter stay")
   m.dispatch(AppAction::Navigate(Route::InboxOpen("req-1"))) |> ignore
-  debug_assert(m.route_width() == 560.0 - left_rail_width - 4.0, "at 560px, InboxOpen still keeps the fixed 44px rail")
-  m.dispatch(AppAction::Resized(left_rail_width + inbox_conversation_rail_width + default_primary_content_min_width + 4.0, 800.0, 0.0)) |> ignore
-  debug_assert(m.route_width() == inbox_conversation_rail_width + default_primary_content_min_width, "at 608px, InboxOpen gets its full 560px beside the 44px rail")
+  debug_assert(m.route_width() == 560.0 - left_rail_width - 4.0, "and with a conversation open")
 }

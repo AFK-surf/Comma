@@ -169,6 +169,30 @@ export function collaborationTaskPath({ groupId, conversationId }: TaskRef): str
   return route`/v1/comma/collaborations/${groupId}/${conversationId}`;
 }
 
+/**
+ * Whether a Task's `/uploads/<name>` whiteboard asset belongs to a foreign host Group (cross-workspace
+ * collaborator), so reads must go through `/v1/comma/collaborations/:group/:task/whiteboard/uploads/:name`
+ * instead of the host's `/v1/comma/groups/:group/uploads/:name`.
+ */
+export function isCollaboratorWhiteboardUpload(
+  ctx: Ctx,
+  task: TaskRef,
+  activeWorkspaceId?: () => string | undefined
+): boolean {
+  const key = taskKey(task);
+  if (memberTasks.get(ctx)?.has(key)) return true;
+  if (hostedTogether.get(ctx)?.has(key)) return false;
+  const account = ctx.session.current();
+  const workspaces = workspaceRegistries.get(ctx);
+  if (!account || !workspaces) return false;
+  const activeWs = workspaces.resolve(activeWorkspaceId?.() ?? "").workspace;
+  if (!activeWs) return false;
+  if (activeWs.groupId === task.groupId) return false;
+  const ownGroups = workspaces.list(account);
+  if (ownGroups?.some((w) => w.group_id === task.groupId)) return false;
+  return true;
+}
+
 export class Collaborations {
   readonly #ctx: Ctx;
   readonly #live: Live;

@@ -10,7 +10,7 @@
  * below, or the base level for a change ui.create cannot see in a widget.
  * `pnpm generate:card-contract` then renders the levels for ui.create.
  */
-export const dynamicUiLevel = 4;
+export const dynamicUiLevel = 5;
 
 /**
  * The level every widget needs. Level 1 is the runtime of release v1.0.14,
@@ -30,6 +30,9 @@ export const dynamicUiFeatureLevels = {
   placeMap: 3,
   // Declarative native view tree (`payload.view`) with reactive state.
   viewTree: 4,
+  // A view with a level 5 part: `inset`, `list`, `$size` conditions, `expand`,
+  // or `{$state}` in a request. An older runtime would hide or drop it.
+  viewWidget: 5,
 } as const;
 
 /** Whether this client's runtime shows a widget of that version. */

@@ -132,6 +132,17 @@ export function taskItem(
           },
         }
       : {}),
+    ...(conversation.mini_app?.app_id
+      ? {
+          miniApp: {
+            appId: conversation.mini_app.app_id,
+            ...(conversation.mini_app.name ? { name: conversation.mini_app.name } : {}),
+            ...(conversation.mini_app.latest_version !== undefined
+              ? { latestVersion: conversation.mini_app.latest_version }
+              : {}),
+          },
+        }
+      : {}),
     labels: conversation.labels ?? [],
     ...(conversation.pull_request ? { pullRequest: conversation.pull_request } : {}),
     ...(conversation.client_platform === undefined

@@ -10,7 +10,9 @@ import {
   HomeRouterThreadProvider,
   useRouterThreadHost,
 } from "../../router-threads/routerThreadHost";
+import { HomeDesk } from "../HomeDesk";
 import { HomeFirstPrinciples } from "../HomeFirstPrinciples";
+import { HomeSpacesScope } from "../../homeSpacesFlag";
 import { RouterThreadsOn } from "../../../test/routerThreadsOn";
 
 let clock: VirtualUiClock;
@@ -51,10 +53,25 @@ interface Frame {
   surfaceOpacity: string | undefined;
 }
 
+/** Each Home, and where its Greeting stands. */
+const homes = [
+  {
+    greetPanel: () => document.querySelector<HTMLElement>("#comma-home-greet-panel")!,
+    Home: HomeFirstPrinciples,
+    homeSpaces: false,
+  },
+  {
+    greetPanel: () => screen.getByTestId("home-sidebar"),
+    Home: HomeDesk,
+    homeSpaces: true,
+  },
+];
+let greetPanel = homes[0]!.greetPanel;
+
 function frame(): Frame {
   const chat = document.querySelector<HTMLElement>(".comma-home-chat")!;
   const chatBox = chat.getBoundingClientRect();
-  const greet = document.querySelector<HTMLElement>("#comma-home-greet-panel")!;
+  const greet = greetPanel();
   const panel = document.querySelector<HTMLElement>("#comma-home-thread-panel");
   const surface = panel?.querySelector<HTMLElement>(
     ":scope > .comma-home-rail-surface"
@@ -86,8 +103,9 @@ const sliding = (frames: Frame[]) =>
     (f) => f.panelWidth !== undefined && f.panelWidth > 4 && f.panelWidth < 375
   );
 
-describe("Home's thread slide", () => {
+describe.each(homes)("Home's thread slide, Home Spaces $homeSpaces", (home) => {
   it("slides the thread in and out whole, the chat narrowing and widening with it", async () => {
+    greetPanel = home.greetPanel;
     installNativeBridgeMock({ self: { role: "main-window", windowId: "win_main" } });
     // Room for Greeting beside the chat, or for the 380px thread, not for both.
     render(
@@ -95,12 +113,14 @@ describe("Home's thread slide", () => {
         <CommaI18nProvider>
           <RouterThreadsOn>
             <HomeRouterThreadProvider target={target}>
-              <HomeFirstPrinciples
-                items={[]}
-                onExecute={vi.fn()}
-                renderRouterChat={() => <ThreadButtons />}
-                workspaceId="wsp_1"
-              />
+              <HomeSpacesScope enabled={home.homeSpaces}>
+                <home.Home
+                  items={[]}
+                  onExecute={vi.fn()}
+                  renderRouterChat={() => <ThreadButtons />}
+                  workspaceId="wsp_1"
+                />
+              </HomeSpacesScope>
             </HomeRouterThreadProvider>
           </RouterThreadsOn>
         </CommaI18nProvider>

@@ -625,6 +625,8 @@ export const chatUserMessageDisplaySchema = lazySchema(() =>
     ),
     /** The body is this command, shown as `/command`. */
     command: z.string().optional(),
+    /** True when the message carried a whiteboard selection reminder (compact quote image layout). */
+    fromWhiteboardSelection: z.boolean().optional(),
   })
 );
 
@@ -1223,6 +1225,7 @@ export const chatSendInputSchema = lazySchema(() =>
           bytes: z.instanceof(Uint8Array),
           name: z.string().min(1),
           size: z.number().int().nonnegative(),
+          type: z.string().min(1).max(255).optional(),
         })
       )
       .optional(),

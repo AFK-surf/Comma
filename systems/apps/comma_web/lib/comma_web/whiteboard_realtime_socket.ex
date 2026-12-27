@@ -296,15 +296,24 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
 
   def handle_info({:whiteboard_rev, %{board_id: board_id} = rev}, state)
       when board_id == state.board_id do
-    frame = %{
-      "t" => "rev",
-      "prev_rev" => rev[:prev_revision],
-      "rev" => rev[:revision],
-      "actor_id" => rev[:actor_id],
-      "conn_id" => rev[:conn_id]
-    }
+    same_actor? = is_binary(rev[:actor_id]) and rev[:actor_id] == state.user_id
+    same_conn? = is_binary(rev[:conn_id]) and rev[:conn_id] == state.conn_id
 
-    {:push, {:text, Jason.encode!(frame)}, %{state | revision: rev[:revision]}}
+    if same_actor? and same_conn? do
+      {:ok, %{state | revision: rev[:revision]}}
+    else
+      safe_conn_id = if same_conn?, do: nil, else: rev[:conn_id]
+
+      frame = %{
+        "t" => "rev",
+        "prev_rev" => rev[:prev_revision],
+        "rev" => rev[:revision],
+        "actor_id" => rev[:actor_id],
+        "conn_id" => safe_conn_id
+      }
+
+      {:push, {:text, Jason.encode!(frame)}, %{state | revision: rev[:revision]}}
+    end
   end
 
   def handle_info(:guest_revoked, %{is_guest: true} = state) do

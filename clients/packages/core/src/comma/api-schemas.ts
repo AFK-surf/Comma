@@ -468,6 +468,16 @@ export const commaConversationSchema = lazySchema(() =>
         .strip()
         .optional()
         .catch(undefined),
+      /** Set when this Task builds a Comma Mini App. */
+      mini_app: z
+        .object({
+          app_id: z.string().min(1).max(256),
+          name: z.string().min(1).max(256).optional(),
+          latest_version: z.number().int().positive().optional(),
+        })
+        .strip()
+        .optional()
+        .catch(undefined),
       /** Client platform of the requesting Comma session, when it was a Comma client. */
       client_platform: z.string().optional(),
       /** Who sent the Task Request this Task was accepted from (`origin` is `task_request`). */
@@ -537,6 +547,16 @@ export const commaConversationPreviewSchema = lazySchema(() =>
           kind: z.literal("stillfail"),
           device_id: z.string().min(1).max(256).optional(),
           workspace: z.string().min(1).max(256).optional(),
+        })
+        .strip()
+        .optional()
+        .catch(undefined),
+      /** Set when this Task builds a Comma Mini App. */
+      mini_app: z
+        .object({
+          app_id: z.string().min(1).max(256),
+          name: z.string().min(1).max(256).optional(),
+          latest_version: z.number().int().positive().optional(),
         })
         .strip()
         .optional()

@@ -89,6 +89,7 @@ let chat_menus : ui::Context[Option[ChatMenus]] = ui::Context::new(fn() { None }
 
 // Tells what is made in `v` from here on that it is conversation `thread`'s.
 fn provide_chat_menus(v : view::View, model : comma_app_state::AppModel, thread : String) -> Unit {
+  if in_tray_chat(v) { return }
   let menus = ChatMenus::new(model, thread, v)
   chat_menus.provide_is(v, Some(menus))
   // (`lifetimeRef`: left, its page kept or not, what its entries still wait for is let go of and nothing is said of it)
@@ -202,16 +203,17 @@ pub fn link_menu_act(m : comma_app_state::AppModel, url : String, what : String)
 }
 
 // The links of `runs` in `w`, words of a message: tapped, `tap`; asked for a menu, the link's, and beside them their
-// message's; the Task `mention` names, its own.
-fn message_links(w : view::View, runs : () -> Array[text::Run], tap : (String) -> Unit, mention? : BubbleMention) -> ui::RunsLinks {
+// message's. Each Task's capsule opens its own menu.
+fn message_links(w : view::View, runs : () -> Array[text::Run], tap : (String) -> Unit, mentions~ : Array[BubbleMention] = []) -> ui::RunsLinks {
   let (menus, row) = match (chat_menus.untracked(w), message_row_of.untracked(w)) {
     (Some(c), Some(r)) => (c, r)
     _ => return ui::runs_links(w, runs, tap)
   }
-  let task = match mention { Some(x) => Some((x.link, x.menu(w, runs))); None => None }
+  let tasks : Map[String, (Double, Double) -> Unit] = Map::new()
+  for x in mentions { tasks.set(x.link, x.menu(w, runs)) }
   let open = fn(said : String, wx : Double, wy : Double) {
-    match task {
-      Some((link, menu)) if link == said => { menu(wx, wy); return }
+    match tasks.get(said) {
+      Some(menu) => { menu(wx, wy); return }
       _ => ()
     }
     // (`resolveHttpLinkFromEventTarget`: the address as `new URL` writes it)
@@ -430,10 +432,84 @@ fn ChatMenus::save(self : ChatMenus, x : ChatMedia) -> Unit {
   }
 }
 
-// Whether picture `x` opens in this conversation's whiteboard: an agent's picture in a Task (1 Task = 1 whiteboard), never
-// at Home nor in New task, never the person's own nor one waiting in the composer.
+// Target Task ID for opening `x` in its whiteboard:
+// - In a Task thread: the Task itself (when agent-generated);
+// - In Router Chat (`"home"`): deterministically resolved via `resolve_router_media_target_task` (zero guessing);
+// - Never in New task, never user uploads or composer attachments.
+fn ChatMenus::whiteboard_target_task(self : ChatMenus, x : ChatMedia) -> Option[String] {
+  if !self.model.whiteboard_enabled() || !x.is_generated {
+    return None
+  }
+  if self.thread == "home" {
+    let msg_id = match x.file {
+      Some(f) => f.message
+      None => ""
+    }
+    return comma_app_state::resolve_router_media_target_task(self.model, msg_id)
+  }
+  if self.thread != "" && self.thread != comma_app_state::new_task_thread {
+    Some(self.thread)
+  } else {
+    None
+  }
+}
+
+// Whether media `x` opens in a whiteboard (agent-generated image or video in a Task or a Router Chat message linked to a Task).
 fn ChatMenus::opens_in_whiteboard(self : ChatMenus, x : ChatMedia) -> Bool {
-  self.model.whiteboard_enabled() && x.is_generated && self.thread != "home" && self.thread != comma_app_state::new_task_thread && self.thread != ""
+  self.whiteboard_target_task(x) is Some(_)
+}
+
+// Shared entry point for opening/focusing chat media `x` in its target Task's whiteboard (works for Task and Router Chat).
+fn ChatMenus::open_in_whiteboard(
+  self : ChatMenus,
+  x : ChatMedia,
+  nw : Int,
+  nh : Int,
+  is_video~ : Bool = false,
+  duration_ms~ : Int = 0,
+  source? : comma_app_state::FlightSource,
+) -> Unit {
+  let m = self.model
+  let target_task = match self.whiteboard_target_task(x) {
+    Some(t) => t
+    None => return
+  }
+  let src_conv = if self.thread == "home" {
+    let hc = signals::untracked(fn() { m.more.home_conversation.get() })
+    if hc != "" { hc } else { "home" }
+  } else {
+    self.thread
+  }
+  let (msg_id, att_idx, mime, fpath) = match x.file {
+    Some(f) => (f.message, f.index, if f.mime != "" { f.mime } else if is_video { "video/mp4" } else { "image/png" }, f.path)
+    None => {
+      let mt = match signals::untracked(fn() { m.media_of(x.key) }) {
+        Some(comma_app_state::MediaState::MediaHere(_, t)) if t != "" => t
+        _ => if is_video { "video/mp4" } else { "image/png" }
+      }
+      ("", -1, mt, "")
+    }
+  }
+  let blob_uuid = signals::untracked(fn() { m.chat_file_blob_uuid_by_key(x.key) })
+  let now = signals::untracked(fn() { m.ask_now() })
+  let _ = m.open_or_focus_media_in_board(
+    target_task,
+    x.name,
+    fpath,
+    x.key,
+    mime,
+    nw,
+    nh,
+    msg_id,
+    att_idx,
+    is_video,
+    duration_ms,
+    now,
+    default_title=msg("whiteboard_default_title"),
+    source?=source,
+    source_conversation_id=src_conv,
+    source_blob_uuid=blob_uuid,
+  )
 }
 
 // Picture `x`'s menu, asked for as `ev` says, opened in `place` (the conversation, or over it what the picture is in).
@@ -445,17 +521,6 @@ fn ChatMenus::picture_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu,
       match what {
         "add-to-context" => self.attach(x)
         "add-to-whiteboard" if self.opens_in_whiteboard(x) => {
-          let task = self.thread
-          let (msg_id, att_idx, mime) = match x.file {
-            Some(f) => (f.message, f.index, if f.mime != "" { f.mime } else { "image/png" })
-            None => {
-              let mt = match signals::untracked(fn() { m.media_of(x.key) }) {
-                Some(comma_app_state::MediaState::MediaHere(_, t)) if t != "" => t
-                _ => "image/png"
-              }
-              ("", 0, mt)
-            }
-          }
           let (nw, nh) = match x.bytes {
             Some(b) => wb_decode_image_dims(b).unwrap_or((0, 0))
             None =>
@@ -464,8 +529,7 @@ fn ChatMenus::picture_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu,
                 _ => (0, 0)
               }
           }
-          let now = signals::untracked(fn() { m.ask_now() })
-          let _ = m.add_image_to_board(task, x.name, "", x.key, mime, nw, nh, msg_id, att_idx, now, default_title=msg("whiteboard_default_title"))
+          self.open_in_whiteboard(x, nw, nh)
         }
         "copy" =>
           self.whole_picture(x, fn(got : Option[(Bytes, String)]) {
@@ -481,15 +545,20 @@ fn ChatMenus::picture_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu,
   })
 }
 
-// Video `x`'s menu: Copy (the whole file, where the host puts files on the clipboard, a Mac or Windows: `canCopyFile`) and Copy Current
+// Video `x`'s menu: Add to context, Open in Whiteboard (when eligible), Copy (the whole file, where the host puts files on the clipboard, a Mac or Windows: `canCopyFile`) and Copy Current
 // Frame, the frame shown as the menu opens (`captureVideoFrame`).
 fn ChatMenus::video_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu, x : ChatMedia, media : player::Media, copy_frame : (ui::NativeView, Double) -> Unit) -> Unit {
   let m = self.model
   let (at, shown) = video_frame_shown(media)
+  let wb_label = if self.opens_in_whiteboard(x) { msg("image_context_add_to_whiteboard") } else { "" }
   place.open(msg("video_context_menu"), ev.wx, ev.wy, fn() {
     comma_ui::media_menu_entries(fn(what : String) {
       match (what, shown) {
         ("add-to-context", _) => self.attach(x, failed="video_context_attach_failed")
+        ("add-to-whiteboard", _) if self.opens_in_whiteboard(x) => {
+          let dur_ms = (media.status().duration * 1000.0).to_int()
+          self.open_in_whiteboard(x, 1280, 720, is_video=true, duration_ms=if dur_ms > 0 { dur_ms } else { 0 })
+        }
         ("copy", _) => {
           if !self.copied.contains(x.key) {
             self.copied.push(x.key)
@@ -500,7 +569,7 @@ fn ChatMenus::video_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu, x
         ("save", _) => self.save(x)
         _ => ()
       }
-    }, can_copy=hostapi::host().clipboard_files_supported(), can_copy_frame=shown is Some(_) && hostapi::host().clipboard_set_image_then is Some(_), add_to_context=msg("image_context_add"), copy=msg("common_copy"), copy_frame=msg("video_context_copy_frame"), save=msg("video_context_save"))
+    }, can_copy=hostapi::host().clipboard_files_supported(), can_copy_frame=shown is Some(_) && hostapi::host().clipboard_set_image_then is Some(_), add_to_context=msg("image_context_add"), add_to_whiteboard=wb_label, copy=msg("common_copy"), copy_frame=msg("video_context_copy_frame"), save=msg("video_context_save"))
   })
 }
 

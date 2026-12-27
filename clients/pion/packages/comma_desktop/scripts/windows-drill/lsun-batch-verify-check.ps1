@@ -1,4 +1,4 @@
-# lsun-batch-verify.ps1 held to its rules without Windows or Comma (run by preflight.mjs and hand-verify.test.mjs):
+﻿# lsun-batch-verify.ps1 held to its rules without Windows or Comma (run by preflight.mjs and hand-verify.test.mjs):
 # the whole of it on a made-up computer, its files real ones in a folder of their own, its registry folders there (the
 # script's own code reads and clears it), its programs, its clock and its windows stand-ins. Above all: what was not seen is
 # never said to have passed, whatever goes wrong nothing is left behind, and no run is longer than its limit.
@@ -35,7 +35,7 @@ function My-Turn() { $script:Turn++; if (($script:Turn - 1) % $Shares -eq $Share
 $Own = @{ run = ${function:Run-Program}; limit = ${function:Start-Limit}; stop = ${function:Stop-Limit}; stub = ${function:Start-Stub}; now = ${function:Now} }
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
-$Top = Join-Path ([System.IO.Path]::GetTempPath()) "lsun-check-$([guid]::NewGuid().ToString('N'))"
+$Top = Join-Path (Resolve-LongPath ([System.IO.Path]::GetTempPath())) "lsun-check-$([guid]::NewGuid().ToString('N'))"
 $Main40 = "f74e4c47d68b60dd2056148c3e6b66bda7d5ed7d"; $Cand40 = "d4f97622e3" + ("0" * 30)
 
 function Pack([string]$Path, [hashtable]$Files) {
@@ -54,6 +54,7 @@ function Reg-Put([string]$Path, [string]$Name, [string]$Value) {
   $global:LsunRegistry[$k.FullName][$Name] = $Value
 }
 $Tray = "HKCU:\Control Panel\NotifyIconSettings"; $Classes = "HKCU:\Software\Classes"
+$LoginKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $MyClass = "{11111111-2222-3333-4444-555555555555}"; $TheirClass = "{99999999-2222-3333-4444-555555555555}"
 function Remove-Item {
   [CmdletBinding()] param([string]$LiteralPath, [switch]$Recurse, [switch]$Force)
@@ -208,6 +209,8 @@ try {
   Hold "nothing a person is to see is counted as done" ($g.r.steps_auto -ceq "0/10" -and $g.r.steps_partial -ceq "3/10" -and (@($g.r.person) -join ",") -ceq "C3,C4,C5,C6,C7,C8,C9") $g.r
   Hold "the ten steps, each once" (@($g.r.steps | Where-Object { $_.group -ceq "candidate" }).Count -eq 10) $g.r.steps
   Hold "what passed and what did not get tried" ($g.of.M1 -ceq "pass" -and $g.of.M2 -ceq "blocked" -and $g.of.M3 -ceq "partial" -and $g.of.M4 -ceq "pass" -and $g.of.E1 -ceq "pass") $g.of
+  $e1 = @($g.r.steps | Where-Object { $_.id -ceq "E1" })[0]
+  Hold "E1 emits the three stable check keys all passing" (((@($e1.auto | ForEach-Object { $_.key }) -join ",") -ceq "state_diff,processes,files_registry") -and (@($e1.auto | Where-Object { $_.ok -ne $true }).Count -eq 0)) $e1
   Hold "the receipt's own fields" ($g.r.os -and $g.r.machine -ceq "desk_1" -and @($g.r.gpu).Count -eq 1 -and $g.r.candidate_sha -ceq "d4f97622e3" -and $g.r.main_sha -ceq $Main40 -and (@($g.r.screenshots) -join ",") -ceq "candidate.png" -and @($g.r.leftover_procs).Count -eq 0 -and @($g.r.leftover_traces).Count -eq 0) $g.r
   Hold "a summary in Chinese beside it" (([System.IO.File]::ReadAllText((Join-Path $script:Work "receipt\summary.txt"))) -clike "真 Windows 批量核验：部分通过*0/10*3/10*") $W.said
   Hold-Clean "a good run" $g
@@ -263,6 +266,26 @@ try {
     @{ name = "a program that cannot be ended"; change = { $W.quits = $false; $W.stuck = $true }; of = @{ E1 = "fail" }; left = 1 },
     @{ name = "the person's data changed"; change = { $W.hand_also = { Put "$($W.data)-wal" "x" } }; of = @{ E1 = "fail" } },
     @{ name = "the person's registry changed"; change = { $W.hand_also = { Reg-Put "$Classes\comma" "" "x" } }; of = @{ E1 = "fail" } },
+    @{ name = "the empty shared Run key root appeared during the run"; change = {
+      $W.hand_also = { $null = New-Item -ItemType Directory -Force -Path $LoginKey }
+    }; of = @{ E1 = "pass" }; came = "partial" },
+    @{ name = "Run gained an unrelated startup value"; change = {
+      $W.hand_also = { Reg-Put $LoginKey "Example" "example.exe" }
+    }; of = @{ E1 = "fail" } },
+    @{ name = "a startup argument changed case"; change = {
+      Reg-Put $LoginKey "Example" "example.exe -a"
+      $W.hand_also = { Reg-Put $LoginKey "Example" "example.exe -A" }
+    }; of = @{ E1 = "fail" } },
+    @{ name = "Run lost its default value but the key stayed"; change = {
+      Reg-Put $LoginKey "" "example.exe"
+      $W.hand_also = { $global:LsunRegistry[(Get-Item -LiteralPath $LoginKey).FullName].Remove("") }
+    }; of = @{ E1 = "fail" } },
+    @{ name = "Run gained an empty subkey"; change = {
+      $W.hand_also = { $null = New-Item -ItemType Directory -Force -Path "$LoginKey\Run" }
+    }; of = @{ E1 = "fail" } },
+    @{ name = "an empty Comma key was created"; change = {
+      $W.hand_also = { $null = New-Item -ItemType Directory -Force -Path "HKCU:\Software\surf.comma.desktop.pion" }
+    }; of = @{ E1 = "fail" } },
     @{ name = "more of the person's files than there is time to read"; change = { foreach ($i in 1..70) { Put (Join-Path (Known-Folder "LocalApplicationData") "Comma\cache\$i") "x" } }; of = @{ C1 = "partial"; E1 = "partial" }; came = "partial" },
     @{ name = "more of them after than before"; change = { foreach ($i in 1..50) { Put (Join-Path (Known-Folder "LocalApplicationData") "Comma\cache\$i") "x" } }; of = @{ C1 = "partial"; E1 = "partial" }; came = "partial" },
     @{ name = "a shortcut added"; change = { $W.hand_also = { Put (Join-Path (Known-Folder "Desktop") "Comma.lnk") "x" } }; of = @{ E1 = "fail" } },
@@ -270,7 +293,12 @@ try {
     @{ name = "its notifications name another program's class"; change = { $W.class = $TheirClass }; of = @{ E1 = "pass" }; came = "partial" },
     @{ name = "the first of the run's own keys cannot be removed"; change = { $W.class = $MyClass; $W.keys_stay = "Software\Classes\CLSID\*" }; of = @{ E1 = "fail" }; trace = "*CLSID*access denied*" },
     @{ name = "none of the run's own keys can be removed"; change = { $W.keys_stay = "*" }; of = @{ E1 = "fail" }; trace = "registry: Control Panel\NotifyIconSettings\101" },
-    @{ name = "a firewall rule made for the run's program"; change = { $W.hand_also = { Reg-Put $FirewallRules "two" "v2.32|Action=Block|Dir=In|App=$(Join-Path $InstallRoot 'current\comma.exe')|Name=x|" } }; of = @{ E1 = "fail" }; trace = "firewall rule: comma.exe" },
+    @{ name = "firewall rules made for the run's program"; change = { $W.hand_also = {
+      $exe = Join-Path $InstallRoot "current\comma.exe"
+      Reg-Put $FirewallRules "two" "v2.32|Action=Block|Dir=In|App=$exe|Name=Comma In|"
+      Reg-Put $FirewallRules "three" "v2.32|Name=Comma Out|App=$exe|Dir=Out|Action=Allow|"
+      Reg-Put $FirewallRules "other" "v2.32|Action=Block|Dir=In|App=$($script:Work)-other\comma.exe|Name=Other|"
+    } }; of = @{ E1 = "fail" }; trace = "firewall rule: comma.exe"; firewall = $true },
     @{ name = "the person's Comma runs"; change = { $W.own = New-Proc (Join-Path (Known-Folder "LocalApplicationData") "surf.comma.desktop\current\comma.exe") }; of = @{ C1 = "blocked"; C2 = "blocked"; C10 = "blocked"; M1 = "pass"; E1 = "partial" }; came = "partial"; hand = 0; shots = 0 },
     @{ name = "no time for the candidate"; change = { $script:LimitMinutes = 5 }; of = @{ C1 = "blocked"; M4 = "pass" }; came = "partial"; hand = 0; shots = 0 }
   )) {
@@ -283,6 +311,16 @@ try {
     Hold "$($c.name): no step is wholly done" ($r.r.steps_auto -ceq "0/10") $r.r.steps_auto
     if ($c.ContainsKey("hand")) { Hold "$($c.name): the candidate is not started" (@($W.runs | Where-Object { $_.name -ceq "hand-verify" }).Count -eq 0) $W.runs }
     if ($c.ContainsKey("trace")) { Hold "$($c.name): it is told" (@($r.r.leftover_traces | Where-Object { $_ -like $c.trace }).Count -eq 1) $r.r.leftover_traces } elseif ($r.of.E1 -cne "fail") { Hold "$($c.name): no trace is told" (@($r.r.leftover_traces).Count -eq 0) $r.r.leftover_traces }
+    $report = Join-Path $script:Work "receipt\firewall-traces.txt"
+    if ($c.ContainsKey("firewall")) {
+      $rows = [System.IO.File]::ReadAllLines($report)
+      $exe = Redact (Join-Path $InstallRoot "current\comma.exe")
+      Hold "only the two matching rules are reported, including their paths" ($rows.Count -eq 2 -and
+        $rows -ccontains "Rule=two`tName=Comma In`tDirection=In`tAction=Block`tApp=$exe" -and
+        $rows -ccontains "Rule=three`tName=Comma Out`tDirection=Out`tAction=Allow`tApp=$exe") $rows
+      Hold "the summary points to the report" ([System.IO.File]::ReadAllText((Join-Path $script:Work "receipt\summary.txt")).Contains("receipt/firewall-traces.txt")) $r
+      Hold "all firewall rules are left alone" (@((Get-Item -LiteralPath $FirewallRules).GetValueNames()).Count -eq 5) $rows
+    } else { Hold "no report for unrelated rules" (-not (Test-Path -LiteralPath $report)) $report }
     if ($c.ContainsKey("quits")) { Hold "$($c.name): Comma is asked to quit $($c.quits) times, with time to do it" (@($W.runs | Where-Object { $_.name -ceq "quit" -and $_.seconds -ge 90 }).Count -eq $c.quits) $W.runs }
     if ($c.ContainsKey("shots")) { Hold "$($c.name): no picture is named" (@($r.r.screenshots).Count -eq 0) $r.r.screenshots }
     if ($c.ContainsKey("unseen")) { Hold "$($c.name): it is said not to have been seen" (@($r.r.steps | Where-Object { $_.id -ceq $c.unseen } | ForEach-Object { $_.auto } | Where-Object { $null -eq $_.ok }).Count -eq 1) $r.r.steps }
@@ -314,6 +352,7 @@ try {
 
   # ---- what is this run's own ----
   if (My-Turn) {
+  Hold "Resolve-LongPath handles empty, temp, and missing paths safely" ((Resolve-LongPath "") -ceq "" -and (Resolve-LongPath $Top) -ceq $Top -and (Resolve-LongPath (Join-Path $Top "absent")) -ceq [System.IO.Path]::GetFullPath((Join-Path $Top "absent"))) $Top
   $null = Try-Batch { }
   $id = $script:RunId2
   Reg-Put "HKCU:\Software\$id" "WindowPlacement" "1"; Reg-Put "$Classes\AppUserModelId\$id" "DisplayName" "Comma"
@@ -336,6 +375,16 @@ try {
   $have = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object { [System.IO.Path]::GetRelativePath($root, $_.FullName).Replace("\", "/") } | Sort-Object) -join ","
   Hold "Update.exe, the mark, the program and its files" ($have -ceq ".portable,current/comma.exe,current/resources/a b.txt,current/resources/build.json,current/sq.version,Update.exe") $have
   Hold "under a version the apply replaces" ([System.IO.File]::ReadAllText((Join-Path $root "current\sq.version")) -clike "*<version>0.0.1</version>*") $root
+  # StreamWriter here uses UTF-8 without a preamble, so include the BOM explicitly in the fixture.
+  $declared = Join-Path $Top "declared.nupkg"
+  $xml = [string][char]0xFEFF + '<?xml version="1.0" encoding="utf-8"?><package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd"><metadata><id>surf.comma.desktop</id><version>2.0.0-pion.7</version></metadata></package>'
+  Pack $declared @{ "surf.comma.desktop.nuspec" = $xml; "lib/app/Squirrel.exe" = "u"; "lib/app/comma.exe" = "p" }
+  $InstallRoot = Join-Path $Top "declared"
+  New-Install $declared $InstallRoot
+  $bytes = Read-SharedBytes (Join-Path $InstallRoot "current\sq.version")
+  Hold "the seeded sq.version has no UTF-8 BOM" ([BitConverter]::ToString($bytes, 0, 3) -cne "EF-BB-BF") $bytes.Length
+  $installed = Read-Installed
+  Hold "hand-verify reads the seeded package id and replaceable version" ($installed -and $installed.id -ceq "surf.comma.desktop" -and $installed.version -ceq "0.0.1") $installed
   $out = Join-Path $Top "out.nupkg"; Pack $out @{ "x.nuspec" = "<package><metadata><version>1</version></metadata></package>"; "lib/app/Squirrel.exe" = "u"; "lib/app/../../../out.txt" = "x" }
   $said = ""; try { New-Install $out (Join-Path $Top "i2") } catch { $said = $_.Exception.Message }
   Hold "a package that names a file outside its folder is refused" ($said -clike "*outside its folder*" -and -not (Test-Path -LiteralPath (Join-Path $Top "out.txt"))) $said

@@ -38,6 +38,7 @@ fn dso_pieces(m : SalixMessage) -> Array[String] {
     match p {
       MessagePiece::Words(t) => out.push(t)
       MessagePiece::SetupOffer(o) => out.push("<" + o.name + ">")
+      MessagePiece::InlineTask(title, id) => out.push(title + ":" + id)
     }
   }
   out
@@ -113,4 +114,19 @@ test "P-506: an offer's name stays itself where Markdown is read" {
   debug_assert(setup_offer_name_markdown("Comma Mini 客厅 🏠") == "Comma Mini 客厅 🏠", "plain words untouched")
   debug_assert(setup_offer_name_markdown("a \n\t b") == "a b", "white space is one space")
   debug_assert(setup_offer_name_markdown("Living-room (2nd) v1") == "Living-room (2nd) v1", "no mark where none is needed")
+}
+
+test "Inline Tasks and a setup offer keep their positions, while block outputs stay out of the prose" {
+  let wire = "{\"message_id\":\"mixed\",\"actor_type\":\"agent\",\"agent_id\":\"router\",\"kind\":\"message\",\"content\":["
+    + "{\"type\":\"text\",\"text\":\"Open \"},"
+    + "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"presentation\":\"inline\",\"title\":\"Review\",\"conversation_id\":\"a\"},"
+    + "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"b\"},"
+    + "{\"type\":\"text\",\"text\":\" with \"}," + dso_json("") + ","
+    + "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"presentation\":\"inline\",\"title\":\"Secret\",\"conversation_id\":\"c\",\"unavailable\":true},"
+    + "{\"type\":\"text\",\"text\":\".\"}]}"
+  let m = dso_msg(wire)
+  debug_assert(dso_pieces(m) == ["Open ", "Review:a", " with ", "<Comma Mini>", ":", "."], "no leaked private name or id")
+  let projected = SalixMessage::{ ..m, raw: json::Json::Null }
+  debug_assert(dso_pieces(projected) == ["Open ", "Review:a", " with ", ":", "."] && projected.conversation_refs().length() == 3, "typed content alone retains interleaved Tasks")
+  debug_assert(m.visible_text() == "Open  with ." && m.conversation_refs().length() == 3, "plain text, typed elements and outputs stay separate")
 }

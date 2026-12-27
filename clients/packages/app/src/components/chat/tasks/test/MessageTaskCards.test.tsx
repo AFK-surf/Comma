@@ -233,6 +233,57 @@ it("renders a compact list view with model mark, user avatar, no timestamp, and 
   expect(hoverCard).toHaveTextContent("Alpha");
 });
 
+it("shows a dedicated Comma App placeholder while building and skips it when cancelled without a deploy", async () => {
+  const core = createScriptedCore({
+    values(query) {
+      if (query.topic === "taskSummaries") {
+        return {
+          status: "ready",
+          summaries: [
+            {
+              id: "cnv_0",
+              group_id: "grp_1",
+              title: "Sketchpad Task",
+              status: "active",
+              kind: "agent_task",
+              mini_app: { app_id: "app_sketch", name: "Sketchpad" },
+            },
+            {
+              id: "cnv_1",
+              group_id: "grp_1",
+              title: "Cancelled App Task",
+              status: "cancelled",
+              kind: "agent_task",
+              mini_app: { app_id: "app_cancelled", name: "Cancelled App" },
+            },
+          ],
+        };
+      }
+      return undefined;
+    },
+  });
+  const msg = taskMessage(["Sketchpad Task", "Cancelled App Task"], "active", "ref");
+  const cards = new ChatTaskCards();
+  cards.update([msg], true);
+  renderWithRouter(
+    core.wrap(
+      <ChatTaskCardsContext.Provider value={cards}>
+        <MessageTaskCards groupId="grp_1" message={msg} workspaceId="wsp_1" />
+      </ChatTaskCardsContext.Provider>
+    )
+  );
+  await flush();
+
+  expect(screen.getByTestId("chat-task-card-cnv_0")).toBeInTheDocument();
+  const placeholder = screen.getByTestId("chat-mini-app-placeholder-cnv_0");
+  expect(placeholder).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv_0");
+  expect(within(placeholder).getByTestId("mini-app-building-card")).toHaveTextContent(
+    "Sketchpad"
+  );
+  // Cancelled build Task without a deployed version never shows a spinning placeholder.
+  expect(screen.queryByTestId("chat-mini-app-placeholder-cnv_1")).toBeNull();
+});
+
 function renderWithRouter(element: ReactNode) {
   const rootRoute = createRootRoute({ component: Outlet });
   const sourceRoute = createRoute({

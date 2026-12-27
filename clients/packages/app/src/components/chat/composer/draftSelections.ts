@@ -93,7 +93,12 @@ export type ChatDraftSelectionSubject =
     };
 
 export type SelectionPictureType = "image/png" | "image/jpeg" | "image/webp";
-type SelectionFile = { bytes: Uint8Array; name: string; size: number };
+type SelectionFile = {
+  bytes: Uint8Array;
+  name: string;
+  size: number;
+  type?: string | undefined;
+};
 
 /** A conversation's staged selections, shared by every surface that shows it. */
 export interface ComposerDraftSelections {
@@ -282,6 +287,7 @@ export function composeMessageWithSelections(
               [
                 "<user-reminder>",
                 `<whiteboard_selection_context board_id="${escapedAttribute(boardId)}" board_title="${escapedAttribute(group.boardTitle)}">`,
+                "  The user sent these selected whiteboard item(s) to chat. When asked to edit, restyle, or iterate on them, call the image generation/editing tool directly using the attached image(s) while preserving the subject and composition.",
                 ...group.nodes.map((node) => {
                   if (node.nodeKind === "video") {
                     const trimAttr = node.trim
@@ -388,6 +394,7 @@ export function selectionFiles(staged: readonly ChatDraftSelection[]) {
             bytes: selection.picture.bytes,
             name: pictureName(selection, index, count),
             size: selection.picture.bytes.byteLength,
+            type: selection.picture.type,
           },
         ]
       : []

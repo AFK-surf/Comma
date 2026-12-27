@@ -1,0 +1,141 @@
+// The sidebar a page keeps on the window's chrome beside its canvas (packages/app components/shell: routeSplitLayout.ts,
+// sidebarPreferences.ts): one width for every page that has one, so the canvas stands still from page to page; whether
+// it is folded, each page's own; and what the route's width allows of the two.
+
+import "comma_tokens"
+
+///|
+/// A page with a sidebar on the chrome.
+#derive(Eq)
+pub enum SidebarPage {
+  HomeSide
+  InboxSide
+  PeopleSide
+  DriveSide
+}
+
+///|
+/// Every page with a sidebar, in the order of `SidebarPage::index`.
+pub let sidebar_pages : Array[SidebarPage] = [SidebarPage::HomeSide, SidebarPage::InboxSide, SidebarPage::PeopleSide, SidebarPage::DriveSide]
+
+///|
+/// Its place in `sidebar_pages`.
+pub fn SidebarPage::index(self : SidebarPage) -> Int {
+  match self {
+    SidebarPage::HomeSide => 0
+    SidebarPage::InboxSide => 1
+    SidebarPage::PeopleSide => 2
+    SidebarPage::DriveSide => 3
+  }
+}
+
+///|
+/// The preference that keeps the page's sidebar folded on this device (Home's is where its greeting's always was).
+pub fn SidebarPage::folded_pref(self : SidebarPage) -> String {
+  match self {
+    SidebarPage::HomeSide => home_greet_collapsed_pref
+    SidebarPage::InboxSide => "inboxSidebarFolded"
+    SidebarPage::PeopleSide => "peopleSidebarFolded"
+    SidebarPage::DriveSide => "driveSidebarFolded"
+  }
+}
+
+///|
+/// The page's sidebar by name (a message's key).
+pub fn SidebarPage::label_key(self : SidebarPage) -> String {
+  match self {
+    SidebarPage::HomeSide => "home_greet_panel"
+    SidebarPage::InboxSide => "inbox_title"
+    SidebarPage::PeopleSide => "people_title"
+    SidebarPage::DriveSide => "drive_region"
+  }
+}
+
+///|
+/// The page a route shows, where it has a sidebar.
+pub fn Route::sidebar_page(self : Route) -> Option[SidebarPage] {
+  match self {
+    Route::Home | Route::Chat(_) => Some(SidebarPage::HomeSide)
+    Route::Place(Nav::Inbox) | Route::InboxOpen(_) => Some(SidebarPage::InboxSide)
+    Route::Place(Nav::People) => Some(SidebarPage::PeopleSide)
+    Route::Place(Nav::Drive) => Some(SidebarPage::DriveSide)
+    _ => None
+  }
+}
+
+///|
+/// Where this device keeps the sidebars' one width (`comma.sidebarWidth`).
+pub let sidebar_width_pref : String = "sidebarWidth"
+
+fn within(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+///|
+/// A width the reader may give the sidebars: whole, within their bounds.
+pub fn page_sidebar_clamped(w : Double) -> Double {
+  within(w.round(), comma_tokens::shell_sidebar_min_width, comma_tokens::shell_sidebar_max_width)
+}
+
+///|
+/// The sidebars' width as this device kept it; the usual one for none or for words that say no width.
+pub fn page_sidebar_width_of(raw : String) -> Double {
+  match raw.trim(" ").to_string().to_double() {
+    Some(v) if v == v && v < 1.0e300 && v > -1.0e300 => page_sidebar_clamped(v)
+    _ => comma_tokens::shell_sidebar_width
+  }
+}
+
+///|
+/// The reader's width for the sidebars.
+pub fn AppModel::page_sidebar_width(self : AppModel) -> Double {
+  page_sidebar_width_of(self.pref(sidebar_width_pref, ""))
+}
+
+///|
+/// Whether the reader folded the page's sidebar.
+pub fn AppModel::page_sidebar_folded(self : AppModel, page : SidebarPage) -> Bool {
+  self.pref_on(page.folded_pref(), false)
+}
+
+///|
+/// The sidebar of the page a window shows: whether it stands, and whether the canvas leaves it no room to.
+#derive(Eq)
+pub struct PageSideNow {
+  shown : Bool
+  crowded : Bool
+}
+
+///|
+/// What the route's width allows of a page with a sidebar.
+#derive(Eq)
+pub struct SplitRoom {
+  // Too narrow for two: the page shows its sidebar or its canvas.
+  single : Bool
+  // The canvas asks for more than the sidebar leaves it.
+  crowded : Bool
+}
+
+///|
+/// The room for a sidebar `side` wide in a route `route` wide, whose canvas asks for `wants` (0: its usual least)
+/// (resolveRouteSplitRoom).
+pub fn split_room(route : Double, side : Double, wants~ : Double = 0.0) -> SplitRoom {
+  let single = route <= comma_tokens::shell_single_page_width
+  SplitRoom::{ single, crowded: !single && wants > 0.0 && route < side + wants }
+}
+
+///|
+/// The widest a sidebar may be dragged beside a canvas that asks for `wants` (sidebarRoom).
+pub fn split_side_most(route : Double, wants~ : Double = 0.0) -> Double {
+  let room = route - (if wants > 0.0 { wants } else { comma_tokens::shell_canvas_min_width })
+  if room < comma_tokens::shell_sidebar_max_width { room } else { comma_tokens::shell_sidebar_max_width }
+}
+
+///|
+/// How wide a sidebar that would be `want` is drawn in the route: the canvas keeps its least, so the sidebar narrows to
+/// its own least first (shell.css `--comma-sidebar-width`).
+pub fn split_side_drawn(route : Double, want : Double) -> Double {
+  let most = route - comma_tokens::shell_canvas_min_width
+  let w = if want > most { most } else { want }
+  if w < comma_tokens::shell_sidebar_min_width { comma_tokens::shell_sidebar_min_width } else { w }
+}

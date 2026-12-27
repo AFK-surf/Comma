@@ -2004,6 +2004,7 @@ fn Core::on_messages(self : Core, conv : String, older : Bool, v : json::Json) -
       c.has_older = page.has_older
       c.error = None
       c.history_known = true
+      self.drain_held_board_cmds()
       self.keep_chat(c)
       self.keep_sends(c)
       self.release_held()
@@ -2024,6 +2025,7 @@ fn Core::on_messages_error(self : Core, conv : String, older : Bool, e : comma_p
       }
       c.error = Some(e.code)
       self.ver_chats = self.ver_chats + 1
+      self.drain_held_board_cmds()
     }
     None => ()
   }

@@ -14,6 +14,8 @@ defmodule CommaWeb.CmftContextBundle do
     * the group facts (`SalixAgent.GroupContext`);
     * for a Router, the installed/installable
       plugin catalog (`SalixAgent.PluginCatalogContext`);
+    * the bounded capability baseline (`SalixAgent.CapabilityBaselineContext`)
+      when supplied by `SalixAgent.RoundConfig`;
     * the CMFT delivery contract: replies go out only through `im_api.*`
       tools of the CFT MCP server, silence is allowed, how to reach the whole
       catalog (`cft_tool_search`, `cft_tool_help`, `cft_tool_call`) and files
@@ -40,8 +42,8 @@ defmodule CommaWeb.CmftContextBundle do
         _ -> %{}
       end
 
-    prompt =
-      session_prompt(
+    {prompt, capability_baseline} =
+      session_prompt_and_baseline(
         agent_id,
         role,
         record,
@@ -55,6 +57,7 @@ defmodule CommaWeb.CmftContextBundle do
         prompt,
         group_section(project_ctx),
         if(role == "router", do: plugin_section(project_ctx, role)),
+        capability_baseline,
         SalixAgent.RouterGuidanceContext.cmft_section(role, project_ctx),
         cmft_contract(role, project_ctx, target_kind)
       ]
@@ -125,7 +128,14 @@ defmodule CommaWeb.CmftContextBundle do
   # (`runtime_kind: :external`): the same sections as the cloud round, without
   # the cloud loop's own turn rules (`call`, `wait_for`, `end_turn`) that a
   # CMFT runtime does not have.
-  defp session_prompt(agent_id, role, record, session_context, router_agent_id, target_kind) do
+  defp session_prompt_and_baseline(
+         agent_id,
+         role,
+         record,
+         session_context,
+         router_agent_id,
+         target_kind
+       ) do
     fun =
       SystemsRuntime.get_env(
         :comma_web,
@@ -150,21 +160,30 @@ defmodule CommaWeb.CmftContextBundle do
         |> Map.put("cmft_workspace", target_kind == :workspace)
 
       # The round configuration already materialized the skill projection.
-      SalixAgent.ToolPolicy.compose_session_prompt(
-        role,
-        prompts,
-        agent_id,
-        :external,
-        disclosure,
-        skill_section(config, role)
-      )
+      prompt =
+        SalixAgent.ToolPolicy.compose_session_prompt(
+          role,
+          prompts,
+          agent_id,
+          :external,
+          disclosure,
+          skill_section(config, role)
+        )
+
+      {prompt, capability_baseline_section(config)}
     else
-      _ -> fallback_prompt(role)
+      _ -> {fallback_prompt(role), nil}
     end
   rescue
-    _ -> fallback_prompt(role)
+    _ -> {fallback_prompt(role), nil}
   catch
-    :exit, _ -> fallback_prompt(role)
+    :exit, _ -> {fallback_prompt(role), nil}
+  end
+
+  defp capability_baseline_section(config) do
+    SalixAgent.CapabilityBaselineContext.cmft_section(config)
+  rescue
+    _ -> nil
   end
 
   # Forward the Router's stored reply style onto Worker prompts; `ToolPolicy`

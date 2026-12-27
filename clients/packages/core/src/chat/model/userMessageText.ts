@@ -27,6 +27,8 @@ export type UserMessageDisplay = {
   files: AttachedWorkspaceFile[];
   /** The body is a command (`<salix-command>name</salix-command>`), shown as `/name`. */
   command?: string | undefined;
+  /** True when the message carried a `<whiteboard_selection_context>` reminder (compact quote image layout). */
+  fromWhiteboardSelection?: boolean | undefined;
 };
 
 export const BROWSER_ELEMENT_INSPECTION_CONTEXT_PATTERN =
@@ -54,15 +56,18 @@ const COMMAND_PATTERN = /^\s*<salix-command>([^<]{0,256})<\/salix-command>\s*$/u
 export function decodeUserMessage(text: string): UserMessageDisplay {
   const attached = parseAttachmentsBlock(text);
   // An inspected element, a PDF area or a document's passage is context for the agent; the chat shows its screenshot instead.
-  const quoted = parseQuotedTextBlock(
-    (BROWSER_ELEMENT_INSPECTION_CONTEXT_PATTERN.test(attached.body)
+  const withoutDocumentAndElement = (
+    BROWSER_ELEMENT_INSPECTION_CONTEXT_PATTERN.test(attached.body)
       ? stripBrowserElementInspectionContext(attached.body)
       : attached.body.replace(PDF_REGION_CONTEXT_PATTERN, "")
-    )
-      // A document's passages come before an element's block, so they are the end once that is off.
-      .replace(DOCUMENT_SELECTION_CONTEXT_PATTERN, "")
-      .replace(WHITEBOARD_CONTEXT_PATTERN, "")
-      .trimEnd()
+  )
+    // A document's passages come before an element's block, so they are the end once that is off.
+    .replace(DOCUMENT_SELECTION_CONTEXT_PATTERN, "");
+  const fromWhiteboardSelection = WHITEBOARD_CONTEXT_PATTERN.test(
+    withoutDocumentAndElement
+  );
+  const quoted = parseQuotedTextBlock(
+    withoutDocumentAndElement.replace(WHITEBOARD_CONTEXT_PATTERN, "").trimEnd()
   );
   const texts = parseAttachedTextBlocks(quoted.body);
   const command = COMMAND_PATTERN.exec(texts.body)?.[1]?.trim();
@@ -72,6 +77,7 @@ export function decodeUserMessage(text: string): UserMessageDisplay {
     ...(texts.texts.length > 0 ? { texts: texts.texts } : {}),
     files: attached.attachments,
     ...(command ? { command } : {}),
+    ...(fromWhiteboardSelection ? { fromWhiteboardSelection: true } : {}),
   };
 }
 

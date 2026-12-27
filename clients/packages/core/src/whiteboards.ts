@@ -533,7 +533,7 @@ export function registerWhiteboards(ctx: Ctx): void {
               {
                 headers: [
                   ["accept", "application/json"],
-                  ["content-type", mimeType || "application/octet-stream"],
+                  ["content-type", "application/octet-stream"],
                 ],
                 body: bytes,
                 timeoutMs,

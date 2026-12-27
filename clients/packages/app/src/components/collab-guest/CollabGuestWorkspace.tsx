@@ -17,7 +17,14 @@ import {
 } from "@comma/ui/components/menu";
 import { cx } from "@comma/ui/components/utils";
 import type { ChatAttachment, ChatMessage } from "@comma/core/chat";
-import { useCallback, useMemo, useRef, useState, type ChangeEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from "react";
 import {
   Button as AriaButton,
   Dialog as AriaDialog,
@@ -32,14 +39,20 @@ import { ConversationThread } from "../chat/thread/ConversationThread";
 import {
   ThreadWhiteboardOpenContext,
   ThreadWorkerNameContext,
+  type ThreadWhiteboardMediaCheckTarget,
+  type ThreadWhiteboardOpenFn,
   type ThreadWhiteboardOpenTarget,
 } from "../chat/thread/threadContexts";
 import {
   createGuestWhiteboardClient,
   type WhiteboardClient,
 } from "../whiteboard/whiteboardApi";
-import { defaultConversationBoardId } from "../whiteboard/engine/schema";
 import {
+  defaultConversationBoardId,
+  isValidUploadPath,
+} from "../whiteboard/engine/schema";
+import {
+  extractPinnedMediaKeys,
   WhiteboardPanel,
   type WhiteboardFocusTarget,
 } from "../whiteboard/WhiteboardPanel";
@@ -157,6 +170,36 @@ function toChatMessage(
   };
 }
 
+/**
+ * Whether an External Guest can open a chat attachment in the Whiteboard without hitting a
+ * dead/failing pin-attachment path: allowed only if already pinned on the board (by message key
+ * or file path), or if the attachment is already a direct `/uploads/...` path on an active task.
+ */
+export function canOpenGuestWhiteboardMedia(input: {
+  isWhiteboardEnabled: boolean;
+  taskEnded: boolean;
+  pinnedMediaKeys: ReadonlySet<string>;
+  messageId: string;
+  attachmentIndex: number;
+  attachmentPath?: string | undefined;
+}): boolean {
+  if (!input.isWhiteboardEnabled) return false;
+  if (input.pinnedMediaKeys.has(`${input.messageId}:${input.attachmentIndex}`)) {
+    return true;
+  }
+  if (input.attachmentPath && input.pinnedMediaKeys.has(input.attachmentPath)) {
+    return true;
+  }
+  if (
+    !input.taskEnded &&
+    input.attachmentPath &&
+    isValidUploadPath(input.attachmentPath)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function CollabGuestWorkspace({
   client,
   sessionToken,
@@ -221,9 +264,51 @@ export function CollabGuestWorkspace({
     () => defaultConversationBoardId(task.conversation_id),
     [task.conversation_id]
   );
+  const [pinnedMediaKeys, setPinnedMediaKeys] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+  // Seed which chat media are already pinned on the board so External Guests only see
+  // "Open in Whiteboard" for attachments already on the board (or direct `/uploads/...`),
+  // never a dead button on unpinned `/task/...` attachments.
+  useEffect(() => {
+    if (!isWhiteboardEnabled) {
+      setPinnedMediaKeys(new Set());
+      return undefined;
+    }
+    let cancelled = false;
+    void guestWhiteboardClient
+      .getWhiteboard(task.group_id, guestBoardId)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.kind === "ok") {
+          setPinnedMediaKeys(extractPinnedMediaKeys(res.board.nodes));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [guestBoardId, guestWhiteboardClient, isWhiteboardEnabled, task.group_id]);
+
+  const canOpenGuestMedia = useCallback(
+    (target: ThreadWhiteboardMediaCheckTarget): boolean => {
+      const msg = messagesList.find((entry) => entry.id === target.messageId);
+      const attachment = msg?.attachments[target.attachmentIndex];
+      return canOpenGuestWhiteboardMedia({
+        isWhiteboardEnabled,
+        taskEnded,
+        pinnedMediaKeys,
+        messageId: target.messageId,
+        attachmentIndex: target.attachmentIndex,
+        attachmentPath: attachment?.path,
+      });
+    },
+    [isWhiteboardEnabled, messagesList, pinnedMediaKeys, taskEnded]
+  );
+
   const openGuestWhiteboard = useCallback(
     (target: ThreadWhiteboardOpenTarget) => {
-      if (!isWhiteboardEnabled) return;
+      if (!isWhiteboardEnabled || !canOpenGuestMedia(target)) return;
       const msg = messagesList.find((entry) => entry.id === target.messageId);
       const attachment = msg?.attachments[target.attachmentIndex];
       const media = pressedMediaRef.current;
@@ -252,8 +337,17 @@ export function CollabGuestWorkspace({
       });
       setWhiteboardOpen(true);
     },
-    [guestBoardId, isWhiteboardEnabled, messagesList, task.group_id]
+    [canOpenGuestMedia, guestBoardId, isWhiteboardEnabled, messagesList, task.group_id]
   );
+
+  const guestWhiteboardContextValue = useMemo<
+    ThreadWhiteboardOpenFn | undefined
+  >(() => {
+    if (!isWhiteboardEnabled) return undefined;
+    const fn: ThreadWhiteboardOpenFn = (target) => openGuestWhiteboard(target);
+    fn.canOpenMedia = canOpenGuestMedia;
+    return fn;
+  }, [canOpenGuestMedia, isWhiteboardEnabled, openGuestWhiteboard]);
 
   const appHref = useCallback(
     (appId: string, version: number | undefined) =>
@@ -392,9 +486,7 @@ export function CollabGuestWorkspace({
           {/* Comma's replies wear its name, as the guest asks it by: "@Comma". */}
           <RouterDisplayNameProvider value="Comma">
             <ThreadWorkerNameContext.Provider value="Comma">
-              <ThreadWhiteboardOpenContext.Provider
-                value={isWhiteboardEnabled ? openGuestWhiteboard : undefined}
-              >
+              <ThreadWhiteboardOpenContext.Provider value={guestWhiteboardContextValue}>
                 <InlineTaskLinkAdapterProvider adapter={passiveInlineTaskLinkAdapter}>
                   <ConversationThread
                     afterMessages={
@@ -497,6 +589,7 @@ export function CollabGuestWorkspace({
                 hideAiActions
                 initialTitle={task.title}
                 isGuest
+                onPinnedMediaKeysChange={setPinnedMediaKeys}
                 readOnly={taskEnded}
                 whiteboardClient={guestWhiteboardClient}
                 workspaceId={task.group_id}

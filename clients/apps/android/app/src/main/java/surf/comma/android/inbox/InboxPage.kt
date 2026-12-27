@@ -780,7 +780,7 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         val model = people ?: return
         val item = model.collaborations.firstOrNull { it.id == invite.id } ?: return
         frame.addView(peopleItem(item.hostName, item.hostId?.let(model::person)?.avatar,
-            InboxBadge(R.drawable.ic_tab_people_group_fill, InboxBadgeTone.BRAND), item.title,
+            InboxBadge(R.drawable.ic_tab_people_group_fill, InboxBadgeTone.PURPLE), item.title,
             activity.getString(R.string.people_invited_to_collaborate, item.hostName), age, unread = true) {
             InvitationSheet(activity, model, item) { store.openTask(item.taskId, item.groupId) }.show()
         }.apply { id = R.id.people_invitation })
@@ -844,7 +844,7 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
             ?.optJSONObject("grantee")?.optJSONObject("avatar")
             ?: model.person(joined.granteeId)?.avatar
         val clearPair = joined.entryId to joined.acceptedAtMillis
-        val row = peopleItem(joined.granteeName, avatarSource, InboxBadge(R.drawable.ic_inbox_badge_people_circle, InboxBadgeTone.SUCCESS),
+        val row = peopleItem(joined.granteeName, avatarSource, InboxBadge(R.drawable.ic_inbox_badge_people_circle, InboxBadgeTone.PINK),
             activity.getString(R.string.people_joined_your_people, joined.granteeName), null, age, unread = false) {
             onOpenPerson?.invoke(joined.granteeId)
         }

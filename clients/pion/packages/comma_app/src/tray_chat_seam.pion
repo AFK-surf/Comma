@@ -1,0 +1,1016 @@
+// Seams for the macOS menu bar chat panel (PR-A, unwired): panel-specific context, glass palette helpers,
+// doorway rows, and hook functions called from shared chat surfaces. Outside the panel (`chat_tray` is `None`),
+// every hook returns the caller's own value/closure unchanged with zero extra views, signals, or subscriptions.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Top clearance reserved for the menu bar chat panel's floating header (avatar, name capsule, call button).
+pub let TRAY_CHAT_HEADER_HEIGHT : Double = comma_ui::tw(20.0)
+
+///|
+/// Left, right, and bottom inset of the menu bar chat panel's composer zone (10 pt).
+pub let TRAY_CHAT_COMPOSER_PAD : Double = comma_ui::tw(2.5)
+
+///|
+/// Which kind of overlay layer a chat surface is asking for inside the menu bar chat panel.
+pub enum TrayLayerUse {
+  Tip
+  Hover
+  Viewer
+  Video
+}
+
+///|
+/// Which microphone button color slot `tray_ink` adapts on the system's glass.
+enum TrayInk {
+  MicBesideGround
+  MicBesideHover
+  MicBesideInk
+  MicMainGround
+  MicMainHover
+  MicMainInk
+}
+
+///|
+/// Context provided by the macOS menu bar chat panel (`tray_chat_tree`) so shared chat surfaces can adapt their
+/// layout, glass styling, overlays, and main-window handoffs without affecting Home or the floating Router window
+/// when `None`.
+pub struct ChatTrayContext {
+  pub model : comma_app_state::AppModel
+  pub above_alpha : () -> Double
+  pub above_blur : () -> Double
+  pub above_points : () -> Bool
+  /// What stands over the composer besides the chat (the running tasks' bar, the credit notice, the status row)
+  /// has its room and shows by how far the panel is unfolded alone, never by the peek.
+  pub unfolded : () -> Double
+  pub on_composer_height : (Double) -> Unit
+  pub on_send : () -> Unit
+  pub open : () -> Bool
+  pub end_rev : () -> Int
+  pub to_main : () -> Unit
+  /// The panel task dock's Answer names a message here, `(message_id, seq)`, each press anew: the panel's own list
+  /// brings it into view once if it holds it and hands it to the main window if not (`thread_scroller`). Never
+  /// through `AppModel::more.step_reveal`, which the main window's lists follow.
+  pub reveal : signals::Signal[(String, Int)]
+  pub voice_on : () -> Bool
+  pub cancel_dictation : () -> Int
+  pub chip : (String, comma_app_state::ChatSuggestion) -> Unit
+  pub reveal_takers : signals::Ref[Int]
+  pub reveal_done : signals::Ref[Int]
+  pub key_down : () -> Unit
+  pub layer : (TrayLayerUse) -> Option[comma_ui::Layer]
+}
+
+struct TrayHomeAsk {
+  model : comma_app_state::AppModel
+  id : String
+  n : Int
+  gen : Int
+  uid : String
+}
+
+let tray_over_laid_h : signals::Ref[Double] = signals::ref_new(0.0)
+let tray_chat_on : signals::Ref[Bool] = signals::ref_new(false)
+let tray_home_ask : signals::Ref[Option[signals::Signal[Option[TrayHomeAsk]]]] = signals::ref_new(None)
+let tray_home_seq : signals::Ref[Int] = signals::ref_new(0)
+
+///|
+/// Enables or disables the process-level Home reveal handoff for the menu bar chat panel.
+/// Must be called with `true` before mounting `home_page` so Home attaches its claim reaction.
+pub fn set_tray_chat_on(on : Bool) -> Unit {
+  tray_chat_on.v = on
+  if on {
+    if tray_home_ask.v is None {
+      tray_home_ask.v = Some(signals::signal_by(None, same=fn(a : Option[TrayHomeAsk], b : Option[TrayHomeAsk]) {
+        match (a, b) {
+          (None, None) => true
+          (Some(x), Some(y)) => x.n == y.n
+          _ => false
+        }
+      }))
+    }
+  } else {
+    match tray_home_ask.v {
+      Some(s) => s.set(None)
+      None => ()
+    }
+  }
+}
+
+///|
+/// Set only inside the macOS menu bar chat panel; `None` everywhere else (layout and behavior unchanged).
+pub let chat_tray : ui::Context[Option[ChatTrayContext]] = ui::Context::new(fn() { None }, physical=true)
+
+///|
+/// Whether the surface holding this chat stands on the system's glass (the macOS menu bar chat panel, where the host
+/// gives its backdrop): its content (the replies' bubbles, the rows in cards' places) is then a film that lets the
+/// glass through (`glass_film_tile`), as what lies on the Windows tray menu's acrylic is a share of white
+/// (`tray_acrylic_skin`), and the controls that float on it are Liquid Glass of their own (`glass_capsule_ground`).
+/// `false` everywhere else.
+pub let chat_on_glass : ui::Context[Bool] = ui::Context::new(fn() { false }, physical=true)
+
+fn in_tray_chat(v : view::View) -> Bool {
+  chat_tray.untracked(v) is Some(_)
+}
+
+///|
+/// The ground of what stands among the glass controls on the system's glass but cannot be glass itself (the avatar,
+/// which the name's capsule overlaps: glass never lies in glass): a film the colour Invar's floating glass shows
+/// with nothing of the window behind it (fc fb fc at 52.5% light, 30 30 30 at 70.6% dark: measured on a clear
+/// canvas at Invar 39b23e71), in place of `solid`, the ground it has where there is no glass. `dense` (0 ... 1)
+/// brings it back towards `solid` (90% of it) once words pass under it (a chat that scrolls beneath it), so that
+/// they never read through it.
+pub fn glass_film_ground(on_glass : Bool, dark : Bool, solid : Int64, dense~ : Double = 0.0) -> Int64 {
+  if !on_glass {
+    return solid
+  }
+  let film = if dark { 0x303030B4L } else { 0xFCFBFC86L }
+  if dense <= 0.0 { film } else { comma_ui::mix(comma_ui::alpha(solid, 0.9), dense, film) }
+}
+
+///|
+/// The ground of a control that floats on the system's glass (the composer, the name's capsule, the call button):
+/// none of its own there, where it goes through `comma_ui::backdrop_glass_capsule` (on the `lg` fallback path,
+/// Liquid Glass frosts what passes under it; on the native system glass piece path, the piece punches a
+/// destination-out hole to the OS glass below the canvas); `solid`, the ground it has where there is no glass.
+/// On the `lg` fallback path its rim and outline stay the films' (`glass_film_edge`, `glass_film_shadow`).
+pub fn glass_capsule_ground(on_glass : Bool, solid : Int64) -> Int64 {
+  if on_glass { comma_ui::alpha(solid, 0.0) } else { solid }
+}
+
+///|
+/// The ink of the composer's hint on the system's glass: half of the words' ink, so that it is a step of whatever
+/// shows through the glass (a white page, a dark one, a coloured desktop), as the system's own labels on glass are.
+/// The faint inks a solid field is read in are made for its white ground and are lost on a face the backdrop
+/// lights. `solid`, the ink it has where there is no glass.
+pub fn glass_ink_hint(on_glass : Bool, solid : Int64) -> Int64 {
+  if on_glass { comma_ui::alpha(comma_ui::colors().text_primary, 0.5) } else { solid }
+}
+
+///|
+/// The ink of the icon that leads the composer's row on the system's glass (the add button's): the whole
+/// foreground ink.
+pub fn glass_ink_lead(on_glass : Bool, solid : Int64) -> Int64 {
+  if on_glass { comma_ui::colors().fg_primary } else { solid }
+}
+
+///|
+/// The ink of a tool's icon at the end of the composer's row on the system's glass (the dictation button's): seven
+/// tenths of the foreground ink, between the hint and the icon that leads.
+pub fn glass_ink_tool(on_glass : Bool, solid : Int64) -> Int64 {
+  if on_glass { comma_ui::alpha(comma_ui::colors().fg_primary, 0.7) } else { solid }
+}
+
+///|
+/// A control's rim on the system's glass, film or glass: a hairline of light (80% light, 28% dark) as wide as
+/// `solid`, its border elsewhere.
+pub fn glass_film_edge(on_glass : Bool, dark : Bool, solid : (Double, Int64)) -> (Double, Int64) {
+  if on_glass { (solid.0, if dark { 0xFFFFFF47L } else { 0xFFFFFFCCL }) } else { solid }
+}
+
+///|
+/// What keeps a control's outline on the system's glass whatever shows through it: right outside the outline a
+/// line of shade (`glass_film_ring`), under it a soft shadow (12% light, 32% dark). `solid`, its shadow, where
+/// there is no glass.
+pub fn glass_film_shadow(on_glass : Bool, dark : Bool, solid : Array[comma_tokens::ShadowLayer]) -> Array[comma_tokens::ShadowLayer] {
+  if !on_glass {
+    return solid
+  }
+  [
+    glass_film_ring(dark),
+    comma_tokens::ShadowLayer::{ x: 0.0, y: 2.0, blur: 8.0, spread: 0.0, color: if dark { 0x00000052L } else { 0x0000001FL } },
+  ]
+}
+
+///|
+/// That line of shade (28% light, 60% dark, gone within a point of the outline): alone, the outline of a bubble on
+/// the system's glass. Its spread stays 0: `View::shadow_outside` keeps a shadow out from under the film only then.
+pub fn glass_film_ring(dark : Bool) -> comma_tokens::ShadowLayer {
+  comma_tokens::ShadowLayer::{ x: 0.0, y: 0.0, blur: 1.0, spread: 0.0, color: if dark { 0x00000099L } else { 0x00000047L } }
+}
+
+// `glass_film_ring` as `View::shadows` takes it (with `View::shadow_outside`, so that none of it lies under the
+// film); none off the glass.
+fn glass_film_ring_drops(on_glass : Bool, dark : Bool) -> Array[paint::DropShadow] {
+  if !on_glass {
+    return []
+  }
+  let l = glass_film_ring(dark)
+  [paint::drop_shadow(color=l.color, dx=l.x, dy=l.y, blur=l.blur, spread=l.spread)]
+}
+
+///|
+/// What a round button with no ground of its own on the system's glass (`+`, the microphone) gains under the
+/// pointer: a share of the words' ink (8% light, 14% dark).
+fn glass_film_lit() -> Int64 {
+  comma_ui::alpha(comma_ui::colors().text_primary, if comma_ui::is_dark() { 0.14 } else { 0.08 })
+}
+
+///|
+/// The ground of a bubble, or of the row that stands in a card's place, on the system's glass: a film of white its
+/// words stay readable on whatever is behind (70% light, 14% dark; 85% and 22% at `lit` 1, under the pointer), in
+/// place of `solid`.
+pub fn glass_film_tile(on_glass : Bool, dark : Bool, solid : Int64, lit~ : Double = 0.0) -> Int64 {
+  if !on_glass {
+    return solid
+  }
+  let rest = if dark { 0xFFFFFF24L } else { 0xFFFFFFB3L }
+  if lit <= 0.0 {
+    rest
+  } else {
+    comma_ui::mix(if dark { 0xFFFFFF38L } else { 0xFFFFFFD9L }, if lit > 1.0 { 1.0 } else { lit }, rest)
+  }
+}
+
+///|
+/// A bubble's tail on the system's glass: none (a film over a film shows where the two overlap), `solid` elsewhere.
+pub fn glass_film_tail(on_glass : Bool, solid : Int64) -> Int64 {
+  if on_glass { comma_ui::alpha(solid, 0.0) } else { solid }
+}
+
+// One-line summary title for a card rendered as a doorway row inside the macOS menu bar chat panel (I6).
+fn tray_card_title(c : comma_app_state::Card) -> String {
+  let raw = match c {
+    comma_app_state::Card::Question(_, prompt, _, _) => prompt
+    comma_app_state::Card::Options(_, title, _) => title
+    comma_app_state::Card::Stages(_, title, _, _) => title
+    comma_app_state::Card::Request(_, title, _, _) => title
+    comma_app_state::Card::Agent(a) => if a.title != "" { a.title } else { a.name }
+    comma_app_state::Card::MiniApp(mc) => if mc.name != "" { mc.name } else { mc.app_id }
+    comma_app_state::Card::MacAppItem(mi) => mi.title
+    comma_app_state::Card::UiFailed(_, kind) => msg(if kind == "load" { "chat_ui_load_failed" } else { "chat_ui_display_failed" })
+    comma_app_state::Card::UiWidget(w) => if w.title != "" { w.title } else { w.summary }
+  }
+  if raw != "" { raw } else { msg("chat_reply_attachment") }
+}
+
+fn tray_card_icon(c : comma_app_state::Card) -> String {
+  match c {
+    comma_app_state::Card::Question(_, _, _, _) => "HelpCircleIcon"
+    comma_app_state::Card::MiniApp(_) => "SquareGridCircleIcon"
+    comma_app_state::Card::Agent(a) =>
+      match a.kind {
+        comma_app_state::AskKind::AskBrowserControl(_, _, _) => "GlobeIcon"
+        _ => "FileTextIcon"
+      }
+    _ => "FileTextIcon"
+  }
+}
+
+// Compact single-row doorway button shown in place of cards and task cards inside the macOS menu bar chat panel (I6).
+// Clicking guides the main window to Home and reveals the message without triggering any card action.
+fn tray_doorway(
+  parent : view::View,
+  title : String,
+  icon : String,
+  model : Option[comma_app_state::AppModel],
+  msg_id : String,
+  task_state? : comma_app_state::TaskState,
+) -> view::View {
+  plain_button(parent, fn() { title }, fn() {
+    match model {
+      Some(mdl) => shown_in_home(parent, mdl, msg_id)
+      None => shown_in_main_window(parent)
+    }
+  }, hover_ground=false, fn(b : view::View) {
+    let _ = b
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_sm))
+      .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+      .radius(view::Live::Is(comma_tokens::radius_xl))
+      .fills_across(view::Live::Is(true))
+      .min_width(view::Live::Is(Some(0.0)))
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    comma_ui::face(
+      b,
+      fn() { comma_tokens::radius_xl },
+      fn() {
+        let c = comma_ui::colors()
+        glass_film_tile(chat_on_glass.get(b), comma_ui::is_dark(), comma_ui::mix(c.bg_secondary_hover, hand.shown(b), c.bg_secondary), lit=hand.shown(b))
+      },
+      edge=fn() { glass_film_edge(chat_on_glass.get(b), comma_ui::is_dark(), (comma_tokens::border_width_default, comma_ui::colors().border_primary)) },
+      shadow=fn() { if chat_on_glass.get(b) { [glass_film_ring(comma_ui::is_dark())] } else { [] } },
+    )
+    match task_state {
+      Some(st) => { let _ = status_glyph_node(b, st, comma_tokens::space_xl) }
+      None => { let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_xl, fn() { comma_ui::colors().fg_tertiary }) }
+    }
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(w, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    })
+    let _ = comma_ui::icon_node(b, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
+  })
+}
+
+// --- Hook implementations (Step 4: panel branches filled; non-panel branches unchanged) ---
+
+fn tray_hand_to_home(tc : ChatTrayContext, mdl : comma_app_state::AppModel, id : String) -> Unit {
+  mdl.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let threaded = id != "" && signals::untracked(fn() { mdl.rt_enabled() }) && mdl.rt_reveal_card(id)
+  if tray_chat_on.v {
+    match tray_home_ask.v {
+      Some(sig) =>
+        if id != "" && !threaded {
+          tray_home_seq.v = tray_home_seq.v + 1
+          sig.set(Some(TrayHomeAsk::{
+            model: mdl,
+            id,
+            n: tray_home_seq.v,
+            gen: mdl.ui.workspace_gen.untracked(),
+            uid: mdl.user_id.untracked(),
+          }))
+        } else {
+          sig.set(None)
+        }
+      None => ()
+    }
+  }
+  (tc.to_main)()
+}
+
+fn shown_in_main_window(v : view::View) -> Unit {
+  match chat_tray.untracked(v) {
+    None => ()
+    Some(tc) => (tc.to_main)()
+  }
+}
+
+fn shown_in_home(v : view::View, mdl : comma_app_state::AppModel, id : String) -> Unit {
+  match chat_tray.untracked(v) {
+    None => ()
+    Some(tc) => tray_hand_to_home(tc, mdl, id)
+  }
+}
+
+fn tray_home_claims(v : view::View, m : comma_app_state::AppModel, live : Bool, chat : Array[comma_app_state::Message]) -> Unit {
+  if !tray_chat_on.v {
+    return
+  }
+  let sig = match tray_home_ask.v {
+    Some(s) => s
+    None => return
+  }
+  let clear_if = fn(n : Int) {
+    match signals::untracked(fn() { sig.get() }) {
+      Some(cur) if cur.n == n => sig.set(None)
+      _ => ()
+    }
+  }
+  let _ = v.reacts(
+    fn() {
+      let ask_n = match sig.get() {
+        Some(a) => a.n
+        None => 0
+      }
+      let gen = m.ui.workspace_gen.get()
+      let uid = m.user_id.get()
+      let has_msgs = if live { m.chat.get().length() > 0 } else { chat.length() > 0 }
+      (ask_n, gen, uid, has_msgs)
+    },
+    fn(now : (Int, Int, String, Bool)) -> Unit {
+      let (ask_n, gen, uid, has_msgs) = now
+      if ask_n == 0 {
+        return
+      }
+      let ask = match signals::untracked(fn() { sig.get() }) {
+        Some(a) if a.n == ask_n => a
+        _ => return
+      }
+      if !physical_equal(ask.model, m) {
+        return
+      }
+      if ask.gen != gen || ask.uid != uid {
+        clear_if(ask.n)
+        return
+      }
+      if !has_msgs {
+        return
+      }
+      let n = ask.n
+      let id = ask.id
+      let _ = v.at_moment(0.0, fn() {
+        match signals::untracked(fn() { sig.get() }) {
+          Some(cur) if cur.n == n && cur.gen == m.ui.workspace_gen.untracked() && cur.uid == m.user_id.untracked() => {
+            sig.set(None)
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep("home", id)))
+          }
+          _ => ()
+        }
+      })
+    },
+    at_start=true,
+  )
+}
+
+fn tray_film_bubble(b : view::View) -> Unit {
+  match chat_tray.untracked(b) {
+    None => ()
+    Some(_) => {
+      let _ = b
+        .ground(view::Live::By(fn() { glass_film_tile(chat_on_glass.get(b), comma_ui::is_dark(), comma_ui::colors().markdown_bg_message) }))
+        .shadows(view::Live::By(fn() { glass_film_ring_drops(chat_on_glass.get(b), comma_ui::is_dark()) }))
+        .shadow_outside(view::Live::By(fn() { chat_on_glass.get(b) }))
+    }
+  }
+}
+
+fn tray_tail(v : view::View, ground : () -> Int64) -> () -> Int64 {
+  match chat_tray.untracked(v) {
+    None => ground
+    Some(_) => fn() { glass_film_tail(chat_on_glass.get(v), ground()) }
+  }
+}
+
+fn tray_part_doorway(
+  msg_box : view::View,
+  p : comma_app_state::Part,
+  model : Option[comma_app_state::AppModel],
+  tasks : Array[comma_app_state::TaskItem],
+  msg_id : String,
+  anchor : (view::View) -> Unit,
+) -> Bool {
+  match chat_tray.untracked(msg_box) {
+    None => false
+    Some(_) =>
+      match p {
+        comma_app_state::Part::Card(c) =>
+          match c {
+            comma_app_state::Card::MacAppItem(_) => false
+            _ => {
+              anchor(tray_doorway(msg_box, tray_card_title(c), tray_card_icon(c), model, msg_id))
+              true
+            }
+          }
+        comma_app_state::Part::TaskCard(id) => {
+          match model {
+            Some(mdl) => {
+              let tid = id
+              msg_box.switch_by(fn() { chat_task_ref(mdl, tid, "") }, fn(sv : view::View, t : comma_app_state::TaskItem) -> Unit {
+                let show_glyph = !unavailable_ref(model, t)
+                anchor(tray_doorway(sv, t.title, "FileTextIcon", model, msg_id, task_state?=if show_glyph { Some(t.state) } else { None }))
+              })
+            }
+            None => {
+              let t = comma_app_state::resolve_task_ref(tasks, [], id, msg("chat_ref_task"))
+              anchor(tray_doorway(msg_box, t.title, "FileTextIcon", model, msg_id))
+            }
+          }
+          true
+        }
+        _ => false
+      }
+  }
+}
+
+fn tray_mac_doorways(
+  outer : view::View,
+  mac_items : Array[comma_app_state::MacAppItemCard],
+  model : Option[comma_app_state::AppModel],
+  msg_id : String,
+  anchor : (view::View) -> Unit,
+) -> Unit {
+  match chat_tray.untracked(outer) {
+    None => ()
+    Some(_) =>
+      if mac_items.length() > 0 {
+        let _ = outer.box(fn(list : view::View) -> Unit {
+          let _ = list.gap(view::Live::Is(comma_tokens::space_sm)).margin(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+          for mi in mac_items {
+            anchor(tray_doorway(list, tray_card_title(comma_app_state::Card::MacAppItem(mi)), "FileTextIcon", model, msg_id))
+          }
+        })
+        mac_items.clear()
+      }
+  }
+}
+
+fn tray_forward_held(v : view::View, m : comma_app_state::AppModel) -> Bool {
+  match chat_tray.untracked(v) {
+    None => false
+    Some(tc) => {
+      let k = signals::untracked(fn() { send_to_key.get() })
+      if k != "" && signals::untracked(fn() { m.change_of(k) }) == "sending" {
+        (tc.to_main)()
+        true
+      } else {
+        false
+      }
+    }
+  }
+}
+
+fn tray_layer(v : view::View, told : Option[comma_ui::Layer], use_ : TrayLayerUse) -> Option[comma_ui::Layer] {
+  match chat_tray.untracked(v) {
+    None => told
+    Some(tc) => (tc.layer)(use_)
+  }
+}
+
+fn tray_chip_row(row : view::View) -> Unit {
+  match chat_tray.untracked(row) {
+    None => ()
+    Some(_) => {
+      let _ = row.padding(view::Live::Is((0.0, comma_tokens::space_xxs + comma_tokens::space_md, 0.0, comma_tokens::space_xxs)))
+    }
+  }
+}
+
+fn tray_chip_act(
+  v : view::View,
+  thread : String,
+  s : comma_app_state::ChatSuggestion,
+  f : () -> Unit,
+) -> () -> Unit {
+  match chat_tray.untracked(v) {
+    None => f
+    Some(tc) => fn() { (tc.chip)(thread, s) }
+  }
+}
+
+fn tray_mention_route(parent : view::View) -> Option[view::View] {
+  match chat_tray.untracked(parent) {
+    None => Some(parent)
+    Some(_) => None
+  }
+}
+
+fn tray_reply_elsewhere(
+  _frame : view::View,
+  tray : Option[ChatTrayContext],
+  model : Option[comma_app_state::AppModel],
+  id : String,
+  cancel_reveal_all : () -> Unit,
+) -> Unit {
+  match tray {
+    None => ()
+    Some(tc) => {
+      cancel_reveal_all()
+      match model {
+        Some(mdl) => tray_hand_to_home(tc, mdl, id)
+        None => (tc.to_main)()
+      }
+    }
+  }
+}
+
+fn tray_list_reveals(
+  frame : view::View,
+  model : Option[comma_app_state::AppModel],
+  tray : Option[ChatTrayContext],
+  _thread : String,
+  has_id : (String) -> Bool,
+  reveal_target : (String, Bool) -> Unit,
+  cancel_reveal_all : () -> Unit,
+) -> Unit {
+  match tray {
+    None => ()
+    Some(tc) => {
+      tc.reveal_takers.v = tc.reveal_takers.v + 1
+      let _ = frame.owns(fn() {
+        tc.reveal_takers.v = tc.reveal_takers.v - 1
+        if tc.reveal_takers.v == 0 {
+          let (rid, seq) = signals::untracked(fn() { tc.reveal.get() })
+          if seq > tc.reveal_done.v && rid != "" {
+            tc.reveal_done.v = seq
+            match model {
+              Some(mdl) => tray_hand_to_home(tc, mdl, rid)
+              None => (tc.to_main)()
+            }
+          }
+        }
+      })
+      let _ = frame.reacts(
+        fn() { tc.reveal.get() },
+        fn(req : (String, Int)) -> Unit {
+          let (rid, seq) = req
+          if seq <= tc.reveal_done.v || rid == "" {
+            return
+          }
+          tc.reveal_done.v = seq
+          if has_id(rid) {
+            reveal_target(rid, true)
+          } else {
+            cancel_reveal_all()
+            match model {
+              Some(mdl) => tray_hand_to_home(tc, mdl, rid)
+              None => (tc.to_main)()
+            }
+          }
+        },
+        at_start=false,
+      )
+    }
+  }
+}
+
+fn tray_list_ends(frame : view::View, tray : Option[ChatTrayContext], jump : () -> Unit) -> Unit {
+  match tray {
+    None => ()
+    Some(tc) => {
+      let _ = frame.reacts(tc.end_rev, fn(_ : Int) -> Unit { jump() }, at_start=false)
+    }
+  }
+}
+
+fn tray_proposals_pad(s : view::View, count : Int) -> view::View {
+  match chat_tray.untracked(s) {
+    None => s
+    Some(_) =>
+      if count > 0 {
+        s.box(fn(p : view::View) -> Unit {
+          let _ = p.padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+        })
+      } else {
+        s
+      }
+  }
+}
+
+fn tray_open_in(v : view::View, told : Option[FileOpenIn]) -> Option[FileOpenIn] {
+  match chat_tray.untracked(v) {
+    None => told
+    Some(_) => None
+  }
+}
+
+fn tray_then_main(v : view::View, f : () -> Unit) -> () -> Unit {
+  match chat_tray.untracked(v) {
+    None => f
+    Some(tc) => fn() { f(); (tc.to_main)() }
+  }
+}
+
+fn tray_then_main1[T](v : view::View, f : (T) -> Unit) -> (T) -> Unit {
+  match chat_tray.untracked(v) {
+    None => f
+    Some(tc) => fn(x : T) { f(x); (tc.to_main)() }
+  }
+}
+
+fn tray_compared(g : view::View, compared : Array[ImageComparison]) -> Bool {
+  match chat_tray.untracked(g) {
+    None => false
+    Some(tc) => {
+      let _ = g.fills_across(view::Live::Is(true))
+      for c in compared {
+        let title = if c.title != "" { c.title } else { msg("chat_image_compare_title") }
+        let _ = tray_doorway(g, title, "FileTextIcon", Some(tc.model), "")
+      }
+      true
+    }
+  }
+}
+
+fn tray_viewer_off(v : view::View) -> Bool {
+  match chat_tray.untracked(v) {
+    None => false
+    Some(tc) => (tc.layer)(TrayLayerUse::Viewer) is None
+  }
+}
+
+fn tray_slot_room(parent : view::View, shown : signals::Signal[SlotLine]) -> view::View {
+  match chat_tray.untracked(parent) {
+    None => parent
+    Some(_) => {
+      let out : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let _ = parent.box(fn(room : view::View) -> Unit {
+        let on = fn() { !(shown.get() is SlotLine::SlotNone) }
+        let p = comma_ui::eased_by(room, on, comma_tokens::ms_spatial_move, comma_tokens::ease_smooth_out)
+        let whole = fn() {
+          p.shown(room) >= 1.0 || match shown.get() {
+            SlotLine::SlotError(_, _) | SlotLine::SlotTaskStop(_, _, _, _) => true
+            _ => false
+          }
+        }
+        let _ = room
+          .height(view::Live::By(fn() { if whole() { None } else { Some((comma_tokens::space_md + comma_tokens::space_5xl) * p.shown(room)) } }))
+          .clips(view::Live::By(fn() { !whole() }))
+          .shrink(view::Live::Is(0.0))
+          .min_width(view::Live::Is(Some(0.0)))
+        let pad = room.box(fn(pd : view::View) -> Unit {
+          let _ = pd.padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+        })
+        out.v = Some(pad)
+      })
+      match out.v {
+        Some(v) => v
+        None => parent
+      }
+    }
+  }
+}
+
+fn tray_film_ground(g : view::View, ground : () -> Int64) -> Unit {
+  match chat_tray.untracked(g) {
+    None => ()
+    Some(_) => {
+      let _ = g
+        .ground(view::Live::By(fn() { glass_film_tile(chat_on_glass.get(g), comma_ui::is_dark(), ground()) }))
+        .shadows(view::Live::By(fn() { glass_film_ring_drops(chat_on_glass.get(g), comma_ui::is_dark()) }))
+        .shadow_outside(view::Live::By(fn() { chat_on_glass.get(g) }))
+    }
+  }
+}
+
+fn tray_composer_face(shell : view::View, tall : () -> Bool) -> Unit {
+  match chat_tray.untracked(shell) {
+    None => ()
+    Some(_) => {
+      let on_glass = fn() { chat_on_glass.get(shell) }
+      let radius = fn() { if tall() { comma_tokens::radius_3xl } else { 19.0 } }
+      let piece_on = fn() { comma_ui::backdrop_glass_pieces() && on_glass() }
+      comma_ui::face(
+        shell,
+        radius,
+        fn() { glass_capsule_ground(on_glass(), comma_ui::colors().ai_input_panel_bg_input) },
+        edge=fn() {
+          if piece_on() {
+            (0.0, 0L)
+          } else {
+            glass_film_edge(on_glass(), comma_ui::is_dark(), (comma_tokens::border_width_default, comma_ui::colors().border_primary))
+          }
+        },
+        shadow=fn() {
+          if piece_on() {
+            []
+          } else {
+            glass_film_shadow(on_glass(), comma_ui::is_dark(), comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs))
+          }
+        },
+      )
+      comma_ui::backdrop_glass_capsule(shell, on_glass, radius~)
+    }
+  }
+}
+
+fn tray_composer_voice(
+  shell : view::View,
+  tray : Option[ChatTrayContext],
+  heard : comma_app_state::AppModel,
+  me : Int,
+  dictate : (comma_app_state::DictationEvent) -> Unit,
+) -> Unit {
+  match tray {
+    None => ()
+    Some(tc) => {
+      let let_go = fn() {
+        if signals::untracked(fn() { heard.more.dictation_for.get() }) == me && signals::untracked(fn() { dictation_face(heard) }) > 0 {
+          dictate(comma_app_state::DictationEvent::Cancel)
+        }
+      }
+      let _ = shell.reacts(tc.open, fn(on : Bool) -> Unit { if !on { let_go() } }, at_start=false)
+      let _ = shell.reacts(tc.voice_on, fn(on : Bool) -> Unit { if !on { let_go() } }, at_start=false)
+      let _ = shell.reacts(tc.cancel_dictation, fn(_ : Int) -> Unit { let_go() }, at_start=false)
+    }
+  }
+}
+
+fn tray_key_down(tray : Option[ChatTrayContext], m : comma_app_state::AppModel) -> Unit {
+  match tray {
+    None => m.key_went_down()
+    Some(tc) => (tc.key_down)()
+  }
+}
+
+fn tray_composer_files(
+  shell : view::View,
+  tray : Option[ChatTrayContext],
+  fs : Array[(String, Bytes)],
+  put_in : (String) -> Unit,
+) -> Bool {
+  match tray {
+    None => false
+    Some(tc) => {
+      if !signals::untracked(fn() { tc.model.takes_files("home") }) {
+        paste_words_alone(shell, put_in)
+      } else {
+        tc.model.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+        (tc.to_main)()
+        match composer_files_drop.v {
+          Some(take) => take("home", fs)
+          None => attach_files(tc.model, fs, true, thread="home")
+        }
+      }
+      true
+    }
+  }
+}
+
+fn tray_composer_wires(
+  shell : view::View,
+  tray : Option[ChatTrayContext],
+  field : ui::Field,
+  typed : signals::Signal[String],
+) -> Unit {
+  match tray {
+    None => ()
+    Some(tc) => {
+      let _ = shell.reacts(fn() { field.text() }, fn(now : String) -> Unit {
+        if signals::untracked(fn() { typed.get() }) != now {
+          typed.set(now)
+        }
+      }, at_start=false)
+      let _ = ui::paths_into(
+        shell,
+        field,
+        fn(paths : Array[ui::DroppedPath]) {
+          tc.model.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+          (tc.to_main)()
+          match composer_path_drop.v {
+            Some(take) => take("home", paths)
+            None => ()
+          }
+        },
+        takes=fn() { composer_path_drop.v is Some(_) },
+      )
+    }
+  }
+}
+
+fn tray_voice_ok(tray : Option[ChatTrayContext]) -> Bool {
+  match tray {
+    None => true
+    Some(tc) => signals::untracked(tc.voice_on)
+  }
+}
+
+fn tray_voice_now(tray : Option[ChatTrayContext]) -> Bool {
+  match tray {
+    None => true
+    Some(tc) => (tc.voice_on)()
+  }
+}
+
+fn tray_mic_slot(tray : Option[ChatTrayContext]) -> Int {
+  match tray {
+    None => 1
+    Some(tc) => if (tc.voice_on)() { 1 } else { 0 }
+  }
+}
+
+fn tray_ink(v : view::View, f : () -> Int64, kind : TrayInk) -> () -> Int64 {
+  match chat_tray.untracked(v) {
+    None => f
+    Some(_) =>
+      match kind {
+        TrayInk::MicBesideGround => f
+        TrayInk::MicBesideHover => f
+        TrayInk::MicBesideInk => fn() { glass_ink_tool(chat_on_glass.get(v), f()) }
+        TrayInk::MicMainGround => fn() { if chat_on_glass.get(v) { comma_ui::alpha(comma_ui::colors().text_primary, 0.0) } else { f() } }
+        TrayInk::MicMainHover => fn() { if chat_on_glass.get(v) { glass_film_lit() } else { f() } }
+        TrayInk::MicMainInk => fn() { glass_ink_tool(chat_on_glass.get(v), f()) }
+      }
+  }
+}
+
+fn tray_inks(v : view::View, f : () -> (Int64, Int64, Int64)) -> () -> (Int64, Int64, Int64) {
+  match chat_tray.untracked(v) {
+    None => f
+    Some(_) => fn() {
+      let (txt, hint, caret) = f()
+      (txt, glass_ink_hint(chat_on_glass.get(v), hint), caret)
+    }
+  }
+}
+
+fn tray_composer_plus(lead : view::View, layer : () -> Option[comma_ui::Layer]) -> Unit {
+  let on_glass = fn() { chat_on_glass.get(lead) }
+  let _ = round_button(
+    lead,
+    ic("PlusIcon"),
+    fn() { msg("ui_ai_add_attachment") },
+    fn() {
+      match chat_tray.untracked(lead) {
+        Some(tc) => {
+          tc.model.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+          (tc.to_main)()
+          tc.model.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPickFor("home", comma_app_state::PickFor::PickAttach)))
+        }
+        None => ()
+      }
+    },
+    fn() { if on_glass() { comma_ui::alpha(comma_ui::colors().text_primary, 0.0) } else { comma_ui::colors().bg_quaternary } },
+    fn() { if on_glass() { glass_film_lit() } else { comma_ui::colors().fg_senary } },
+    fn() { glass_ink_lead(on_glass(), comma_ui::colors().ai_input_panel_icon_primary) },
+    layer~,
+    tip=fn() { msg("ui_ai_add_files_and_more") },
+    keys=["@"],
+  )
+}
+
+fn tray_composer_zone(
+  z : view::View,
+  cur_field : ui::Field,
+  send : (String) -> Unit,
+  above : (view::View) -> Unit,
+  model : Option[comma_app_state::AppModel],
+) -> Bool {
+  match chat_tray.untracked(z) {
+    None => false
+    Some(tc) => {
+      let _ = z.padding(view::Live::Is((TRAY_CHAT_COMPOSER_PAD, 0.0, TRAY_CHAT_COMPOSER_PAD, TRAY_CHAT_COMPOSER_PAD))).shrink(view::Live::Is(0.0))
+      let _ = z.by_room(fn(inner : view::View, _room : view::Room) -> Unit {
+        let _ = inner.box(fn(frame : view::View) -> Unit {
+          let _ = frame
+            .fills_across(view::Live::Is(true))
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+          let natural_h : signals::Signal[Double] = signals::signal(0.0)
+          let _ = frame.box(fn(over : view::View) -> Unit {
+            let _ = over
+              .fills_across(view::Live::Is(true))
+              .height(view::Live::By(fn() {
+                let u = (tc.unfolded)()
+                if u <= 0.0 {
+                  Some(0.0)
+                } else if u >= 1.0 {
+                  None
+                } else {
+                  Some(natural_h.get() * u)
+                }
+              }))
+              .clips(view::Live::By(fn() { (tc.unfolded)() < 1.0 }))
+              .alpha(view::Live::By(fn() {
+                let a = (tc.above_alpha)()
+                let u = (tc.unfolded)()
+                if a < u { a } else { u }
+              }))
+              .blur(view::Live::By(tc.above_blur))
+              .presses(view::Live::By(tc.above_points))
+            let inn_box = over.box(fn(inn : view::View) -> Unit {
+              let _ = inn.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+              above(inn)
+              match model {
+                Some(m) => credit_warning_bar(inn, m)
+                None => ()
+              }
+            })
+            let _ = inn_box.on_layout(fn(_x : Double, _y : Double, _w : Double, _h : Double) {
+              let lh = inn_box.laid_size().1
+              if signals::untracked(fn() { natural_h.get() }) != lh {
+                natural_h.set(lh)
+              }
+            })
+            let _ = over.on_layout(fn(_x : Double, _y : Double, _w : Double, _h : Double) {
+              tray_over_laid_h.v = over.laid_size().1
+            })
+          })
+          let comp_wrap = frame.box(fn(cw : view::View) -> Unit {
+            let _ = cw.fills_across(view::Live::Is(true))
+            let _ = compact_composer(cw, cur_field, send, keeps_draft=false, dictates=tc.model, lead=tray_composer_plus)
+          })
+          let _ = comp_wrap.on_layout(fn(_x : Double, _y : Double, _w : Double, _h : Double) {
+            let lh = comp_wrap.laid_size().1
+            if lh > 0.0 {
+              (tc.on_composer_height)(lh)
+            }
+          })
+        })
+      })
+      true
+    }
+  }
+}
+
+fn tray_dock_show(v : view::View, f : (String) -> Unit) -> (String) -> Unit {
+  match chat_tray.untracked(v) {
+    None => f
+    Some(tc) => fn(id : String) {
+      if tc.reveal_takers.v > 0 {
+        let seq = signals::untracked(fn() { tc.reveal.get().1 })
+        tc.reveal.set((id, seq + 1))
+      } else {
+        tray_hand_to_home(tc, tc.model, id)
+      }
+    }
+  }
+}
+
+fn tray_dock_card(v : view::View, m : comma_app_state::AppModel, c : AttentionCard) -> Bool {
+  match chat_tray.untracked(v) {
+    None => false
+    Some(tc) => {
+      let threaded = signals::untracked(fn() { m.rt_enabled() }) && c.in_folded_thread && m.rt_reveal_card(c.message)
+      if threaded {
+        (tc.to_main)()
+      } else if c.message != "" {
+        if tc.reveal_takers.v > 0 {
+          let seq = signals::untracked(fn() { tc.reveal.get().1 })
+          tc.reveal.set((c.message, seq + 1))
+        } else {
+          tray_hand_to_home(tc, tc.model, c.message)
+        }
+      }
+      true
+    }
+  }
+}

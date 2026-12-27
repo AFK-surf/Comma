@@ -1102,3 +1102,34 @@ test "a property's menu is measured by its rows, and a long flat one is not: 384
   let made = property_menu_rows(nested)
   debug_assert(made[31].sub_width == (comma_tokens::width_xs, comma_tokens::width_xs) && made[31].strong && made[31].children[0].strong, "a submenu by the same rule")
 }
+
+test "tooltip: a press that closes it and renames what it names leaves its words as they were till it is gone" {
+  let on = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = Layer::new()
+    layer_node(root, layer)
+    let _ = root.box(fn(at : view::View) -> Unit {
+      let _ = at.over(view::Live::Is(true), edges=(Some(200.0), Some(100.0), None, None))
+      let name = fn() { if on.get() { "Expand" } else { "Collapse" } }
+      let b = shell_icon_button_node(at, comma_icons::outlined_minus_medium, name, fn() { cause(fn() { on.set(!on.untracked()) }) })
+      tooltip_node(layer, b, name, delay=0.0)
+    })
+  }, w=600.0, h=400.0, theme=ui_theme, platform=0)
+  t.run_shown(100.0)
+  let shows = fn(w : String) -> Bool {
+    for d in t.drawn() {
+      if d.words == w && d.alpha > 0.01 { return true }
+    }
+    false
+  }
+  t.move_to(212.0, 112.0)
+  t.run_shown(400.0)
+  debug_assert(shows("Collapse"), "it names the button")
+  t.tap(212.0, 112.0)
+  for _i in 0..<30 {
+    t.frame(ms=8.333)
+    debug_assert(!shows("Expand") || !shows("Collapse"), "one name at a time")
+    debug_assert(!shows("Expand"), "never the new name as it goes")
+  }
+  t.dispose()
+}

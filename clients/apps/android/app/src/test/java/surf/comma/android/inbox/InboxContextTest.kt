@@ -84,7 +84,7 @@ class InboxContextTest {
         val faces = mapOf("usr_test_c" to surf.comma.android.chat.live.WriterFace("Lin Example", """{"source":"avatar","id":"f1"}"""))
         val lin = item(task(CollabLatestMessage("usr_test_c", null, "Can we move the launch?"), origin = "Find quotes"), faces = faces)
         assertEquals(InboxAvatar.Person("Lin Example", """{"source":"avatar","id":"f1"}"""), lin.avatar)
-        assertEquals(InboxBadge(surf.comma.android.R.drawable.ic_tab_people_group_fill, InboxBadgeTone.BRAND), lin.badge)
+        assertEquals(InboxBadge(surf.comma.android.R.drawable.ic_tab_people_group_fill, InboxBadgeTone.PURPLE), lin.badge)
         assertEquals("Lin Example", lin.eyebrow)
         assertEquals("Can we move the launch?", lin.title)
         assertEquals("in Compare Q3 vendor quotes", lin.footer!!.text)
@@ -101,7 +101,7 @@ class InboxContextTest {
     @Test fun `a Task from a thread reads as any other, its title over its latest line, naming no thread`() {
         val latest = item(task(origin = "Can the three build machines share one identity?").copy(latestAgentText = "Rotated keys\non build-01."))
         assertEquals(InboxAvatar.Origin(null), latest.avatar)
-        assertEquals(InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_bubble_alert, InboxBadgeTone.WARNING), latest.badge)
+        assertEquals(InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_exclamation_circle, InboxBadgeTone.WARNING, InboxBadgeShape.ROUND), latest.badge)
         assertNull(latest.eyebrow)
         assertNull(latest.footer)
         assertEquals("Compare Q3 vendor quotes", latest.title)
@@ -114,7 +114,7 @@ class InboxContextTest {
     @Test fun `a plain Task, its app's mark or who asked, its status as a badge, its title over its latest line`() {
         val plain = item(task().copy(bucket = TaskStatusBucket.IN_PROGRESS, origin = "slack", latestAgentText = "Sent two reminders."))
         assertEquals(InboxAvatar.Origin("slack"), plain.avatar)
-        assertEquals(InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_loader, InboxBadgeTone.GRAY, spins = true), plain.badge)
+        assertEquals(InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_loader, InboxBadgeTone.GRAY, InboxBadgeShape.BARE, spins = true), plain.badge)
         assertEquals("Compare Q3 vendor quotes", plain.title)
         assertEquals("Sent two reminders.", plain.subtitle)
         assertNull(plain.eyebrow)
@@ -124,8 +124,8 @@ class InboxContextTest {
         val asked = item(task().copy(origin = "task_request", requestedByName = "Sam Example", requestedByAvatar = """{"id":"a"}"""))
         assertEquals(InboxAvatar.Person("Sam Example", """{"id":"a"}"""), asked.avatar)
         for ((bucket, badge) in listOf(
-            TaskStatusBucket.DONE to InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_circle_check, InboxBadgeTone.SUCCESS),
-            TaskStatusBucket.CANCELLED to InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_circle_x, InboxBadgeTone.ERROR),
+            TaskStatusBucket.DONE to InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_circle_check, InboxBadgeTone.SUCCESS, InboxBadgeShape.ROUND),
+            TaskStatusBucket.CANCELLED to InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_circle_x, InboxBadgeTone.ERROR, InboxBadgeShape.ROUND),
             TaskStatusBucket.LOOPS to InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_infinity, InboxBadgeTone.BRAND),
         )) assertEquals(bucket.name, badge, item(task().copy(bucket = bucket)).badge)
         assertEquals(InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_archive, InboxBadgeTone.GRAY),
@@ -170,7 +170,7 @@ class InboxContextTest {
             "muted thread" to InboxContext.thread(activity, thread.copy(muted = true), 0).copy(time = "3h"),
             "person" to InboxItem(InboxAvatar.Person("Lin Example"), InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_note, InboxBadgeTone.ORANGE),
                 "Review the launch plan", subtitle = "From Lin Example", time = "5m", unread = true, description = "request"),
-            "joined" to InboxItem(InboxAvatar.Person("Sam Example"), InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_people_circle, InboxBadgeTone.SUCCESS),
+            "joined" to InboxItem(InboxAvatar.Person("Sam Example"), InboxBadge(surf.comma.android.R.drawable.ic_inbox_badge_people_circle, InboxBadgeTone.PINK),
                 "Sam Example joined your People", time = "1d", description = "joined"),
         )
     }
@@ -322,6 +322,42 @@ class InboxContextTest {
             val words = wordsOf(row)
             val badgeFar = if (rtl) x(avatar, row) + cx - context.dp(8) else x(avatar, row) + cx + context.dp(8)
             assertTrue(if (rtl) badgeFar >= x(words, row) + words.width + context.dp(6) else badgeFar + context.dp(6) <= x(words, row))
+        }
+    }
+
+    @Config(sdk = [35], qualifiers = "en-rUS-xxhdpi")
+    @Test fun `a badge is one solid shape of its tone, its sign the page's colour, a loader with no ground`() = badgesAreSolid()
+
+    @Config(sdk = [35], qualifiers = "en-rUS-night-xxhdpi")
+    @Test fun `a badge is one solid shape of its tone by night`() = badgesAreSolid()
+
+    private fun badgesAreSolid() {
+        val context = activity
+        val size = context.dp(32)
+        val pad = context.dp(8)
+        for (bucket in TaskStatusBucket.entries) {
+            val badge = InboxContext.statusBadge(bucket)
+            val avatar = InboxAvatarView(context).apply { show(InboxAvatar.Origin(null), badge, null) }
+            avatar.measure(View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY))
+            avatar.layout(0, 0, size, size)
+            val bitmap = android.graphics.Bitmap.createBitmap(size + pad, size + pad, android.graphics.Bitmap.Config.ARGB_8888)
+            avatar.draw(android.graphics.Canvas(bitmap))
+            val (cx, cy) = avatar.badgeCentre()
+            val middle = bitmap.getPixel(cx.toInt(), cy.toInt())
+            if (bucket == TaskStatusBucket.IN_PROGRESS) {
+                assertEquals("$bucket has no ground", 0, android.graphics.Color.alpha(middle))
+                continue
+            }
+            assertEquals("$bucket at its edge", context.getColor(badge.tone.color), bitmap.getPixel(cx.toInt(), cy.toInt() + context.dp(7)))
+            val page = context.getColor(surf.comma.android.R.color.token_bg_primary)
+            val reach = context.dp(4)
+            var signPixels = 0
+            for (x in (cx.toInt() - reach)..(cx.toInt() + reach)) {
+                for (y in (cy.toInt() - reach)..(cy.toInt() + reach)) {
+                    if (bitmap.getPixel(x, y) == page) signPixels++
+                }
+            }
+            assertTrue("$bucket has its sign in the page's colour", signPixels > 0)
         }
     }
 

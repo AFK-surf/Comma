@@ -13,13 +13,17 @@ import { GuestSignUpBanner } from "./GuestSignUpBanner";
 import { ShellIconButton } from "./ShellIconButton";
 import { ChatSidebarToggle } from "./chat-sidebar/ChatSidebar";
 import { useCommandPalette } from "./search/CommandPaletteContext";
+import { useHomeSpacesEnabled } from "./homeSpacesFlag";
+import { useShownSidebar } from "./shell/shownSidebar";
+import { SpaceChrome } from "./shell/SpaceChrome";
 import { useAppShortcutBinding } from "./shortcuts/commaAppShortcuts";
 import { useSettingsPageHistory } from "./settingsOverlay";
 
 /**
  * The row across the top of the window frame: the native traffic lights'
- * slot and history on the left; the Chat Sidebar toggle on the right; the
- * search hint between them. The two flanks are equal
+ * slot and history on the left, the page sidebar's button before it in the
+ * Home Spaces shell; the Chat Sidebar toggle on the right; the search hint
+ * between them. None moves when a sidebar folds. The two flanks are equal
  * grid columns (styles.css) so the hint sits on the window's centre line. The
  * row itself is the window's drag surface; every control in it opts out.
  */
@@ -32,19 +36,30 @@ export function WindowBar() {
   const bridge = getNativeBridge();
   const hasWindowButtons = bridge.platform === "electron" && bridge.os === "windows";
   const guest = useIsGuestSession();
+  const homeSpaces = useHomeSpacesEnabled();
+  const Row = homeSpaces ? SpaceChrome : "div";
 
   return (
-    <div
+    <Row
       className={cx(
-        "comma-window-bar comma-window-titlebar-region grid shrink-0 items-center gap-lg pb-xs pr-lg pt-sm",
-        hasTrafficLights ? "pl-sm" : "pl-lg"
+        "comma-window-bar comma-window-titlebar-region grid shrink-0 items-center gap-lg pb-xs pt-sm",
+        homeSpaces
+          ? // As far in at its start as the shell's gutter keeps its end: its middle is the window's.
+            "pl-(--comma-window-gutter)"
+          : cx("pr-lg", hasTrafficLights ? "pl-sm" : "pl-lg")
       )}
       data-guest={guest ? "true" : undefined}
       data-testid="comma-window-bar"
     >
       {/* The flank keeps the lights' 32px row height on every platform, so the
-          bar stays 42px tall with or without them. */}
-      <div className="comma-window-bar-leading flex h-8 shrink-0 items-center gap-lg">
+          bar stays 42px tall with or without them. On the chrome, without
+          them its first button stands over the icon rail's middle. */}
+      <div
+        className={cx(
+          "comma-window-bar-leading flex h-8 shrink-0 items-center",
+          homeSpaces ? cx("gap-md", hasTrafficLights ? "pl-xxs" : "pl-sm") : "gap-lg"
+        )}
+      >
         {hasTrafficLights ? (
           // macOS paints the traffic lights into this slot (window-options.ts
           // centres them on the row).
@@ -54,6 +69,7 @@ export function WindowBar() {
             data-testid="comma-native-window-controls"
           />
         ) : null}
+        {homeSpaces ? <PageSidebarToggle /> : null}
         <div className="comma-window-history flex shrink-0 items-center gap-xs">
           <ShellIconButton
             className="comma-icon-press"
@@ -78,13 +94,18 @@ export function WindowBar() {
         </div>
       </div>
       {guest ? <GuestSignUpBanner /> : <WindowBarSearch />}
-      <div className="comma-window-bar-trailing flex shrink-0 items-center justify-end gap-xs">
+      <div
+        className={cx(
+          "comma-window-bar-trailing flex shrink-0 items-center justify-end gap-xs",
+          homeSpaces && "pr-lg"
+        )}
+      >
         {guest ? null : <ChatSidebarToggle />}
         {/* Windows draws no window buttons of its own (window-options.ts): the
             bar draws them after a divider. */}
         {hasWindowButtons ? <WindowButtons /> : null}
       </div>
-    </div>
+    </Row>
   );
 }
 
@@ -171,10 +192,35 @@ export function WindowButtons() {
   );
 }
 
+/** Folds and brings back the page's sidebar; only a page that has one shows it. */
+function PageSidebarToggle() {
+  const messages = useCommaMessages();
+  const sidebar = useShownSidebar();
+  const shortcut = useAppShortcutBinding("toggle-page-sidebar");
+  if (!sidebar) return null;
+  return (
+    <ShellIconButton
+      controls={sidebar.controls}
+      disabled={sidebar.crowded}
+      expanded={sidebar.shown}
+      icon="layout-left"
+      label={
+        sidebar.shown
+          ? messages.home_collapse_panel({ panel: sidebar.label })
+          : messages.home_expand_panel({ panel: sidebar.label })
+      }
+      onClick={sidebar.toggle}
+      {...(shortcut ? { shortcut: appKeybindingKeycaps(shortcut) } : {})}
+      testId="comma-page-sidebar-toggle"
+    />
+  );
+}
+
 // The hint is the pointer path to the command palette; the palette's own
 // chord (the go-search binding it names) is the keyboard one.
 function WindowBarSearch() {
   const messages = useCommaMessages();
+  const homeSpaces = useHomeSpacesEnabled();
   const { open: openCommandPalette } = useCommandPalette();
   const searchShortcut = useAppShortcutBinding("go-search");
   const hint = searchShortcut
@@ -184,7 +230,12 @@ function WindowBarSearch() {
   return (
     <div className="comma-window-bar-search-slot flex min-w-0 items-center justify-center px-md">
       <AriaButton
-        className="comma-window-bar-search flex w-full min-w-0 max-w-[var(--comma-window-bar-search-max-width)] items-center justify-center rounded-full border-[0.5px] border-primary bg-main-panel-bg px-xs py-xs text-xs font-normal text-placeholder shadow-xs outline-none transition-colors duration-[50ms] hover:text-quaternary focus-visible:shadow-focus-gray"
+        className={cx(
+          "comma-window-bar-search flex w-full min-w-0 max-w-[var(--comma-window-bar-search-max-width)] items-center justify-center rounded-full border-[0.5px] border-primary bg-main-panel-bg px-xs py-xs text-xs font-normal shadow-xs outline-none transition-colors duration-[50ms] focus-visible:shadow-focus-gray",
+          homeSpaces
+            ? "text-tertiary hover:text-secondary"
+            : "text-placeholder hover:text-quaternary"
+        )}
         data-testid="comma-window-bar-search"
         onPress={openCommandPalette}
       >

@@ -162,7 +162,20 @@ export function useImagePreviews({
               !attachment.uploadingId &&
               openInWhiteboard &&
               sourceContext &&
-              attachment.attachmentIndex !== undefined
+              attachment.attachmentIndex !== undefined &&
+              (!openInWhiteboard.canOpenMedia ||
+                openInWhiteboard.canOpenMedia({
+                  kind: "image",
+                  groupId: sourceContext.groupId,
+                  conversationId: sourceContext.conversationId,
+                  messageId,
+                  attachmentIndex: attachment.attachmentIndex,
+                  fileName: attachmentLabel(attachment, messagesApi),
+                  ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
+                  ...(attachment.blobRef?.uuid
+                    ? { blobUuid: attachment.blobRef.uuid }
+                    : {}),
+                }))
                 ? {
                     onOpenWhiteboard: () =>
                       openInWhiteboard({
@@ -177,6 +190,9 @@ export function useImagePreviews({
                           : {}),
                         ...(attachment.size !== undefined
                           ? { size: attachment.size }
+                          : {}),
+                        ...(attachment.blobRef?.uuid
+                          ? { blobUuid: attachment.blobRef.uuid }
                           : {}),
                         resolve: read,
                       }),
@@ -204,6 +220,10 @@ export function useImagePreviews({
                     onContextMenu: (event) =>
                       openImageMenu(event, {
                         fileName: attachmentLabel(attachment, messagesApi),
+                        kind: "image",
+                        ...(attachment.blobRef?.uuid
+                          ? { blobUuid: attachment.blobRef.uuid }
+                          : {}),
                         // An agent's attachment is added to context by reference to its message.
                         ...(sourceContext && attachment.attachmentIndex !== undefined
                           ? {
@@ -215,6 +235,9 @@ export function useImagePreviews({
                                 fileName: attachmentLabel(attachment, messagesApi),
                                 ...(attachment.size !== undefined
                                   ? { size: attachment.size }
+                                  : {}),
+                                ...(attachment.blobRef?.uuid
+                                  ? { blobUuid: attachment.blobRef.uuid }
                                   : {}),
                               },
                               ...(fromAgent ? { fromAgent: true } : {}),

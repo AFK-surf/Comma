@@ -15,13 +15,18 @@ import { act } from "react";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { render, screen, waitFor, within } from "@comma/test-utils/render";
 import { sequenceKeybinding } from "@comma/ui/components/settings-shortcut";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { WindowBar } from "../components/WindowBar";
 import { ChatSidebarProvider } from "../components/chat-sidebar/ChatSidebarContext";
 import {
   CommaWebClientSettingsProvider,
   commaClientSettingsStorageKey,
 } from "../components/commaClientSettings";
+import { HomeSpacesScope } from "../components/homeSpacesFlag";
+import {
+  publishShownSidebar,
+  retractShownSidebar,
+} from "../components/shell/shownSidebar";
 import { CommaAppShortcutsProvider } from "../components/shortcuts/commaAppShortcuts";
 
 const mocks = vi.hoisted(() => ({
@@ -100,6 +105,35 @@ describe("WindowBar", () => {
     );
   });
 
+  it("folds and brings back the page's sidebar in Home Spaces, on a page that has one", async () => {
+    renderWindowBar({ homeSpaces: true });
+    await screen.findByRole("button", { name: "Back" });
+    expect(screen.queryByRole("button", { name: /panel$/ })).toBeNull();
+
+    const toggle = vi.fn();
+    const sidebar = {
+      controls: "people-list",
+      crowded: false,
+      label: "People",
+      toggle,
+    };
+    onTestFinished(() => act(() => retractShownSidebar("people-list")));
+    act(() => publishShownSidebar({ ...sidebar, shown: true }));
+    const collapse = screen.getByRole("button", { name: "Collapse People panel" });
+    expect(collapse).toHaveAttribute("aria-expanded", "true");
+    expect(collapse).toHaveAttribute("aria-controls", "people-list");
+    await userEvent.click(collapse);
+    expect(toggle).toHaveBeenCalledTimes(1);
+
+    act(() => publishShownSidebar({ ...sidebar, shown: false }));
+    const expand = screen.getByRole("button", { name: "Expand People panel" });
+    expect(expand).toHaveAttribute("aria-expanded", "false");
+
+    // The canvas has the whole width: there is nothing to bring the sidebar back into.
+    act(() => publishShownSidebar({ ...sidebar, crowded: true, shown: false }));
+    expect(screen.getByRole("button", { name: "Expand People panel" })).toBeDisabled();
+  });
+
   it("opens and closes the Chat Sidebar from the window bar", async () => {
     renderWindowBar();
 
@@ -154,7 +188,7 @@ function seedAppShortcutOverrides(appShortcutOverrides: Record<string, unknown>)
   );
 }
 
-function renderWindowBar() {
+function renderWindowBar({ homeSpaces = false } = {}) {
   const rootRoute = createRootRoute({
     component: () => (
       <>
@@ -187,7 +221,9 @@ function renderWindowBar() {
     <CommaWebClientSettingsProvider>
       <CommaAppShortcutsProvider>
         <ChatSidebarProvider>
-          <RouterProvider router={router} />
+          <HomeSpacesScope enabled={homeSpaces}>
+            <RouterProvider router={router} />
+          </HomeSpacesScope>
         </ChatSidebarProvider>
       </CommaAppShortcutsProvider>
     </CommaWebClientSettingsProvider>

@@ -1,0 +1,18 @@
+# Liquid Glass kit for surfaces standing on the system's backdrop: the only package outside `comma_mobile` that
+# depends on Invar's `lg`, so `comma_ui`, `comma_web`, `comma_android`, and shipped `comma_app` builds stay free of
+# `lg` (`comma_app` only pulls `comma_liquid` in `[dev-dependencies]` for its own tests).
+# Pure package: `pionc test packages/comma_liquid` runs on Linux without a GPU.
+[package]
+name = "comma_liquid"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_ui = { workspace = true }
+lg = { workspace = true }
+paint = { workspace = true }
+view = { workspace = true }
+
+[dev-dependencies]
+signals = { workspace = true }
+ui = { workspace = true }

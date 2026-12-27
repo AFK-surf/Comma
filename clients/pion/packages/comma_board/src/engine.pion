@@ -160,6 +160,7 @@ pub struct BoardEngine {
   pub mut dirty : Bool
   pub mut selected : Array[String]
   pub mut hovered_id : Option[String]
+  pub mut hovered_handle : Option[CornerHandle]
   pub mut alt_down : Bool
   pub mut shift_down : Bool
   pub mut cmd_down : Bool
@@ -196,6 +197,7 @@ pub fn BoardEngine::new(doc : BoardDoc, revision~ : String = "") -> BoardEngine 
     dirty: false,
     selected: [],
     hovered_id: None,
+    hovered_handle: None,
     alt_down: false,
     shift_down: false,
     cmd_down: false,
@@ -865,6 +867,63 @@ pub fn BoardEngine::find_node(self : BoardEngine, id : String) -> Option[BoardNo
 }
 
 ///|
+pub fn BoardEngine::find_live_node_by_media(
+  self : BoardEngine,
+  source_message_id : String,
+  source_attachment_index : Int,
+  source_blob_uuid : String,
+  file_path : String,
+) -> Option[BoardNode] {
+  find_live_node_by_media(self.doc, source_message_id, source_attachment_index, source_blob_uuid, file_path)
+}
+
+///|
+/// Smoothly frames the combined bounding box of `ids` inside `(vw, vh)` with padding.
+pub fn BoardEngine::focus_nodes(
+  self : BoardEngine,
+  ids : Array[String],
+  vw : Double,
+  vh : Double,
+  now_ms : Double,
+  pad~ : Double = 96.0,
+) -> Bool {
+  if ids.length() == 0 || vw <= 1.0 || vh <= 1.0 {
+    return false
+  }
+  let mut min_x = 1.0e18
+  let mut min_y = 1.0e18
+  let mut max_x = -1.0e18
+  let mut max_y = -1.0e18
+  let mut found = false
+  for id in ids {
+    match self.find_node(id) {
+      Some(n) => {
+        if n.x < min_x { min_x = n.x }
+        if n.y < min_y { min_y = n.y }
+        if n.x + n.w > max_x { max_x = n.x + n.w }
+        if n.y + n.h > max_y { max_y = n.y + n.h }
+        found = true
+      }
+      None => ()
+    }
+  }
+  if !found {
+    return false
+  }
+  let bw = max_d(max_x - min_x, 1.0)
+  let bh = max_d(max_y - min_y, 1.0)
+  let avail_w = max_d(vw - pad * 2.0, 64.0)
+  let avail_h = max_d(vh - pad * 2.0, 64.0)
+  let zoom = clamp_d(min_d(avail_w / bw, avail_h / bh), board_min_zoom, 1.0)
+  let cx = (min_x + max_x) * 0.5
+  let cy = (min_y + max_y) * 0.5
+  let to_x = vw * 0.5 - cx * zoom
+  let to_y = vh * 0.5 - cy * zoom
+  self.animate_camera(to_x, to_y, zoom, now_ms)
+  true
+}
+
+///|
 /// Effective world rect of node `n` including transient drag/resize preview (zero doc mutation on 240Hz frame).
 pub fn BoardEngine::effective_rect(self : BoardEngine, n : BoardNode) -> WorldRect {
   match self.mode {
@@ -1254,6 +1313,53 @@ pub fn BoardEngine::set_hover(self : BoardEngine, wx : Double, wy : Double) -> U
   self.refresh_hover_distances()
 }
 
+///|
+/// Hit-tests the active resize or crop corner handle at world point `(wx, wy)` without mutating state.
+pub fn BoardEngine::hit_active_handle(self : BoardEngine, wx : Double, wy : Double) -> Option[CornerHandle] {
+  match self.mode {
+    TransientMode::Crop(cid, working, drag) =>
+      match drag {
+        Some((h, _, _, _)) => Some(h)
+        None =>
+          match self.find_node(cid) {
+            Some(cn) => {
+              let r = WorldRect::{
+                x: cn.x + working.u0 * cn.w,
+                y: cn.y + working.v0 * cn.h,
+                w: (working.u1 - working.u0) * cn.w,
+                h: (working.v1 - working.v0) * cn.h,
+              }
+              hit_corner_handle(r, wx, wy, self.doc.camera.zoom)
+            }
+            None => None
+          }
+      }
+    TransientMode::Resize(_, h, _, _, _) => Some(h)
+    TransientMode::Idle =>
+      if self.selected.length() == 1 {
+        match self.find_node(self.selected[0]) {
+          Some(sn) if !sn.locked => hit_corner_handle(self.effective_rect(sn), wx, wy, self.doc.camera.zoom)
+          _ => None
+        }
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Updates `self.hovered_handle` from world point `(wx, wy)`. Returns `true` only when the hovered handle changed.
+pub fn BoardEngine::update_hovered_handle(self : BoardEngine, wx : Double, wy : Double) -> Bool {
+  let next = self.hit_active_handle(wx, wy)
+  if self.hovered_handle != next {
+    self.hovered_handle = next
+    true
+  } else {
+    false
+  }
+}
+
 fn BoardEngine::refresh_hover_distances(self : BoardEngine) -> Unit {
   if !self.alt_down || self.selected.length() == 0 {
     self.hover_distances = []
@@ -1282,7 +1388,12 @@ pub fn BoardEngine::pointer_down(self : BoardEngine, sx : Double, sy : Double, s
     TransientMode::Crop(cid, working, _) => {
       match self.find_node(cid) {
         Some(cn) => {
-          let r = WorldRect::{ x: cn.x, y: cn.y, w: cn.w, h: cn.h }
+          let r = WorldRect::{
+            x: cn.x + working.u0 * cn.w,
+            y: cn.y + working.v0 * cn.h,
+            w: (working.u1 - working.u0) * cn.w,
+            h: (working.v1 - working.v0) * cn.h,
+          }
           match hit_corner_handle(r, wx, wy, self.doc.camera.zoom) {
             Some(h) => {
               self.mode = TransientMode::Crop(cid, working, Some((h, wx, wy, working)))
@@ -1540,6 +1651,177 @@ pub fn BoardEngine::add_node(self : BoardEngine, node : BoardNode, select~ : Boo
   next_nodes.push(node)
   let next_sel = if select { [node.id] } else { self.selected.copy() }
   self.commit_change(next_nodes, next_sel, now_ms)
+  true
+}
+
+///|
+/// Atomically inserts a batch of nodes in a single undo entry and single grid rebuild.
+/// Returns the IDs of nodes actually inserted (respecting `board_max_nodes`).
+pub fn BoardEngine::add_nodes_batch(
+  self : BoardEngine,
+  nodes : Array[BoardNode],
+  select~ : Bool = true,
+  now_ms : Int64,
+) -> Array[String] {
+  if nodes.length() == 0 {
+    return []
+  }
+  let next_nodes = self.doc.nodes.copy()
+  let added_ids : Array[String] = []
+  for node in nodes {
+    if next_nodes.length() >= board_max_nodes {
+      break
+    }
+    next_nodes.push(node)
+    added_ids.push(node.id)
+  }
+  if added_ids.length() == 0 {
+    return []
+  }
+  let next_sel = if select { added_ids.copy() } else { self.selected.copy() }
+  self.commit_change(next_nodes, next_sel, now_ms)
+  added_ids
+}
+
+///|
+/// Figma-style layer ordering modes for canvas nodes.
+#derive(Eq)
+pub enum LayerOrderMode {
+  Front
+  Forward
+  Backward
+  Back
+}
+
+fn compute_reordered_ids(
+  nodes : Array[BoardNode],
+  ids : Array[String],
+  mode : LayerOrderMode,
+) -> (Array[String], Bool) {
+  let n = nodes.length()
+  if n <= 1 || ids.length() == 0 {
+    return ([], false)
+  }
+  let sel : Map[String, Bool] = Map::new()
+  for id in ids {
+    sel.set(id, true)
+  }
+  let sorted = nodes.copy()
+  // Stable insertion sort by (z_index, id) ascending (index 0 = backmost, index n-1 = frontmost).
+  for i in 1..<n {
+    let cur = sorted[i]
+    let mut j = i - 1
+    while j >= 0 && (sorted[j].z_index > cur.z_index || (sorted[j].z_index == cur.z_index && sorted[j].id > cur.id)) {
+      sorted[j + 1] = sorted[j]
+      j -= 1
+    }
+    sorted[j + 1] = cur
+  }
+  let mut sel_count = 0
+  for node in sorted {
+    if sel.contains(node.id) {
+      sel_count += 1
+    }
+  }
+  if sel_count == 0 || sel_count == n {
+    return ([], false)
+  }
+  let target : Array[String] = []
+  match mode {
+    LayerOrderMode::Front => {
+      for node in sorted {
+        if !sel.contains(node.id) { target.push(node.id) }
+      }
+      for node in sorted {
+        if sel.contains(node.id) { target.push(node.id) }
+      }
+    }
+    LayerOrderMode::Back => {
+      for node in sorted {
+        if sel.contains(node.id) { target.push(node.id) }
+      }
+      for node in sorted {
+        if !sel.contains(node.id) { target.push(node.id) }
+      }
+    }
+    LayerOrderMode::Forward => {
+      for node in sorted { target.push(node.id) }
+      let mut i = n - 2
+      while i >= 0 {
+        if sel.contains(target[i]) && !sel.contains(target[i + 1]) {
+          let tmp = target[i]
+          target[i] = target[i + 1]
+          target[i + 1] = tmp
+        }
+        i -= 1
+      }
+    }
+    LayerOrderMode::Backward => {
+      for node in sorted { target.push(node.id) }
+      for i in 1..<n {
+        if sel.contains(target[i]) && !sel.contains(target[i - 1]) {
+          let tmp = target[i]
+          target[i] = target[i - 1]
+          target[i - 1] = tmp
+        }
+      }
+    }
+  }
+  let mut changed = false
+  for i in 0..<n {
+    if target[i] != sorted[i].id {
+      changed = true
+      break
+    }
+  }
+  (target, changed)
+}
+
+///|
+/// Returns true iff `reorder_nodes(ids, mode, ...)` would actually change the stacking order.
+pub fn BoardEngine::can_reorder_nodes(
+  self : BoardEngine,
+  ids : Array[String],
+  mode : LayerOrderMode,
+) -> Bool {
+  let (_, changed) = compute_reordered_ids(self.doc.nodes, ids, mode)
+  changed
+}
+
+///|
+/// Figma-style layer reordering (`Front` / `Forward` / `Backward` / `Back`).
+/// - Preserves relative order of multi-selected nodes; clamps `Forward` / `Backward` at boundaries.
+/// - Returns `false` with zero dirty flag and zero undo entry when order does not change.
+/// - Only updates `z_index` (and advances `field_hlcs.z_index` via field-level Delta Undo) on nodes whose `z_index` changes.
+pub fn BoardEngine::reorder_nodes(
+  self : BoardEngine,
+  ids : Array[String],
+  mode : LayerOrderMode,
+  now_ms : Int64,
+) -> Bool {
+  let (target_ids, changed) = compute_reordered_ids(self.doc.nodes, ids, mode)
+  if !changed {
+    return false
+  }
+  let new_z : Map[String, Int] = Map::new()
+  for i, id in target_ids {
+    new_z.set(id, i + 1)
+  }
+  let next_nodes : Array[BoardNode] = []
+  let mut any_z_changed = false
+  for n in self.doc.nodes {
+    let z = match new_z.get(n.id) { Some(v) => v; None => n.z_index }
+    if z != n.z_index {
+      any_z_changed = true
+      next_nodes.push(BoardNode::{ ..n, z_index: z, updated_at_ms: now_ms })
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if !any_z_changed {
+    return false
+  }
+  self.commit_change(next_nodes, self.selected.copy(), now_ms)
   true
 }
 
@@ -2064,7 +2346,7 @@ pub fn BoardEngine::split_video_node(
 }
 
 ///|
-/// Inserts an instant minimal Skeleton placeholder at `(x, y)` for a dropped or pasted image/video.
+/// Inserts an instant client-local placeholder at `(x, y)` for a dropped or pasted image/video.
 pub fn BoardEngine::add_dropped_placeholder(
   self : BoardEngine,
   title : String,
@@ -2074,9 +2356,11 @@ pub fn BoardEngine::add_dropped_placeholder(
   w : Double,
   h : Double,
   now_ms : Int64,
+  natural_w~ : Int = 1,
+  natural_h~ : Int = 1,
 ) -> (String, String) {
   let id = self.next_node_id(now_ms)
-  let task_id = "drop_" + id
+  let task_id = "wb-drop-" + id
   let mut max_z = 0
   for n in self.doc.nodes {
     if n.z_index > max_z { max_z = n.z_index }
@@ -2089,8 +2373,8 @@ pub fn BoardEngine::add_dropped_placeholder(
     y,
     w: max_d(w, 64.0),
     h: max_d(h, 64.0),
-    natural_w: 1,
-    natural_h: 1,
+    natural_w: if natural_w > 0 { natural_w } else { 1 },
+    natural_h: if natural_h > 0 { natural_h } else { 1 },
     z_index: max_z + 1,
     locked: false,
     asset: BoardAsset::{ ..BoardAsset::empty(), mime_type: if kind == "video" { "video/mp4" } else { "image/png" } },
@@ -2112,7 +2396,8 @@ pub fn BoardEngine::add_dropped_placeholder(
 }
 
 ///|
-/// Resolves a drop/paste Skeleton placeholder into its real image or video node and starts the prism reveal.
+/// Resolves a drop/paste placeholder into its real image or video node.
+/// Local drop uploads set `reveal=false` (default) so they swap seamlessly without an AI prism refraction wave.
 pub fn BoardEngine::resolve_dropped_placeholder(
   self : BoardEngine,
   node_id : String,
@@ -2123,6 +2408,7 @@ pub fn BoardEngine::resolve_dropped_placeholder(
   video : Option[BoardVideoMeta],
   error : Option[String],
   now_ms : Int64,
+  reveal~ : Bool = false,
 ) -> Bool {
   let next_nodes : Array[BoardNode] = []
   let mut matched = false
@@ -2163,7 +2449,7 @@ pub fn BoardEngine::resolve_dropped_placeholder(
           next_nodes.push(BoardNode::{
             ..n,
             pending_task: Some(PendingTask::{
-              task_id: match n.pending_task { Some(pt) => pt.task_id; None => "drop_" + n.id },
+              task_id: match n.pending_task { Some(pt) => pt.task_id; None => "wb-drop-" + n.id },
               action: "drop_upload",
               status: "failed",
               prompt: None,
@@ -2181,7 +2467,7 @@ pub fn BoardEngine::resolve_dropped_placeholder(
     self.doc = BoardDoc::{ ..self.doc, nodes: stamped_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
     self.dirty = true
     self.rebuild_grid()
-    if revealed {
+    if revealed && reveal {
       self.start_reveal_anim(node_id, now_ms.to_double())
     }
   }

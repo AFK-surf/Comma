@@ -155,6 +155,8 @@ data class TaskSummary(
     val latestCollabMessage: CollabLatestMessage? = null,
     /** What the Task's Worker said last, when known. */
     val latestAgentText: String? = null,
+    /** The Comma App linked to this build Task, when active and visible to the member. */
+    val miniApp: TaskMiniApp? = null,
 ) {
     val isArchived: Boolean get() = bucket == TaskStatusBucket.ARCHIVED || archivedAt > 0
 
@@ -174,6 +176,9 @@ data class TaskSummary(
 
 /** A member's newest message in a Collaborative Task: who wrote it, when known, and its words. */
 data class CollabLatestMessage(val userId: String? = null, val userName: String? = null, val text: String)
+
+/** The Comma App a build Task creates or updates, projected onto its summary. */
+data class TaskMiniApp(val appId: String, val name: String, val latestVersion: Int)
 
 /** Everything the full task list needs from one read. */
 data class TaskSnapshot(

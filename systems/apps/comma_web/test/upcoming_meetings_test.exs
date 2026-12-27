@@ -3,10 +3,11 @@ defmodule CommaWeb.UpcomingMeetingsTest do
   import Plug.Test
   import Plug.Conn
 
-  alias Comma.{Accounts, MemberSourceItems, Repo}
-  alias Comma.Data.{RecommendationProfile, Workspace, WorkspaceMembership}
+  alias Comma.{Accounts, MemberSourceItems, RecommendationMemberSelection, Repo}
+  alias Comma.Data.{MemberSourceItem, RecommendationProfile, Workspace, WorkspaceMembership}
 
   alias CommaWeb.{
+    MemberSourceIngest,
     RecommendationGoogleMemberSource,
     RecommendationOutlookMemberSource,
     UpcomingMeetings
@@ -181,6 +182,100 @@ defmodule CommaWeb.UpcomingMeetingsTest do
       assert second["meeting_platform"] == "google_meet"
       assert second["meet_code"] == "abc-defg-hij"
       assert second["bot_eligible"] == true
+    end
+
+    test "projects bounded attendees (max 4) from Google, Outlook, and legacy attendeesSummary while excluding self" do
+      events = [
+        %{
+          "toolkit" => "googlecalendar",
+          "id" => "gcal-attendees",
+          "summary" => "Google Sync",
+          "start" => %{"dateTime" => "2026-12-08T10:00:00Z"},
+          "end" => %{"dateTime" => "2026-12-08T10:30:00Z"},
+          "attendeeCount" => 6,
+          "attendees" => [
+            %{"displayName" => "Me", "email" => "me@example.com", "self" => true},
+            %{"displayName" => "Room A", "email" => "room@example.com", "resource" => true},
+            %{
+              "displayName" => "Declined",
+              "email" => "no@example.com",
+              "responseStatus" => "declined"
+            },
+            %{"displayName" => "Alice\nChen", "email" => "alice@example.com"},
+            %{"displayName" => "Bob", "email" => "bob@example.com"},
+            %{"email" => "carol@example.com"},
+            %{"displayName" => "Dave", "email" => "dave@example.com"},
+            %{"displayName" => "Eve", "email" => "eve@example.com"}
+          ]
+        },
+        %{
+          "toolkit" => "outlook",
+          "id" => "outlook-attendees",
+          "subject" => "Outlook Sync",
+          "start" => %{"dateTime" => "2026-12-08T10:30:00Z"},
+          "end" => %{"dateTime" => "2026-12-08T11:00:00Z"},
+          "attendeeCount" => 2,
+          "attendees" => [
+            %{"emailAddress" => %{"name" => "Me", "address" => "ME@example.com"}},
+            %{"emailAddress" => %{"name" => "Grace", "address" => "grace@example.com"}},
+            %{
+              "emailAddress" => %{"name" => "Skipped", "address" => "skip@example.com"},
+              "status" => %{"response" => "declined"}
+            }
+          ]
+        },
+        %{
+          "toolkit" => "googlecalendar",
+          "id" => "legacy-summary",
+          "summary" => "Legacy Summary",
+          "start" => %{"dateTime" => "2026-12-08T11:00:00Z"},
+          "end" => %{"dateTime" => "2026-12-08T11:30:00Z"},
+          "attendeeCount" => 3,
+          "attendeesSummary" => "Me <me@example.com>, Lin <lin@example.com>, solo@example.com"
+        },
+        %{
+          "toolkit" => "googlecalendar",
+          "id" => "no-attendees",
+          "summary" => "Solo Link",
+          "start" => %{"dateTime" => "2026-12-08T11:30:00Z"},
+          "end" => %{"dateTime" => "2026-12-08T12:00:00Z"},
+          "attendeeCount" => 0,
+          "meetingUrl" => "https://meet.google.com/abc-defg-hij"
+        }
+      ]
+
+      meetings =
+        UpcomingMeetings.project_meetings(events, @now_ms, 24 * 60 * 60_000, 20,
+          self_email: "me@example.com"
+        )
+
+      by_id = Map.new(meetings, &{&1["id"], &1})
+
+      # Google: self/resource/declined excluded, control chars sanitized, capped at 4, attendee_count preserved
+      assert by_id["gcal-attendees"]["attendee_count"] == 6
+
+      assert by_id["gcal-attendees"]["attendees"] == [
+               %{"name" => "Alice Chen", "email" => "alice@example.com"},
+               %{"name" => "Bob", "email" => "bob@example.com"},
+               %{"email" => "carol@example.com"},
+               %{"name" => "Dave", "email" => "dave@example.com"}
+             ]
+
+      # Outlook: self email excluded case-insensitively, declined excluded
+      assert by_id["outlook-attendees"]["attendee_count"] == 2
+
+      assert by_id["outlook-attendees"]["attendees"] == [
+               %{"name" => "Grace", "email" => "grace@example.com"}
+             ]
+
+      # Legacy attendeesSummary fallback
+      assert by_id["legacy-summary"]["attendees"] == [
+               %{"name" => "Lin", "email" => "lin@example.com"},
+               %{"email" => "solo@example.com"}
+             ]
+
+      # Empty attendees returns []
+      assert by_id["no-attendees"]["attendees"] == []
     end
   end
 
@@ -372,6 +467,311 @@ defmodule CommaWeb.UpcomingMeetingsTest do
       assert meeting["meet_code"] == "abc-defg-hij"
       assert meeting["organizer_self"] == true
       assert meeting["bot_eligible"] == true
+    end
+  end
+
+  describe "stored-path attendees ingestion (provider -> source -> ingest -> bounded -> projection)" do
+    defp google_stored_path(attendees, extra \\ %{}) do
+      ev =
+        Map.merge(
+          %{
+            "id" => "e1",
+            "status" => "confirmed",
+            "summary" => "Sync",
+            "htmlLink" => "https://calendar.google.com/event?eid=1",
+            "hangoutLink" => "https://meet.google.com/abc-defg-hij",
+            "start" => %{"dateTime" => "2026-12-08T10:00:00Z"},
+            "end" => %{"dateTime" => "2026-12-08T10:30:00Z"},
+            "organizer" => %{"self" => true, "email" => "lin@example.com"},
+            "attendees" => [
+              %{"email" => "lin@example.com", "self" => true, "responseStatus" => "accepted"}
+              | attendees
+            ]
+          },
+          extra
+        )
+
+      request_fn = fn "GET", url, _ ->
+        cond do
+          String.ends_with?(url, "/calendars/primary") -> {:ok, %{"id" => "lin@example.com"}}
+          String.contains?(url, "/events?") -> {:ok, %{"items" => [ev]}}
+        end
+      end
+
+      {:ok, data, _} =
+        RecommendationGoogleMemberSource.read("googlecalendar", request_fn, @now, [])
+
+      run_stored_path("googlecalendar", data)
+    end
+
+    defp outlook_stored_path(attendees, join) do
+      request_fn = fn "GET", url, _ ->
+        cond do
+          String.contains?(url, "?$select=id,mail,userPrincipalName") ->
+            {:ok, %{"id" => "o", "mail" => "lin@example.com"}}
+
+          String.contains?(url, "/calendarView?") ->
+            {:ok,
+             %{
+               "value" => [
+                 %{
+                   "id" => "o1",
+                   "subject" => "Sync",
+                   "webLink" => "https://outlook.office.com/calendar/item/1",
+                   "start" => %{"dateTime" => "2026-12-08T10:05:00", "timeZone" => "UTC"},
+                   "end" => %{"dateTime" => "2026-12-08T10:35:00", "timeZone" => "UTC"},
+                   "isCancelled" => false,
+                   "organizer" => %{"emailAddress" => %{"address" => "lin@example.com"}},
+                   "attendees" => attendees,
+                   "onlineMeeting" => %{"joinUrl" => join}
+                 }
+               ]
+             }}
+
+          true ->
+            {:ok, %{"value" => []}}
+        end
+      end
+
+      {:ok, data, _} = RecommendationOutlookMemberSource.read(request_fn, @now)
+      run_stored_path("outlook", data)
+    end
+
+    defp run_stored_path(toolkit, data) do
+      [src] = data["items"]
+
+      [item] =
+        MemberSourceIngest.items([
+          %{"sourceId" => "s", "toolkit" => toolkit, "appName" => "Cal", "data" => data}
+        ])["s"]
+
+      stored = MemberSourceItems.bounded(item)
+
+      [meeting] =
+        UpcomingMeetings.project_meetings(
+          [struct(MemberSourceItem, stored)],
+          @now_ms,
+          86_400_000,
+          20,
+          self_email: "lin@example.com"
+        )
+
+      {src, item, stored, meeting}
+    end
+
+    defp ol_attendee(name, email, type \\ "required") do
+      %{"type" => type, "emailAddress" => %{"name" => name, "address" => email}}
+    end
+
+    test "structured attendees reach the stored row" do
+      {src, _, stored, _} =
+        google_stored_path([%{"email" => "alex@example.com", "displayName" => "Alex"}])
+
+      assert src["attendees"] == [%{"name" => "Alex", "email" => "alex@example.com"}]
+      assert stored.facts["attendees"] == src["attendees"]
+    end
+
+    test "'Last, First' names stay one person (outlook)" do
+      {src, _, _, meeting} =
+        outlook_stored_path(
+          [
+            ol_attendee("Chen, Alex", "alex@example.com"),
+            ol_attendee("Wu, Sam", "sam@example.com")
+          ],
+          "https://teams.microsoft.com/l/meetup-join/19%3ameeting"
+        )
+
+      assert meeting["attendee_count"] == 2
+      assert meeting["attendees"] == src["attendees"]
+    end
+
+    test "four ordinary long addresses come out whole" do
+      attendees =
+        for {name, i} <-
+              Enum.with_index([
+                "Alexandria Montgomery",
+                "Christopher Wellington",
+                "Maximiliano Fernandez",
+                "Persephone Blackwood"
+              ]) do
+          %{
+            "displayName" => name,
+            "email" =>
+              String.downcase(String.replace(name, " ", ".")) <> "@engineering#{i}.example.com"
+          }
+        end
+
+      {src, _, _, meeting} = google_stored_path(attendees)
+      assert meeting["attendees"] == src["attendees"]
+    end
+
+    test "a long Teams link keeps attendees and link" do
+      join =
+        "https://teams.microsoft.com/l/meetup-join/19%3ameeting_" <>
+          String.duplicate("Ab1", 30) <>
+          "%40thread.v2/0?context=%7b%22Tid%22%3a%22" <>
+          String.duplicate("0a", 18) <>
+          "%22%2c%22Oid%22%3a%22" <> String.duplicate("1b", 18) <> "%22%7d"
+
+      {src, _, _, meeting} =
+        outlook_stored_path(
+          for(
+            i <- 1..4,
+            do: ol_attendee("Person Number #{i}", "person.number#{i}@engineering.example.com")
+          ),
+          join
+        )
+
+      assert meeting["meeting_url"] == join
+      assert meeting["attendees"] == src["attendees"]
+    end
+
+    test "outlook rooms are not people" do
+      {_, _, _, meeting} =
+        outlook_stored_path(
+          [
+            ol_attendee("Alex", "alex@example.com"),
+            ol_attendee("Room 5F", "room5f@example.com", "resource")
+          ],
+          "https://teams.microsoft.com/l/meetup-join/19%3ameeting"
+        )
+
+      assert Enum.map(meeting["attendees"], & &1["email"]) == ["alex@example.com"]
+    end
+
+    test "adding attendees does not change the stored item fingerprint" do
+      {_, item, stored, _} =
+        google_stored_path([%{"email" => "alex@example.com", "displayName" => "Alex"}])
+
+      without_attendees = update_in(item, ["facts"], &Map.delete(&1, "attendees"))
+      assert MemberSourceItems.bounded(without_attendees).fingerprint == stored.fingerprint
+    end
+
+    test "meetingUrl survives the 1000-byte facts cap when attendees push past limit" do
+      join =
+        "https://teams.microsoft.com/l/meetup-join/19%3ameeting_" <>
+          String.duplicate("Ab1", 30) <>
+          "%40thread.v2/0?context=%7b%22Tid%22%3a%22" <>
+          String.duplicate("0a", 18) <>
+          "%22%2c%22Oid%22%3a%22" <> String.duplicate("1b", 18) <> "%22%7d"
+
+      {src, item, _, _} =
+        outlook_stored_path(
+          for(
+            i <- 1..4,
+            do: ol_attendee("Person Number #{i}", "person.number#{i}@engineering.example.com")
+          ),
+          join
+        )
+
+      bounded = MemberSourceItems.bounded(put_in(item, ["facts", "attendees"], src["attendees"]))
+      assert bounded.facts["meetingUrl"] == join
+    end
+
+    test "empty attendees are filtered before taking 4 and model_candidates strips attendees" do
+      {src, _, _, meeting} =
+        google_stored_path([
+          %{"displayName" => "   ", "email" => ""},
+          %{"displayName" => "A", "email" => "a@example.com"},
+          %{"displayName" => "B", "email" => "b@example.com"},
+          %{"displayName" => "C", "email" => "c@example.com"},
+          %{"displayName" => "D", "email" => "d@example.com"},
+          %{"displayName" => "E", "email" => "e@example.com"}
+        ])
+
+      assert length(src["attendees"]) == 4
+
+      assert Enum.map(meeting["attendees"], & &1["email"]) == [
+               "a@example.com",
+               "b@example.com",
+               "c@example.com",
+               "d@example.com"
+             ]
+
+      [candidate] =
+        RecommendationMemberSelection.model_candidates(%{
+          member_candidates: [
+            %{
+              "id" => "ref-1",
+              "source" => "src-1",
+              "title" => "Sync",
+              "excerpt" => "Sync",
+              "facts" => %{
+                "start" => %{"dateTime" => "2026-12-08T10:00:00Z"},
+                "end" => %{"dateTime" => "2026-12-08T10:30:00Z"},
+                "attendeesSummary" => "A <a@example.com>",
+                "attendees" => src["attendees"]
+              }
+            }
+          ],
+          sources: %{"src-1" => %{"toolkit" => "googlecalendar"}},
+          prepared_at: @now
+        })
+
+      refute Map.has_key?(candidate["facts"], "attendees")
+      assert candidate["facts"]["attendeesSummary"] == "A <a@example.com>"
+    end
+
+    test "legacy attendeesSummary fallback handles 'Last, First' commas and 240-char truncation" do
+      events = [
+        %{
+          "toolkit" => "outlook",
+          "id" => "legacy-comma-trunc",
+          "subject" => "Legacy",
+          "start" => %{"dateTime" => "2026-12-08T10:00:00Z"},
+          "end" => %{"dateTime" => "2026-12-08T10:30:00Z"},
+          "attendeeCount" => 4,
+          "attendeesSummary" =>
+            "Chen, Alex <alex@example.com>, solo@example.com, Wu, Sam <sam@example.com>, Persephone Blackwood <"
+        }
+      ]
+
+      [meeting] =
+        UpcomingMeetings.project_meetings(events, @now_ms, 86_400_000, 20,
+          self_email: "lin@example.com"
+        )
+
+      assert meeting["attendees"] == [
+               %{"name" => "Chen, Alex", "email" => "alex@example.com"},
+               %{"email" => "solo@example.com"},
+               %{"name" => "Wu, Sam", "email" => "sam@example.com"}
+             ]
+    end
+
+    for n <- 1..6 do
+      test "a Teams meeting with #{n} people keeps the summary meeting prep reads" do
+        join =
+          "https://teams.microsoft.com/l/meetup-join/19%3ameeting_" <>
+            String.duplicate("Ab1Z", 12) <>
+            "%40thread.v2/0?context=%7b%22Tid%22%3a%2211111111-2222-3333-4444-555555555555%22%2c%22Oid%22%3a%2211111111-2222-3333-4444-666666666666%22%7d"
+
+        names =
+          Enum.take(
+            [
+              "Person One",
+              "Chen, Alex",
+              "Person Three",
+              "Person Four",
+              "Person Five",
+              "Person Six"
+            ],
+            unquote(n)
+          )
+
+        attendees =
+          for {name, i} <- Enum.with_index(names, 1) do
+            ol_attendee(name, "person.number#{i}@engineering.example.com")
+          end
+
+        {_src, item, now, meeting} = outlook_stored_path(attendees, join)
+
+        before =
+          MemberSourceItems.bounded(update_in(item, ["facts"], &Map.delete(&1, "attendees")))
+
+        assert now.facts["meetingUrl"] == join
+        assert length(meeting["attendees"]) == min(unquote(n), 4)
+        assert now.facts["attendeesSummary"] == before.facts["attendeesSummary"]
+      end
     end
   end
 

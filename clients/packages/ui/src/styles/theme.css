@@ -901,6 +901,26 @@
   --meeting-recorder-compact-height: 42px;
   --meeting-recorder-start-button-height: 26px;
   --meeting-recorder-viewport-inset-top: 56px;
+  --shell-sidebar-width: 336px;
+  --shell-sidebar-min-width: 312px;
+  --shell-sidebar-max-width: 456px;
+  --shell-sidebar-fold-width: 240px;
+  --shell-sidebar-inset-start: 4px;
+  --shell-sidebar-inset-end: 12px;
+  --shell-canvas-min-width: 425px;
+  --shell-single-page-width: 772px;
+  --shell-footer-height: 38px;
+  --shell-footer-inset: 16px;
+  --shell-ink-hover: 5%;
+  --shell-ink-selected: 10%;
+  --shell-ink-line: 10%;
+  --shell-ink-disabled: 30%;
+  --shell-ink-primary: 90%;
+  --shell-ink-secondary: 72%;
+  --shell-ink-tertiary: 64%;
+  --shell-ink-primary-dark: 96%;
+  --shell-ink-secondary-dark: 82%;
+  --shell-ink-tertiary-dark: 64%;
 }
 
 @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) {

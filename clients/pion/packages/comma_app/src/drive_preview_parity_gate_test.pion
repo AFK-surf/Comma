@@ -27,8 +27,8 @@ fn dpp_drive(files~ : Array[comma_app_state::DriveFile] = [], w~ : Double = 1440
     m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), all))
   }
   let fx = effects_of(m)
-  let t = page(m, w~)
   m.act(comma_app_state::AppAction::Resized(w, 900.0, 0.0))
+  let t = page(m, w~)
   t.run_for(400.0)
   (m, fx, t)
 }
@@ -113,9 +113,10 @@ test "Drive rows P1-013 P2-030: the modified column shows the full stamp at @xl 
   }
   t2.dispose()
   // (a narrow list: the name loses its middle, its tail whole)
-  let (_m3, _fx3, t3) = dpp_drive(files=[long], w=700.0)
-  debug_assert(shows(t3, "at 10.47.png") && !shows(t3, "Screenshot 2026-08-29 at 10.47.png"), "its tail whole, not the whole name: \{joined(drawn_words(t3))}")
-  debug_assert(t3.query(view::Role::Group, label="Screenshot 2026-08-29 at 10.47.png") is Some(_), "read out whole")
+  let longer = "Screenshot of the third-quarter incident timeline with every follow-up and its owner written out 2026-08-29 at 10.47.png"
+  let (_m3, _fx3, t3) = dpp_drive(files=[dpp_file("f-longer", longer, kind=comma_app_state::FileKind::KindImage)], w=700.0)
+  debug_assert(shows(t3, "at 10.47.png") && !shows(t3, longer), "its tail whole, not the whole name: \{joined(drawn_words(t3))}")
+  debug_assert(t3.query(view::Role::Group, label=longer) is Some(_), "read out whole")
   t3.dispose()
 }
 

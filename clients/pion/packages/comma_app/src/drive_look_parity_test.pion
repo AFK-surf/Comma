@@ -146,12 +146,12 @@ test "D-11 D-S1 Drive: the sync panel's buttons are small ones; the history clos
   t.dispose()
 }
 
-test "Drive rail: folds away and comes back over 150 ms, its room with it, its content fading, never squeezed; at once with motion reduced" {
+test "Drive sidebar: a selection whose bar needs its room folds it away on the rail's spring and brings it back, its room with it, its content fading, never squeezed; at once with motion reduced" {
   set_drive_writer(Some(DriveWriter::{ delete: fn(_d : DriveDeletion, _done : (String) -> Unit) { () } }))
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(drive_rail_pref, "480"))))
-  let (_m, _fx, t) = dg_drive([dg_file("f-1", "one.txt")], w=960.0, h=800.0, m~)
-  // (where the list begins, and how much of the rail's space name shows)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::sidebar_width_pref, "456"))))
+  let (_m, _fx, t) = dg_drive([dg_file("f-1", "one.txt")], w=940.0, h=800.0, m~)
+  // (where the list begins, and how much of the sidebar's space name shows)
   let at = fn() { t.get(view::Role::Button, label="one.txt").rect.0 }
   let ink = fn() {
     let mut a = 0.0
@@ -169,13 +169,13 @@ test "Drive rail: folds away and comes back over 150 ms, its room with it, its c
   t.click(view::Role::Checkbox, label=msg("drive_select_file", args=[("fileName", "one.txt")]))
   t.run_for(32.0)
   let mid = at()
-  debug_assert(mid < open - 20.0 && mid > open - 460.0, "on its way: \{open} → \{mid}")
+  debug_assert(mid < open - 20.0 && mid > open - 450.0, "on its way: \{open} → \{mid}")
   debug_assert(ink() > 0.0, "its content fading")
   // (its `border-r` its own, going with it: no line stands at the list's edge on the way)
   let lines = fn() {
     let mut n = 0
     for r in t.drawn_rects() {
-      if r.2 < 0.6 && r.3 > 300.0 && r.0 < at() {
+      if r.2 < 0.6 && r.3 > 300.0 && r.0 > comma_app_state::left_rail_width && r.0 < at() {
         n += 1
       }
     }
@@ -184,7 +184,7 @@ test "Drive rail: folds away and comes back over 150 ms, its room with it, its c
   let on_way = lines()
   t.run_for(400.0)
   let shut = at()
-  debug_assert((open - shut - 480.0).abs() < 1.0, "all its room: \{open} → \{shut}")
+  debug_assert((open - shut - 456.0).abs() < 1.0, "all its room: \{open} → \{shut}")
   debug_assert(on_way == lines(), "no line at the list's edge: \{on_way}, folded \{lines()}")
   // (its columns by the room there is at the moment (`@container`): the last one goes as the room does, not before)
   let modified = fn() { dg_drawn(t, msg("drive_column_modified")) is Some(_) }

@@ -86,7 +86,7 @@ describe("a message with staged selections", () => {
     expect(message).toContain("Bounding rect: x=20, y=40.1, width=80, height=32");
     expect(message).toContain("Screenshot: attached as inspected-element.png");
     expect(selectionFiles([picked])).toEqual([
-      { bytes: png(2), name: "inspected-element.png", size: 5 },
+      { bytes: png(2), name: "inspected-element.png", size: 5, type: "image/png" },
     ]);
     // The chat shows the person's words alone: the element's DOM is for the agent.
     expect(decodeUserMessage(message).body).toBe("Explain this control");
@@ -221,8 +221,8 @@ describe("a message with staged selections", () => {
     );
     // Each area's picture, and the logs once: the last read.
     expect(selectionFiles(selections)).toEqual([
-      { bytes: png(1), name: "screen-1.png", size: 5 },
-      { bytes: png(1), name: "screen-2.png", size: 5 },
+      { bytes: png(1), name: "screen-1.png", size: 5, type: "image/png" },
+      { bytes: png(1), name: "screen-2.png", size: 5, type: "image/png" },
       again,
     ]);
   });
@@ -291,5 +291,38 @@ describe("a message with staged selections", () => {
     expect(composeMessageWithSelections("Use this.", [version])).toContain(
       "It names each by its file name, and they are attached: chart.png."
     );
+  });
+
+  it("marks whiteboard selections in decodeUserMessage and includes image-editing guidance", () => {
+    const wbSel = createChatDraftSelection({
+      note: "Kitten",
+      picture: { bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), type: "image/jpeg" },
+      about: {
+        kind: "whiteboard",
+        boardId: "wb_1",
+        boardTitle: "Moodboard",
+        nodeId: "n_cat",
+        nodeKind: "image",
+        title: "cute-kitten.png",
+        filePath: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-kitten.jpg",
+        naturalWidth: 1024,
+        naturalHeight: 1024,
+        crop: { u0: 0, v0: 0, u1: 1, v1: 1 },
+      },
+    });
+    const composed = composeMessageWithSelections("Make it watercolor", [wbSel]);
+    expect(composed).toContain("<whiteboard_selection_context");
+    expect(composed).toContain("image generation/editing tool");
+    const decoded = decodeUserMessage(composed);
+    expect(decoded.body).toBe("Make it watercolor");
+    expect(decoded.fromWhiteboardSelection).toBe(true);
+    expect(selectionFiles([wbSel])).toEqual([
+      {
+        bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0]),
+        name: "cute-kitten.jpg",
+        size: 4,
+        type: "image/jpeg",
+      },
+    ]);
   });
 });

@@ -9,10 +9,13 @@ import { cx } from "@comma/ui/components/utils";
  * move between routes and must not be hijacked by stepping into a folder.
  */
 export function DriveBreadcrumb({
+  className = "px-md py-sm",
   onNavigate,
   path,
   spaceName,
 }: {
+  /** Its inset: the list's own rows' unless a header holds it. */
+  className?: string;
   /** Jump to a folder depth; 0 is the space root. */
   onNavigate: (depth: number) => void;
   path: readonly string[];
@@ -23,7 +26,7 @@ export function DriveBreadcrumb({
   return (
     <nav
       aria-label={messages.drive_breadcrumb_label()}
-      className="flex min-w-0 items-center gap-xxs px-md py-sm"
+      className={cx("flex min-w-0 items-center gap-xxs", className)}
       data-testid="drive-breadcrumb"
     >
       {crumbs.map((crumb, depth) => {

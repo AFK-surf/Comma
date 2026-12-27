@@ -13,6 +13,9 @@ import {
 } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { HoverCard } from "@comma/ui/components/hover-card";
+import { MiniAppBuildingCard } from "@comma/ui/components/mini-apps";
+import { MiniAppMessageCard, MiniAppTaskContext } from "../../apps/MiniAppMessageCard";
+import { useReportWidgetPresence } from "../dynamic-ui/widgetPresence";
 import {
   TaskCompactList,
   TaskCompactListRow,
@@ -81,6 +84,14 @@ export const MessageTaskCards = memo(function MessageTaskCards({
   const presentation = useSyncExternalStore(cards?.subscribe ?? noSubscription, () =>
     cards?.presentationOf(message.messageId)
   );
+  const existingMiniAppIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const part of message.parts ?? []) {
+      if (part.kind === "mini-app") ids.add(part.appId);
+    }
+    return ids;
+  }, [message.parts]);
+
   if (!cards || !presentation || presentation.tasks.length === 0) return null;
 
   if (presentation.mode === "list") {
@@ -107,25 +118,39 @@ export const MessageTaskCards = memo(function MessageTaskCards({
   }
 
   return (
-    <div
-      className={cx(
-        "comma-chat-task-cards",
-        presentation.tasks.length === 2 && "comma-chat-task-cards--pair"
-      )}
-      data-count={presentation.tasks.length}
-      data-mode="cards"
-      data-testid="chat-task-cards"
-    >
+    <>
+      <div
+        className={cx(
+          "comma-chat-task-cards",
+          presentation.tasks.length === 2 && "comma-chat-task-cards--pair"
+        )}
+        data-count={presentation.tasks.length}
+        data-mode="cards"
+        data-testid="chat-task-cards"
+      >
+        {presentation.tasks.map((task) => (
+          <MessageTaskCard
+            cards={cards}
+            groupId={groupId}
+            key={task.conversationId}
+            task={task}
+            workspaceId={workspaceId}
+          />
+        ))}
+      </div>
       {presentation.tasks.map((task) => (
-        <MessageTaskCard
+        <MessageTaskMiniAppSlot
           cards={cards}
+          existingMiniAppIds={existingMiniAppIds}
           groupId={groupId}
-          key={task.conversationId}
+          key={`mini-app-${task.conversationId}`}
+          live={live}
+          messageId={message.messageId}
           task={task}
           workspaceId={workspaceId}
         />
       ))}
-    </div>
+    </>
   );
 });
 
@@ -212,6 +237,24 @@ function usePresentedTaskViewModel(
       <TaskBadgeChips labels={labels} loop={loop} origin={origin} runsOn={runsOn} />
     ) : undefined;
 
+  const miniAppId =
+    canonical?.mini_app?.app_id ??
+    projected?.miniApp?.appId ??
+    preview?.mini_app?.app_id;
+  const miniApp = miniAppId
+    ? {
+        appId: miniAppId,
+        name:
+          canonical?.mini_app?.name ??
+          projected?.miniApp?.name ??
+          preview?.mini_app?.name,
+        latestVersion:
+          canonical?.mini_app?.latest_version ??
+          projected?.miniApp?.latestVersion ??
+          preview?.mini_app?.latest_version,
+      }
+    : undefined;
+
   return {
     adapter,
     archiveAction,
@@ -222,6 +265,7 @@ function usePresentedTaskViewModel(
     link,
     loopStanding,
     loopStop,
+    miniApp,
     projected,
     summary,
     taskGroupId,
@@ -390,6 +434,159 @@ function MessageTaskCard({
         } as Partial<{ className: string }>
       )}
     </TaskArchiveMenu>
+  );
+}
+
+/**
+ * Renders the dedicated 384px Comma App card (building placeholder or upgraded
+ * live launch card) outside `.comma-chat-task-cards` so it is never clamped to
+ * the 292px task-card width or stretched inside the 2-column pair grid.
+ */
+function MessageTaskMiniAppSlot({
+  cards,
+  existingMiniAppIds,
+  groupId,
+  live,
+  messageId,
+  task,
+  workspaceId,
+}: {
+  cards: ChatTaskCards;
+  existingMiniAppIds: ReadonlySet<string>;
+  groupId: string;
+  live: boolean;
+  messageId: string;
+  task: PresentedChatTask;
+  workspaceId: string;
+}) {
+  const {
+    canonical,
+    conversationId,
+    link,
+    miniApp,
+    projected,
+    summary,
+    taskGroupId,
+    title,
+  } = usePresentedTaskViewModel(groupId, task, workspaceId);
+  const follows = useSyncExternalStore(cards.subscribe, () =>
+    cards.follows(conversationId)
+  );
+  const [step, setStep] = useState<string>();
+  const miniAppUnshown =
+    miniApp !== undefined && !existingMiniAppIds.has(miniApp.appId);
+  const deployedVersion =
+    miniAppUnshown && miniApp.latestVersion !== undefined && miniApp.latestVersion > 0
+      ? miniApp.latestVersion
+      : undefined;
+  const showMiniAppPlaceholder =
+    miniAppUnshown &&
+    deployedVersion === undefined &&
+    summary.statusBucket === "in_progress";
+  const miniAppName = miniApp?.name || title;
+  const isCollaboration =
+    (canonical?.together?.length ?? projected?.together?.length ?? 0) > 0;
+  const rawStatus = canonical?.status ?? projected?.status;
+  const reviewVersion = canonical?.review_version ?? projected?.reviewVersion;
+  const taskContextValue = useMemo(
+    () => ({
+      conversationId,
+      status: rawStatus,
+      reviewVersion:
+        summary.statusBucket === "needs_review" ? reviewVersion : undefined,
+      collaboration: isCollaboration
+        ? { group: taskGroupId, task: conversationId }
+        : undefined,
+    }),
+    [
+      conversationId,
+      isCollaboration,
+      rawStatus,
+      reviewVersion,
+      summary.statusBucket,
+      taskGroupId,
+    ]
+  );
+
+  if (deployedVersion !== undefined && miniApp) {
+    return (
+      <div className="mt-md w-(--container-xs) max-w-full">
+        <MiniAppTaskContext.Provider value={taskContextValue}>
+          <MiniAppMessageCard
+            groupId={taskGroupId}
+            live={live}
+            part={{
+              kind: "mini-app",
+              appId: miniApp.appId,
+              appVersion: deployedVersion,
+              name: miniAppName,
+              summary: "",
+              conversationId,
+              messageId,
+            }}
+            workspaceId={workspaceId}
+          />
+        </MiniAppTaskContext.Provider>
+      </div>
+    );
+  }
+
+  if (!showMiniAppPlaceholder) return null;
+
+  return (
+    <MiniAppBuildingSlot
+      conversationId={conversationId}
+      follows={follows}
+      groupId={taskGroupId}
+      link={link}
+      name={miniAppName}
+      onStep={setStep}
+      step={step}
+    />
+  );
+}
+
+function MiniAppBuildingSlot({
+  conversationId,
+  follows,
+  groupId,
+  link,
+  name,
+  onStep,
+  step,
+}: {
+  conversationId: string;
+  follows: boolean;
+  groupId: string;
+  link: ReactElement<{ className?: string | undefined }>;
+  name: string;
+  onStep: (step: string | undefined) => void;
+  step: string | undefined;
+}) {
+  useReportWidgetPresence();
+  return (
+    <div className="mt-md w-(--container-xs) max-w-full">
+      {follows ? (
+        <TaskWorkerStep
+          conversationId={conversationId}
+          groupId={groupId}
+          onStep={onStep}
+        />
+      ) : null}
+      {cloneElement(
+        link as ReactElement<{ className?: string }>,
+        {
+          className: cx(
+            "block w-full max-w-(--container-xs) text-left no-underline",
+            link.props.className
+          ),
+          "data-testid": `chat-mini-app-placeholder-${conversationId}`,
+          children: (
+            <MiniAppBuildingCard name={name} status={follows ? step : undefined} />
+          ),
+        } as Partial<{ className: string }>
+      )}
+    </div>
   );
 }
 

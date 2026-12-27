@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import chatWidgets from "../../../../../shared/chat-widgets.json";
+import homeWidgets from "../../../../../shared/home-widgets.json";
+import { cardIconDefaults } from "../cardIconDefaults";
 import { cardEngine } from "../cards";
 import { dynamicUiLevel } from "../level";
 import { runtimeBootstrap } from "../runtime";
+import { viewDrawing } from "../viewDraw";
+import { viewLogos } from "../viewLogos";
 
 // The frame runtime draws every declarative view on iOS and Android
 // (PhoneDynamicUIView.swift, DynamicUiSheet.kt). These tests start it in this
@@ -26,7 +31,7 @@ const start = (
   } = {}
 ) => {
   const sent: Sent[] = [];
-  const dispose = runtimeBootstrap("", cardEngine, dynamicUiLevel);
+  const dispose = runtimeBootstrap("", cardEngine, dynamicUiLevel, viewDrawing);
   disposers.push(dispose);
   const port = {
     postMessage: (message: Sent) => sent.push(message),
@@ -52,6 +57,8 @@ const start = (
         locale: "en-US",
         timeZone: "UTC",
         copy: options.copy ?? {},
+        icons: cardIconDefaults,
+        logos: viewLogos,
         ...(options.picture ? { picture: true } : {}),
       },
     },
@@ -136,6 +143,74 @@ describe("the frame runtime's declarative views", () => {
     // half the most's height, and only the peak is solid.
     expect(heights[0]! * 2).toBeLessThan(heights[4]!);
     expect(root.querySelectorAll(".dv-bar:not(.dv-bar-quiet)")).toHaveLength(1);
+  });
+
+  it("draws every shared card, each drawing with the words that say it", () => {
+    for (const [name, card] of Object.entries({ ...chatWidgets, ...homeWidgets })) {
+      const { sent, root, dispose } = start(card.view, {
+        state: "state" in card ? card.state : {},
+      });
+      expect(
+        sent.find((m) => m.type === "error"),
+        name
+      ).toBeUndefined();
+      expect(root.textContent, name).toContain(card.view.title);
+      dispose();
+      document.body.replaceChildren();
+    }
+  });
+
+  it("says a gauge's value and a metric's figure anew when their state changes", () => {
+    const { root } = start(
+      {
+        type: "surface",
+        children: [
+          { type: "gauge", value: "{done}", max: 120, label: "of 120" },
+          { type: "metric", label: "Paid", value: "{done * 1000}", unit: "$" },
+          {
+            type: "progress",
+            value: "{done}",
+            max: 120,
+            steps: 4,
+            valueText: "{done}",
+          },
+          { type: "button", label: "Add", action: { inc: "done", by: 30 } },
+        ],
+      },
+      { state: { done: 30 } }
+    );
+    expect(root.textContent).toContain("25%");
+    expect(root.textContent).toContain("$30000");
+    [...root.querySelectorAll("button")].at(-1)!.click();
+    expect(root.textContent).toContain("50%");
+    expect(root.textContent).toContain("$60000");
+    expect(root.textContent).not.toContain("25%");
+  });
+
+  it("sets a chart's degrees on its figures, not beside its title", () => {
+    const { root } = start({
+      type: "chart",
+      chart: "line",
+      unit: "°",
+      labels: ["15:00", "18:00", "21:00"],
+      values: [12, 9, 6],
+    });
+    expect(root.querySelector("figcaption")).toBeNull();
+    expect(root.querySelector("figure")?.textContent).toContain("6°");
+  });
+
+  it("sets a chart's money and thousands as they are read", () => {
+    const { root } = start({
+      type: "chart",
+      chart: "line",
+      labels: ["1", "2", "3"],
+      unit: "$",
+      values: [1000, 90000, 156278],
+    });
+    expect(root.textContent).toContain("$156,278");
+    expect(root.textContent).toContain("$100,000");
+    // (the sign stands on every figure, so no unit stands alone)
+    expect(root.querySelector("figcaption")).toBeNull();
   });
 
   it("tells a host that keeps a picture when the drawing has settled, and no other host", async () => {
@@ -274,9 +349,164 @@ describe("the frame runtime's declarative views", () => {
     expect(titled.length).toBeLessThanOrEqual(4);
   });
 
+  it("draws a Home widget as a chat message shows it, its rows pressable", () => {
+    const { sent, root } = start(
+      {
+        type: "surface",
+        icon: "github",
+        title: "Invar",
+        children: [
+          { type: "text", text: "Tile only", when: "$size=regular" },
+          { type: "text", text: "Updated 16 min ago", emphasis: ["16 min ago"] },
+          {
+            type: "inset",
+            when: "$size!=regular|large",
+            children: [
+              {
+                type: "list",
+                items: [
+                  { title: "Fix margins", tone: "success", meta: "1d" },
+                  { title: "Large tile row", when: "$size=large" },
+                  { title: "Ask about it", action: { request: "Explain\n{$state}" } },
+                ],
+              },
+            ],
+          },
+          { type: "button", label: "Open", action: { expand: true } },
+        ],
+      },
+      { state: { branch: "main" } }
+    );
+    expect(root.textContent).toContain("Updated 16 min ago");
+    expect(root.querySelector("strong")!.textContent).toBe("16 min ago");
+    const shown = (text: string) =>
+      [...root.querySelectorAll("*")].some(
+        (node) => node.textContent === text && !node.closest("[hidden]")
+      );
+    const rows = [...root.querySelectorAll("li")]
+      .filter((li) => !li.hidden)
+      .map((li) => li.textContent);
+    expect(rows).toEqual(["Fix margins1d", "Ask about it"]);
+    expect(shown("Tile only")).toBe(false);
+    expect(shown("Open")).toBe(false);
+    root.querySelector<HTMLButtonElement>("li button")!.click();
+    expect(sent.find((message) => message.type === "request")).toMatchObject({
+      value: "Explain\nbranch: main",
+    });
+  });
+
+  it("draws where a thing stands, its people and its service, each read out", () => {
+    const { root } = start({
+      type: "surface",
+      title: "Release",
+      status: "active",
+      people: ["Mei", "Sam"],
+      children: [
+        {
+          type: "list",
+          items: [
+            { title: "Signed", status: "done" },
+            {
+              title: "Icons",
+              icon: "figma",
+              status: "failed",
+              people: ["Lin", "Mei", "Sam", "Ana"],
+            },
+            { title: "Notes", people: ["Lin Chen"] },
+          ],
+        },
+      ],
+    });
+    const said = [...root.querySelectorAll('[role="img"]')].map((node) =>
+      node.getAttribute("aria-label")
+    );
+    expect(said).toEqual([
+      "In progress",
+      "Mei, Sam",
+      "Done",
+      "Lin, Mei, Sam, Ana",
+      "Failed",
+      "Lin Chen",
+    ]);
+    const [, icons, notes] = root.querySelectorAll("li");
+    expect(icons!.querySelector("svg")).not.toBeNull();
+    expect(icons!.textContent).toBe("IconsLM+2");
+    expect(notes!.textContent).toBe("LCNotes");
+  });
+
+  it("gives a person the same face as every other client", () => {
+    // (DeclarativeUiView.test.tsx holds the same ones)
+    for (const [name, initials, tint] of [
+      ["Lin", "L", "teal-600"],
+      ["Mei Chen", "MC", "teal-600"],
+      ["左 小明", "左", "pink-500"],
+      ["🙂 Sam", "🙂S", "indigo-500"],
+      ["élodie b", "ÉB", "rose-500"],
+    ] as const) {
+      const { root, dispose } = start({
+        type: "list",
+        items: [{ title: "Row", people: [name] }],
+      });
+      const face = root.querySelector<HTMLElement>("li [style]")!;
+      expect(face.textContent, name).toBe(initials);
+      expect(face.getAttribute("style"), name).toContain(`--color-${tint})`);
+      dispose();
+      document.body.replaceChildren();
+    }
+  });
+
+  it("lays a grid out by the parts its state shows", () => {
+    const { root } = start(
+      {
+        type: "surface",
+        children: [
+          {
+            type: "grid",
+            cols: 2,
+            children: [
+              { type: "metric", label: "First", value: "41" },
+              { type: "metric", label: "Long", value: "1,234,567,890,123", when: "on" },
+            ],
+          },
+          { type: "button", label: "Show", action: { toggle: "on" } },
+        ],
+      },
+      { state: { on: false } }
+    );
+    const size = () =>
+      [...root.querySelectorAll<HTMLElement>("*")].find(
+        (node) => node.textContent === "41" && node.dataset.type
+      )?.dataset.type;
+    const alone = size();
+    expect(alone).toBeTruthy();
+    root.querySelector("button")!.click();
+    expect(size()).not.toBe(alone);
+  });
+
+  it("shows no choice as made while its key is empty", () => {
+    const { root } = start(
+      {
+        type: "segmented",
+        bind: "choice",
+        options: [
+          { value: "a", label: "A" },
+          { value: "b", label: "B" },
+        ],
+      },
+      { state: { choice: "" } }
+    );
+    const checked = () =>
+      [...root.querySelectorAll('[role="radio"][aria-checked="true"]')].map(
+        (option) => option.textContent
+      );
+    expect(checked()).toEqual([]);
+    root.querySelectorAll<HTMLButtonElement>('[role="radio"]')[1]!.click();
+    expect(checked()).toEqual(["B"]);
+  });
+
   it("reports a newer runtime requirement before validating future payload fields", () => {
     const sent: Sent[] = [];
-    disposers.push(runtimeBootstrap("", cardEngine, dynamicUiLevel));
+    disposers.push(runtimeBootstrap("", cardEngine, dynamicUiLevel, viewDrawing));
     const port = {
       postMessage: (message: Sent) => sent.push(message),
       addEventListener: () => {},
@@ -325,7 +555,7 @@ describe("the frame runtime's declarative views", () => {
 
   it("stops intercepting document link clicks and context menus after version-gate stop", () => {
     const sent: Sent[] = [];
-    disposers.push(runtimeBootstrap("", cardEngine, dynamicUiLevel));
+    disposers.push(runtimeBootstrap("", cardEngine, dynamicUiLevel, viewDrawing));
     const port = {
       postMessage: (message: Sent) => sent.push(message),
       addEventListener: () => {},

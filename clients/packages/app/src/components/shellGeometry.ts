@@ -34,6 +34,16 @@ export const commaHomeThreadSidebarWidth = 380;
 export const commaHomeThreadSidebarMinWidth = RIGHT_SIDEBAR_MIN_WIDTH;
 /** The widest a reader may drag Home's thread (`--container-lg`): its text runs as wide as the chat's. */
 export const commaHomeThreadSidebarMaxWidth = 640;
+/**
+ * The canvas Home's thread needs to stand beside the chat in the Home Spaces shell; the page's sidebar gives way to it.
+ */
+export const commaHomeThreadCanvasWidth =
+  commaHomeTasksFoldInset + commaHomeThreadSidebarWidth;
+
+/** Whether the route can hold the thread beside the chat, with the page's sidebar out of the way. */
+export const homeThreadFitsBeside = (routeWidth: number) =>
+  routeWidth >= commaHomeThreadCanvasWidth;
+
 /** What the drawer leaves of the chat beside it (`--spacing-4xl`, router-threads.css). */
 export const commaHomeThreadDrawerInset = 32;
 

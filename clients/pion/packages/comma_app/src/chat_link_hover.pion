@@ -208,7 +208,7 @@ fn link_words(rs : Array[text::Run], k : Int) -> String {
 /// The previews of the links of `words` (a node of words in pieces, its links pressed through `links`), `runs` its runs
 /// as they are now, floating in the conversation's layer; the rich ones read through `model`.
 pub fn chat_link_hover(words : view::View, links : ui::RunsLinks, runs : () -> Array[text::Run], model : Option[comma_app_state::AppModel]) -> Unit {
-  let layer = match chat_layer() { Some(l) => l; None => return }
+  let layer = match tray_layer(words, chat_layer(), TrayLayerUse::Hover) { Some(l) => l; None => return }
   let pointed = fn() -> (Int, String) {
     let k = links.pointed.get()
     let rs = runs()

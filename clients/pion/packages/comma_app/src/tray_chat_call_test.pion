@@ -1,0 +1,1745 @@
+// Tests for the macOS menu bar chat panel's voice call button, capsule, glass + composer, and menu bar mini capsule.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn tray_call_ws_list() -> Array[comma_app_state::WorkspaceRef] {
+  [
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ]
+}
+
+fn tray_call_model(msgs~ : Array[comma_app_state::Message] = []) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, chat=msgs, tasks=[], platform=comma_app_state::Platform::MacOS, version="1.0.24")
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Lin's Workspace" }))
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(tray_call_ws_list(), "ws-personal")))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCallReady(true),
+  )))
+  m
+}
+
+test "tray chat call T-a: call button geometry, StartCall, availability gates, and hover-peek suppression" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{ id: "m-call-a1", from: "", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Said("Hello")] },
+    comma_app_state::Message::{ id: "m-call-a2", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Peekable reply line")] },
+  ]
+  let m = tray_call_model(msgs~)
+  let fx = effects_of(m)
+
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(false)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(500.0)
+
+  let p = tray_chat_placement_default
+  let mut btn_rect = (0.0, 0.0, 0.0, 0.0)
+  ui::as_window(wid, fn() {
+    match t.query(view::Role::Button, label=msg("voice_call_start")) {
+      Some(b) => btn_rect = b.rect
+      None => panic("T-a: voice_call_start button not found")
+    }
+  })
+  let exp_x = p.panel_x + TRAY_CHAT_WIDTH - TRAY_CALL_PAD - TRAY_CALL_BTN
+  let exp_y = p.panel_y + TRAY_CALL_PAD
+  debug_assert(tray_chat_approx(btn_rect.0, exp_x, 0.5), "T-a: call btn x=\{btn_rect.0} != \{exp_x}")
+  debug_assert(tray_chat_approx(btn_rect.1, exp_y, 0.5), "T-a: call btn y=\{btn_rect.1} != \{exp_y}")
+  debug_assert(tray_chat_approx(btn_rect.2, TRAY_CALL_BTN, 0.5), "T-a: call btn w=\{btn_rect.2} != \{TRAY_CALL_BTN}")
+  debug_assert(tray_chat_approx(btn_rect.3, TRAY_CALL_BTN, 0.5), "T-a: call btn h=\{btn_rect.3} != \{TRAY_CALL_BTN}")
+
+  // Hovering on the call button must NOT trigger compact peek; moving onto blank panel body DOES peek.
+  let peek_word_alpha = fn() -> Double {
+    let mut a = 0.0
+    ui::as_window(wid, fn() {
+      match ui::view_tree() {
+        Some(tr) => tr.each_drawn(fn(c, _x, _y, al) {
+          if c.words.contains("Peekable reply line") && al > a { a = al }
+        })
+        None => ()
+      }
+    })
+    a
+  }
+  ui::as_window(wid, fn() { t.move_to(btn_rect.0 + btn_rect.2 * 0.5, btn_rect.1 + btn_rect.3 * 0.5) })
+  t.run_for(400.0)
+  let a_on_phone = peek_word_alpha()
+  debug_assert(a_on_phone <= 0.001, "T-a: hovering phone button suppresses peek, got alpha=\{a_on_phone}")
+
+  ui::as_window(wid, fn() { t.move_to(p.panel_x + 30.0, p.panel_y + 30.0) })
+  t.run_for(500.0)
+  let a_on_body = peek_word_alpha()
+  debug_assert(a_on_body >= 0.99, "T-a: hovering blank panel triggers peek, got alpha=\{a_on_body}")
+
+  // Clicking call button emits StartCall("ws-personal").
+  fx.clear()
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_start")) })
+  t.frame(ms=16.0)
+  let mut saw_start = false
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(comma_app_state::DesktopCallCmd::StartCall("ws-personal"))) {
+      saw_start = true
+    }
+  }
+  debug_assert(saw_start, "T-a: clicking call button emits StartCall(ws-personal)")
+
+  // FedCallReady(false) hides the call button.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCallReady(false),
+  )))
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() {
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is None, "T-a: hidden when call_ready=false")
+  })
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCallReady(true),
+  )))
+  t.frame(ms=16.0)
+
+  // Team workspace hides the call button.
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(tray_call_ws_list(), "ws-team")))
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() {
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is None, "T-a: hidden on team workspace")
+  })
+
+  // Back to personal workspace, active call hides the call button.
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(tray_call_ws_list(), "ws-personal")))
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() {
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is Some(_), "T-a: visible again on personal workspace")
+  })
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallCalling, "ws-personal", "sess-1", "", "", false, 0L, [], []),
+  )))
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() {
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is None, "T-a: hidden during active call")
+  })
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+fn tray_call_long_msgs() -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  for i in 0..<11 {
+    out.push(comma_app_state::Message::{
+      id: "tc-pad-\{i}",
+      from: if i % 2 == 0 { "" } else { "Comma" },
+      at_ms: comma_app_state::fixture_now_ms - ((13 - i).to_int64() * 60000L),
+      parts: [comma_app_state::Part::Said("Call thread history line \{i} filling the 640pt viewport.")],
+    })
+  }
+  out.push(comma_app_state::Message::{
+    id: "tc-last",
+    from: "Comma",
+    at_ms: comma_app_state::fixture_now_ms,
+    parts: [comma_app_state::Part::Said("Last call thread message")],
+  })
+  out
+}
+
+fn tray_call_avatar_box(wid : Int) -> Option[(Double, Double, Double, Double, Double)] {
+  let mut found : Option[(Double, Double, Double, Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn_scaled(fn(c, x, y, a, s) {
+        if c.tint != 0L && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.01) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.01) {
+          let box_side = c.w * s
+          let disc = box_side * TRAY_CHAT_ICON_DISC_SHARE
+          let cx = x + box_side * 0.5
+          let cy = y + box_side * 0.5
+          found = Some((cx - disc * 0.5, cy - disc * 0.5, disc, disc, a))
+        }
+      })
+      None => ()
+    }
+  })
+  found
+}
+
+fn tray_call_capsule_box(wid : Int) -> Option[(Double, Double, Double, Double, Double)] {
+  let mut found : Option[(Double, Double, Double, Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, a) {
+        if c.ground == comma_tokens::palette_base_black && tray_chat_approx(c.w, TRAY_CALL_W, 1.0) && tray_chat_approx(c.h, TRAY_CALL_H, 1.0) {
+          match found {
+            Some((_, _, _, _, best_a)) if a <= best_a => ()
+            _ => found = Some((x, y, c.w, c.h, a))
+          }
+        }
+      })
+      None => ()
+    }
+  })
+  found
+}
+
+fn tray_call_capsule_alpha(wid : Int) -> Double {
+  match tray_call_capsule_box(wid) {
+    Some(b) => b.4
+    None => 0.0
+  }
+}
+
+fn tray_call_composer_box(wid : Int) -> Option[(Double, Double, Double, Double, Double)] {
+  let mut found : Option[(Double, Double, Double, Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, a) {
+        if c.ground != 0L && tray_chat_approx(c.w, TRAY_CHAT_WIDTH - 2.0 * TRAY_CHAT_COMPOSER_PAD, 1.0) && c.h >= 30.0 && c.h <= 46.0 {
+          found = Some((x, y, c.w, c.h, a))
+        }
+      })
+      None => ()
+    }
+  })
+  found
+}
+
+fn tray_call_word_info(wid : Int, needle : String) -> Option[(Double, Double, Double, Double, Double)] {
+  let mut found : Option[(Double, Double, Double, Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, a) {
+        if c.words.contains(needle) {
+          match found {
+            Some((_, _, _, _, best_a)) if a <= best_a => ()
+            _ => found = Some((x, y, c.w, c.h, a))
+          }
+        }
+      })
+      None => ()
+    }
+  })
+  found
+}
+
+test "tray chat call T-h: pure functions tray_call_plate, tray_call_status, tray_call_mini_label" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+
+  // tray_call_plate corners & midpoint
+  let comp_h = 37.0
+  let from_h = 640.0
+  let glass_h = TRAY_CALL_INSET + TRAY_CALL_H + TRAY_CALL_INSET + comp_h + TRAY_CHAT_COMPOSER_PAD
+  let p00 = tray_call_plate(from_h, comp_h, 0.0, 0.0)
+  debug_assert(tray_chat_approx(p00.0, 0.0, 1e-9) && tray_chat_approx(p00.1, from_h, 1e-9) && tray_chat_approx(p00.2, TRAY_CHAT_RADIUS, 1e-9), "plate(0,0)")
+  let p10 = tray_call_plate(from_h, comp_h, 1.0, 0.0)
+  debug_assert(tray_chat_approx(p10.0, TRAY_CALL_INSET, 1e-9) && tray_chat_approx(p10.1, TRAY_CALL_H, 1e-9) && tray_chat_approx(p10.2, TRAY_CALL_H * 0.5, 1e-9), "plate(1,0)")
+  let p11 = tray_call_plate(from_h, comp_h, 1.0, 1.0)
+  debug_assert(tray_chat_approx(p11.0, 0.0, 1e-9) && tray_chat_approx(p11.1, glass_h, 1e-9) && tray_chat_approx(p11.2, TRAY_CHAT_RADIUS, 1e-9), "plate(1,1)")
+  let p01 = tray_call_plate(from_h, comp_h, 0.0, 1.0)
+  debug_assert(tray_chat_approx(p01.0, 0.0, 1e-9) && tray_chat_approx(p01.1, from_h, 1e-9) && tray_chat_approx(p01.2, TRAY_CHAT_RADIUS, 1e-9), "plate(0,1)")
+  let pmid = tray_call_plate(from_h, comp_h, 0.5, 0.5)
+  let exp_call_h = TRAY_CALL_H + (glass_h - TRAY_CALL_H) * 0.5
+  debug_assert(tray_chat_approx(pmid.0, TRAY_CALL_INSET * 0.25, 1e-9), "plate mid inset")
+  debug_assert(tray_chat_approx(pmid.1, from_h + (exp_call_h - from_h) * 0.5, 1e-9), "plate mid h")
+  debug_assert(tray_chat_approx(pmid.2, TRAY_CHAT_RADIUS + (TRAY_CALL_H * 0.5 - TRAY_CHAT_RADIUS) * 0.25, 1e-9), "plate mid r")
+
+  // tray_call_status
+  debug_assert(tray_call_status(comma_app_state::DesktopCallPhase::CallCalling, false, 0L) == msg("voice_call_calling"), "status calling")
+  debug_assert(tray_call_status(comma_app_state::DesktopCallPhase::CallReconnecting, true, 5000L) == msg("voice_call_reconnecting"), "status reconnecting")
+  debug_assert(tray_call_status(comma_app_state::DesktopCallPhase::CallConnected, true, 7000L) == "0:07", "status connected 0:07")
+  debug_assert(tray_call_status(comma_app_state::DesktopCallPhase::CallConnected, true, -500L) == "0:00", "status negative clamps to 0:00")
+  debug_assert(tray_call_status(comma_app_state::DesktopCallPhase::CallConnected, false, 7000L) == msg("voice_call_calling"), "status connected=false falls back to calling")
+
+  // tray_call_mini_label
+  debug_assert(tray_call_mini_label(false, comma_app_state::DesktopCallPhase::CallConnected, true, 7000L) == None, "mini inactive None")
+  debug_assert(tray_call_mini_label(true, comma_app_state::DesktopCallPhase::CallCalling, false, 0L) == Some(("", 0L)), "mini calling empty")
+  debug_assert(tray_call_mini_label(true, comma_app_state::DesktopCallPhase::CallConnected, true, 7350L) == Some(("0:07", 650L)), "mini connected wait")
+  debug_assert(tray_call_mini_label(true, comma_app_state::DesktopCallPhase::CallConnected, true, -200L) == Some(("0:00", 1000L)), "mini negative clamps")
+  debug_assert(tray_call_mini_label(true, comma_app_state::DesktopCallPhase::CallReconnecting, true, 12000L) == Some(("0:12", 1000L)), "mini reconnecting keeps clock")
+
+  // tray_call_mini_size & tray_call_mini non-truncated
+  let s_empty = tray_call_mini_size("")
+  debug_assert(tray_chat_approx(s_empty.0, TRAY_CALL_MINI_H, 1e-9) && tray_chat_approx(s_empty.1, TRAY_CALL_MINI_H, 1e-9), "mini size empty == 22x22")
+  let pad = (TRAY_CALL_MINI_H - TRAY_CALL_MINI_FACE) * 0.5
+  let tw = ui::measure_text_width("0:07", comma_tokens::type_small.size, weight=comma_tokens::weight_semibold, style_bits=hostapi::style_tabular).ceil()
+  let exp_w = pad + TRAY_CALL_MINI_FACE + TRAY_CALL_MINI_GAP + tw + TRAY_CALL_MINI_END
+  let s_time = tray_call_mini_size("0:07")
+  debug_assert(tray_chat_approx(s_time.0, exp_w, 1e-9) && tray_chat_approx(s_time.1, TRAY_CALL_MINI_H, 1e-9), "mini size 0:07 mismatch: got \{s_time.0}x\{s_time.1} exp \{exp_w}x\{TRAY_CALL_MINI_H}")
+  let tm = ui::Tester::tree(fn(r : view::View) { tray_call_mini(r, "0:07") }, w=s_time.0, h=s_time.1, theme=comma_ui::ui_theme, platform=0, fanout_limit=0)
+  tm.frame(ms=16.0)
+  let mut drawn_w = -1.0
+  match ui::view_tree() {
+    Some(tr) => tr.each_drawn(fn(c, _x, _y, a) {
+      if c.words == "0:07" && a > 0.5 {
+        drawn_w = c.w
+      }
+    })
+    None => ()
+  }
+  debug_assert(drawn_w >= tw - 0.5, "mini 0:07 words must not be truncated: drawn_w=\{drawn_w} < tw=\{tw}")
+  tm.dispose()
+
+  set_locale(prev_locale)
+}
+
+test "tray chat call T-f: close and reopen during call (chevron/icon 0, avatar scales with shell, clock advances, resets glass)" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let close_finished = signals::ref_new(0)
+  let ran_ms = signals::ref_new(1000L)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_close_finished: fn() { close_finished.v += 1 },
+    call_ran_ms: fn() { ran_ms.v },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(500.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(600.0)
+
+  let p = tray_chat_placement_default
+  // Close while in capsule-only mode.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  let dt = 1000.0 / 60.0
+  t.frame(ms=dt)
+
+  // On close frame: chevron & product icon in menu bar strip (y < panel_y) must have alpha 0.
+  let mut bar_max_a = 0.0
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, y, a) {
+        if y < p.panel_y - 1.0 && (c.w <= 25.0 && c.h <= 25.0) {
+          if a > bar_max_a { bar_max_a = a }
+        }
+      })
+      None => ()
+    }
+  })
+  debug_assert(bar_max_a <= 0.001, "T-f: chevron & product icon alpha must be 0 on close frame, got \{bar_max_a}")
+
+  // Check two mid-close frames: product icon stays 0, avatar alpha == shell alpha, avatar side == 36 * shell scale (<= 1e-6).
+  let mut checked = 0
+  for _step in 0..<25 {
+    t.frame(ms=dt)
+    let rect = host.rect_calls[host.rect_calls.length() - 1].2
+    let s = rect.2 / TRAY_CALL_W
+    if s > 0.15 && s < 0.85 && checked < 2 {
+      let mut ico_a = 0.0
+      ui::as_window(wid, fn() {
+        match ui::view_tree() {
+          Some(tr) => tr.each_drawn(fn(c, _x, y, a) {
+            if y < p.panel_y - 1.0 && c.w <= 25.0 && c.h <= 25.0 {
+              if a > ico_a { ico_a = a }
+            }
+          })
+          None => ()
+        }
+      })
+      debug_assert(ico_a <= 0.001, "T-f: no product icon during close, got \{ico_a}")
+      let av = match tray_call_avatar_box(wid) { Some(b) => b; None => panic("T-f: avatar missing mid-close") }
+      let pivot_x = p.panel_x + tray_chat_scale_pivot_x(p.icon_cx, p.panel_x) * TRAY_CHAT_WIDTH
+      let pivot_y = p.panel_y
+      let rest_x = p.panel_x + TRAY_CALL_INSET + TRAY_CALL_PAD + TRAY_CHAT_AVATAR_SIZE * 0.5
+      let rest_y = p.panel_y + TRAY_CALL_H * 0.5
+      let exp_cx = pivot_x + (rest_x - pivot_x) * s
+      let exp_cy = pivot_y + (rest_y - pivot_y) * s
+      let exp_side = TRAY_CHAT_AVATAR_SIZE * s
+      debug_assert(tray_chat_approx(av.4, s, 1e-6), "T-f: avatar alpha \{av.4} != shell alpha \{s}")
+      debug_assert(tray_chat_approx(av.0, exp_cx - exp_side * 0.5, 1e-6), "T-f: avatar scaled left \{av.0} != \{exp_cx - exp_side * 0.5} (side != 36*s)")
+      debug_assert(tray_chat_approx(av.1, exp_cy - exp_side * 0.5, 1e-6), "T-f: avatar scaled top \{av.1} != \{exp_cy - exp_side * 0.5} (side != 36*s)")
+      checked += 1
+    }
+  }
+  debug_assert(checked == 2, "T-f: checked 2 mid-close frames, got \{checked}")
+
+  t.run_for(700.0)
+  debug_assert(close_finished.v == 1, "T-f: on_close_finished called once, got \{close_finished.v}")
+
+  // Advance clock while closed, reopen -> capsule-only with updated timer.
+  ran_ms.v = 12000L
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.run_for(700.0)
+  let r_reopen = host.rect_calls[host.rect_calls.length() - 1].2
+  debug_assert(tray_chat_approx(r_reopen.2, TRAY_CALL_W, 0.5) && tray_chat_approx(r_reopen.3, TRAY_CALL_H, 0.5), "T-f reopen: capsule alone, got \{r_reopen.2}x\{r_reopen.3}")
+  let w_time = match tray_call_word_info(wid, "0:12") { Some(w) => w; None => panic("T-f reopen: missing 0:12") }
+  debug_assert(w_time.4 >= 0.95, "T-f reopen: 0:12 visible")
+
+  // Expand to capsule + glass, close all the way, reopen -> capsule alone (glass reset).
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_expand")) })
+  t.run_for(600.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(900.0)
+  debug_assert(close_finished.v == 2, "T-f: second close finished")
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(3); open_sig.set(true) }) })
+  t.run_for(700.0)
+  let r_reopen2 = host.rect_calls[host.rect_calls.length() - 1].2
+  debug_assert(tray_chat_approx(r_reopen2.2, TRAY_CALL_W, 0.5) && tray_chat_approx(r_reopen2.3, TRAY_CALL_H, 0.5), "T-f reopen after glass close: capsule alone, got \{r_reopen2.2}x\{r_reopen2.3}")
+  ui::as_window(wid, fn() {
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_expand")) is Some(_), "T-f reopen after glass close: expand button shown")
+  })
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call T-b: T6 analytic glass shrink, capsule & words fade, avatar slide, settled geometry, no relayout" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model(msgs=tray_call_long_msgs())
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let last_hits : signals::Ref[Array[(Double, Double, Double, Double)]] = signals::ref_new([])
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_hit_rects: fn(r) { last_hits.v = r },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(500.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t.run_for(600.0)
+  let p = tray_chat_placement_default
+  // Scroll up a bit while expanded and let scroll settle (keeping bottom row mounted so end_rev does not remount).
+  ui::as_window(wid, fn() { t.wheel(p.panel_x + TRAY_CHAT_WIDTH * 0.5, p.panel_y + 240.0, -30.0) })
+  t.run_for(120.0)
+
+  let rows_before = thread_rows_made.v
+  let av_before = match tray_call_avatar_box(wid) {
+    Some(b) => (b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+    None => panic("T-b: avatar not found before call")
+  }
+  let h0 = p.expanded_h
+  let t_fed = t.time()
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallCalling, "ws-personal", "sess-1", "", "", false, 0L, [], []),
+  )))
+
+  let dt = 1000.0 / 60.0
+  t.frame(ms=dt)
+  let t_f1 = t.time()
+  let rows_f1 = thread_rows_made.v
+
+  // Next frame: messages gone, pill & phone gone, composer still visible (alpha 1), avatar hasn't jumped.
+  match tray_call_word_info(wid, "Last call thread message") {
+    Some((_, _, _, _, a)) => debug_assert(a <= 0.001, "T-b f1: last msg alpha must be 0, got \{a}")
+    None => ()
+  }
+  ui::as_window(wid, fn() {
+    debug_assert(t.query(view::Role::Button, label=msg("router_chat_expand")) is None && t.query(view::Role::Button, label=msg("router_chat_restore")) is None, "T-b f1: pill gone")
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is None, "T-b f1: phone btn gone")
+  })
+  let av_f1 = match tray_call_avatar_box(wid) {
+    Some(b) => (b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+    None => panic("T-b f1: avatar not found")
+  }
+  debug_assert(tray_chat_approx(av_f1.0, av_before.0, 0.01) && tray_chat_approx(av_f1.1, av_before.1, 0.01), "T-b f1: avatar must not jump")
+
+  let composer_alpha = fn() -> Double {
+    match tray_call_composer_box(wid) {
+      Some(b) => b.4
+      None => 0.0
+    }
+  }
+  debug_assert(composer_alpha() >= 0.99, "T-b f1: composer still alpha 1 before 55ms delay")
+
+  // Determine exact spring origin (t_fed vs t_f1) from the first moving frame, then verify every frame <= 1e-3.
+  let omega = TRAY_CALL_GLASS_STIFFNESS.sqrt()
+  let mut t0 = t_fed
+  let mut calibrated = false
+  let mut checked_frames = 0
+  let mut cap_checked = 0
+  let mut words_a_190 = -1.0
+  let mut words_a_260 = -1.0
+  let mut saw_comp_zero_once_moving = false
+  let assistant_name = signals::untracked(fn() { m.assistant_name.get() })
+
+  for step in 2..<38 {
+    t.frame(ms=dt)
+    let now = t.time()
+    let last_r = host.rect_calls[host.rect_calls.length() - 1]
+    let rect = last_r.2
+    let rad = last_r.2.4
+    let moved = rect.3 < h0 - 0.5
+    if moved && !calibrated {
+      // Compare error against t_fed vs t_f1 on first moving frame.
+      let err_for = fn(orig : Double) -> Double {
+        let tau = if now - orig > TRAY_CALL_SHRINK_DELAY_MS { (now - orig - TRAY_CALL_SHRINK_DELAY_MS) / 1000.0 } else { 0.0 }
+        let pr = 1.0 - (1.0 + omega * tau) * (-omega * tau).exp()
+        let exp_h = h0 + (TRAY_CALL_H - h0) * pr
+        let d = rect.3 - exp_h
+        if d < 0.0 { -d } else { d }
+      }
+      if err_for(t_f1) < err_for(t_fed) {
+        t0 = t_f1
+      } else {
+        t0 = t_fed
+      }
+      calibrated = true
+    }
+    let elapsed = now - t0
+    let tau = if elapsed > TRAY_CALL_SHRINK_DELAY_MS { (elapsed - TRAY_CALL_SHRINK_DELAY_MS) / 1000.0 } else { 0.0 }
+    let pr = 1.0 - (1.0 + omega * tau) * (-omega * tau).exp()
+    if calibrated && pr > 0.001 && pr < 0.999 {
+      let exp_x = p.panel_x + TRAY_CALL_INSET * pr
+      let exp_w = TRAY_CHAT_WIDTH - 2.0 * TRAY_CALL_INSET * pr
+      let exp_h = h0 + (TRAY_CALL_H - h0) * pr
+      let exp_r = TRAY_CHAT_RADIUS + (TRAY_CALL_H * 0.5 - TRAY_CHAT_RADIUS) * pr
+      let px_tol = 0.001 * h0
+      debug_assert(tray_chat_approx(rect.0, exp_x, 0.01), "T-b step \{step}: x=\{rect.0} != \{exp_x}")
+      debug_assert(tray_chat_approx(rect.2, exp_w, 0.01), "T-b step \{step}: w=\{rect.2} != \{exp_w}")
+      debug_assert(tray_chat_approx((h0 - rect.3) / (h0 - TRAY_CALL_H), pr, 0.001), "T-b step \{step} (elapsed=\{elapsed}ms): P=\{(h0 - rect.3) / (h0 - TRAY_CALL_H)} != \{pr} (h=\{rect.3} exp=\{exp_h} tol=\{px_tol})")
+      debug_assert(tray_chat_approx(rad, exp_r, 0.01), "T-b step \{step}: r=\{rad} != \{exp_r}")
+      checked_frames += 1
+    }
+    if !moved {
+      debug_assert(composer_alpha() >= 0.99, "T-b step \{step}: composer alpha 1 before glass moves")
+    } else {
+      debug_assert(composer_alpha() <= 0.001, "T-b step \{step}: composer alpha 0 once glass moves")
+      saw_comp_zero_once_moving = true
+    }
+    if elapsed >= 80.0 && elapsed <= 200.0 && cap_checked < 3 {
+      let exp_cap = tray_clamp01((elapsed - TRAY_CALL_SHRINK_DELAY_MS) / TRAY_CALL_CAPSULE_FADE_MS)
+      let got_cap = tray_call_capsule_alpha(wid)
+      debug_assert(tray_chat_approx(got_cap, exp_cap, 0.02), "T-b step \{step} (elapsed=\{elapsed}ms): cap alpha=\{got_cap} != \{exp_cap}")
+      cap_checked += 1
+    }
+    if elapsed >= 180.0 && elapsed <= 198.0 {
+      words_a_190 = match tray_call_word_info(wid, assistant_name) { Some(w) => w.4; None => 0.0 }
+    }
+    if elapsed >= 255.0 && elapsed <= 275.0 && words_a_260 < 0.0 {
+      words_a_260 = match tray_call_word_info(wid, assistant_name) { Some(w) => w.4; None => 0.0 }
+    }
+  }
+  debug_assert(checked_frames >= 10, "T-b: checked >=10 analytic frames: \{checked_frames}")
+  debug_assert(cap_checked == 3, "T-b: checked 3 capsule fade frames: \{cap_checked}")
+  debug_assert(saw_comp_zero_once_moving, "T-b: composer dropped to 0 once moving")
+  debug_assert(words_a_190 <= 0.01, "T-b: name alpha at ~190ms must be 0, got \{words_a_190}")
+  debug_assert(words_a_260 >= 0.99, "T-b: name alpha at ~260ms must be 1, got \{words_a_260}")
+  debug_assert(t0 == t_fed, "T-b: spring origin was t_f1 (\{t_f1}) rather than t_fed (\{t_fed})")
+
+  // Settled checks
+  t.run_for(300.0)
+  let av_end = match tray_call_avatar_box(wid) {
+    Some(b) => b
+    None => panic("T-b settled: avatar not found")
+  }
+  debug_assert(tray_chat_approx(av_end.0 + av_end.2 * 0.5, p.panel_x + 36.0, 0.5), "T-b settled: avatar cx=\{av_end.0 + av_end.2 * 0.5}")
+  debug_assert(tray_chat_approx(av_end.1 + av_end.3 * 0.5, p.panel_y + 28.0, 0.5), "T-b settled: avatar cy=\{av_end.1 + av_end.3 * 0.5}")
+  debug_assert(tray_chat_approx(av_end.2, 36.0, 0.5) && tray_chat_approx(av_end.3, 36.0, 0.5), "T-b settled: avatar 36x36")
+
+  let last_op = host.opacity_calls[host.opacity_calls.length() - 1]
+  debug_assert(last_op == 0.0, "T-b settled: backdrop opacity must be 0, got \{last_op}")
+  debug_assert(last_hits.v == [(p.panel_x + TRAY_CALL_INSET, p.panel_y, TRAY_CALL_W, TRAY_CALL_H)], "T-b settled: hit rect mismatch")
+
+  // Three buttons & name left edge
+  let cap_left = p.panel_x + TRAY_CALL_INSET
+  let cap_right = cap_left + TRAY_CALL_W
+  let cap_cy = p.panel_y + TRAY_CALL_H * 0.5
+  let mut r_exp = (0.0, 0.0, 0.0, 0.0)
+  let mut r_mute = (0.0, 0.0, 0.0, 0.0)
+  let mut r_end = (0.0, 0.0, 0.0, 0.0)
+  ui::as_window(wid, fn() {
+    r_exp = t.get(view::Role::Button, label=msg("voice_call_expand")).rect
+    r_mute = t.get(view::Role::Button, label=msg("voice_call_mute")).rect
+    r_end = t.get(view::Role::Button, label=msg("voice_call_end")).rect
+  })
+  for r in [r_exp, r_mute, r_end] {
+    debug_assert(tray_chat_approx(r.2, 36.0, 0.5) && tray_chat_approx(r.3, 36.0, 0.5), "T-b btn 36x36")
+    debug_assert(tray_chat_approx(r.1 + r.3 * 0.5, cap_cy, 0.5), "T-b btn vertically centered")
+  }
+  debug_assert(tray_chat_approx(r_mute.0 - (r_exp.0 + r_exp.2), 8.0, 0.5), "T-b gap exp-mute == 8")
+  debug_assert(tray_chat_approx(r_end.0 - (r_mute.0 + r_mute.2), 8.0, 0.5), "T-b gap mute-end == 8")
+  debug_assert(tray_chat_approx(r_end.0 + r_end.2, cap_right - 10.0, 0.5), "T-b end right == cap_right - 10")
+  let name_info = match tray_call_word_info(wid, assistant_name) {
+    Some(w) => w
+    None => panic("T-b settled: name words not found")
+  }
+  debug_assert(tray_chat_approx(name_info.0, cap_left + 55.0, 0.5), "T-b name left=\{name_info.0} != \{cap_left + 55.0}")
+  debug_assert(thread_rows_made.v == rows_before, "T-b: thread_rows_made must not change during T6: f1_delta=\{rows_f1 - rows_before} total_delta=\{thread_rows_made.v - rows_before}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call T-c: T7 connected timer ticks, reconnecting, media error, and FedLevels does not recompute capsule" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+
+  let ran_calls = signals::ref_new(0)
+  let base_time = signals::ref_new(0.0)
+  let clock_ref : signals::Ref[() -> Double] = signals::ref_new(fn() { 0.0 })
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    call_ran_ms: fn() {
+      ran_calls.v += 1
+      let dt = (clock_ref.v)() - base_time.v
+      if dt > 0.0 { dt.to_int64() } else { 0L }
+    },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  clock_ref.v = fn() { t.time() }
+  let host = TrayChatBackdropHost::install(false)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(500.0)
+
+  base_time.v = t.time()
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(300.0)
+  debug_assert(tray_call_word_info(wid, "0:00") is Some(_), "T-c: shows 0:00 initially")
+  t.run_for(1000.0)
+  debug_assert(tray_call_word_info(wid, "0:01") is Some(_), "T-c: shows 0:01 after 1000ms")
+  t.run_for(2000.0)
+  debug_assert(tray_call_word_info(wid, "0:03") is Some(_), "T-c: shows 0:03 after +2000ms")
+
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallReconnecting, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.frame(ms=16.0)
+  debug_assert(tray_call_word_info(wid, msg("voice_call_reconnecting")) is Some(_), "T-c: shows reconnecting")
+
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedMediaError("Microphone unavailable"),
+  )))
+  t.frame(ms=16.0)
+  debug_assert(tray_call_word_info(wid, "Microphone unavailable") is Some(_), "T-c: shows media error")
+
+  // New call in CallCalling: 30 distinct FedLevels must NOT increase call_ran_ms call count.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  t.frame(ms=16.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallCalling, "ws-personal", "sess-2", "", "", false, 0L, [], []),
+  )))
+  t.run_for(400.0)
+  let calls_before = ran_calls.v
+  for i in 0..<30 {
+    let lv = (i + 1).to_double() / 30.0
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+      comma_app_state::DesktopCallAct::FedLevels(lv, 1.0 - lv),
+    )))
+    t.frame(ms=16.0)
+  }
+  debug_assert(ran_calls.v == calls_before, "T-c: FedLevels must not cause call_ran_ms recompute: before=\{calls_before} after=\{ran_calls.v}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call T-e: mute, hang up, T10 instant return, and folded thread stands at end on peek" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model(msgs=tray_call_long_msgs())
+  let fx = effects_of(m)
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  let bw_ref = signals::ref_new(comma_tokens::border_width_default)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      bw_ref.v = comma_ui::default_border_width(root)
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(500.0)
+  // Expand and scroll up (matching T-b scenario) before entering call.
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t.run_for(600.0)
+  let p = tray_chat_placement_default
+  ui::as_window(wid, fn() { t.wheel(p.panel_x + TRAY_CHAT_WIDTH * 0.5, p.panel_y + 240.0, -400.0) })
+  t.frame(ms=16.0)
+
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(600.0)
+
+  // Mute button
+  fx.clear()
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_mute")) })
+  t.frame(ms=16.0)
+  let mut saw_mute = false
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(comma_app_state::DesktopCallCmd::SetCallMuted(true))) {
+      saw_mute = true
+    }
+  }
+  debug_assert(saw_mute, "T-e: mute emits SetCallMuted(true)")
+  ui::as_window(wid, fn() {
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_unmute")) is Some(_), "T-e: mute label flips to unmute")
+  })
+
+  // Hang up button
+  fx.clear()
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_end")) })
+  t.frame(ms=16.0)
+  let mut saw_end = false
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(comma_app_state::DesktopCallCmd::HangUpCall)) {
+      saw_end = true
+    }
+  }
+  debug_assert(saw_end, "T-e: hangup emits HangUpCall")
+
+  // T10: CallIdle -> next frame returns instantly to compact panel.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  t.frame(ms=16.0)
+  let exp_comp_h = composer_toolbar_height + 2.0 * bw_ref.v
+  let exp_compact_h = TRAY_CHAT_HEADER_HEIGHT + exp_comp_h + TRAY_CHAT_COMPOSER_PAD
+  let last_r = host.rect_calls[host.rect_calls.length() - 1]
+  debug_assert(tray_chat_approx(last_r.2.2, TRAY_CHAT_WIDTH, 0.5), "T-e T10: w=340, got \{last_r.2.2}")
+  debug_assert(tray_chat_approx(last_r.2.3, exp_compact_h, 0.5), "T-e T10: h=compact_h (\{exp_compact_h}), got \{last_r.2.3}")
+  debug_assert(tray_chat_approx(last_r.2.4, TRAY_CHAT_RADIUS, 0.5), "T-e T10: radius=26, got \{last_r.2.4}")
+  ui::as_window(wid, fn() {
+    debug_assert(t.query(view::Role::Button, label=msg("router_chat_expand")) is Some(_), "T-e T10: pill back")
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is Some(_), "T-e T10: phone btn back")
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_end")) is None, "T-e T10: capsule gone")
+  })
+  let av_back = match tray_call_avatar_box(wid) {
+    Some(b) => b
+    None => panic("T-e T10: avatar not found")
+  }
+  debug_assert(tray_chat_approx(av_back.0 + av_back.2 * 0.5, p.panel_x + TRAY_CHAT_WIDTH * 0.5, 0.5), "T-e T10: avatar back at top center x")
+  debug_assert(tray_chat_approx(av_back.1 + av_back.3 * 0.5, p.panel_y + TRAY_CHAT_AVATAR_TOP + TRAY_CHAT_AVATAR_SIZE * 0.5, 0.5), "T-e T10: avatar back at top center y")
+
+  // Hover on compact panel to peek: thread must have scrolled back to its end (last message visible right above composer).
+  ui::as_window(wid, fn() { t.move_to(p.panel_x + 30.0, p.panel_y + 30.0) })
+  t.run_for(500.0)
+  let last_msg = match tray_call_word_info(wid, "Last call thread message") {
+    Some(w) => w
+    None => panic("T-e peek: last message not drawn")
+  }
+  debug_assert(last_msg.4 >= 0.95, "T-e peek: last message visible, alpha=\{last_msg.4}")
+  let comp_top = p.panel_y + exp_compact_h - exp_comp_h - TRAY_CHAT_COMPOSER_PAD
+  let last_bottom = last_msg.1 + last_msg.3 + user_bubble_pad_y
+  debug_assert(tray_chat_approx(comp_top - last_bottom, TRAY_CHAT_COMPOSER_PAD, 1.0), "T-e peek: last bubble bottom must be 10pt above composer (gap=\{comp_top - last_bottom})")
+
+  // Start a call, expand to capsule + glass, hang up, then start a new call -> must be capsule alone.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-2", "", "", false, 2000L, [], []),
+  )))
+  t.run_for(600.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_expand")) })
+  t.run_for(600.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  t.frame(ms=16.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-3", "", "", false, 3000L, [], []),
+  )))
+  t.run_for(600.0)
+  let r_new = host.rect_calls[host.rect_calls.length() - 1].2
+  debug_assert(tray_chat_approx(r_new.2, TRAY_CALL_W, 0.5) && tray_chat_approx(r_new.3, TRAY_CALL_H, 0.5), "T-e: new call after expanded hangup starts as capsule alone: \{r_new.2}x\{r_new.3}")
+  ui::as_window(wid, fn() {
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_expand")) is Some(_), "T-e: new call shows expand button (not collapse)")
+  })
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call T-d: T8 capsule over glass and composer, analytic grow, in-place fade, send without expanding, collapse" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model()
+  let fx = effects_of(m)
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let last_hits : signals::Ref[Array[(Double, Double, Double, Double)]] = signals::ref_new([])
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_hit_rects: fn(r) { last_hits.v = r },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  let bw_ref = signals::ref_new(comma_tokens::border_width_default)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      bw_ref.v = comma_ui::default_border_width(root)
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(500.0)
+  // Seed a non-empty draft in compact mode before entering call so T-d proves capsule-only blocks typing & Enter
+  // without clearing or sending the existing draft.
+  ui::as_window(wid, fn() { t.type_text("keep") })
+  t.frame(ms=16.0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(600.0)
+
+  let p = tray_chat_placement_default
+  let exp_comp_h = composer_toolbar_height + 2.0 * bw_ref.v
+  let glass_h = TRAY_CALL_INSET + TRAY_CALL_H + TRAY_CALL_INSET + exp_comp_h + TRAY_CHAT_COMPOSER_PAD
+  let final_comp_y = p.panel_y + TRAY_CALL_INSET + TRAY_CALL_H + TRAY_CALL_INSET
+
+  // While capsule-only (composer kept focus from compact mode), typing & Enter must be blocked by content_wrap.presses.
+  fx.clear()
+  ui::as_window(wid, fn() { t.type_text("z") })
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() {
+    match t.query(view::Role::TextField, label=msg("chat_send_message")) {
+      Some(s) => debug_assert(s.value == "keep", "T-d capsule-only: typing before Enter must leave draft unchanged ('keep'), got '\{s.value}'")
+      None => debug_assert(false, "T-d capsule-only: TextField must still exist in tree before Enter")
+    }
+  })
+  ui::as_window(wid, fn() { t.key(ui::key_enter) })
+  t.frame(ms=16.0)
+  let mut saw_pre_send = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, _) | comma_app_state::Effect::SendDirect(_, _, _, _) => saw_pre_send = true
+      _ => if r8_is_send_effect(e) { saw_pre_send = true }
+    }
+  }
+  debug_assert(!saw_pre_send, "T-d capsule-only: neither SendMessage nor SendDirect may fire on Enter while capsule-only")
+
+  // Click expand -> same frame button name changes to voice_call_collapse.
+  let t_click = t.time()
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_expand")) })
+  ui::as_window(wid, fn() {
+    debug_assert(t.query(view::Role::Button, label=msg("voice_call_collapse")) is Some(_), "T-d: button flips to collapse on click")
+  })
+
+  let dt = 1000.0 / 60.0
+  let omega = TRAY_CALL_GLASS_STIFFNESS.sqrt()
+  let mut checked = 0
+  let mut prev_comp_a = -1.0
+  let mut max_comp_a = 0.0
+  let mut comp_y_checked = 0
+  for step in 1..<38 {
+    t.frame(ms=dt)
+    let elapsed = t.time() - t_click
+    let tau = if elapsed > TRAY_CALL_GROW_DELAY_MS { (elapsed - TRAY_CALL_GROW_DELAY_MS) / 1000.0 } else { 0.0 }
+    let g = 1.0 - (1.0 + omega * tau) * (-omega * tau).exp()
+    if g > 0.001 && g < 0.999 {
+      let rect = host.rect_calls[host.rect_calls.length() - 1].2
+      let exp_x = p.panel_x + TRAY_CALL_INSET * (1.0 - g)
+      let exp_w = TRAY_CALL_W + 2.0 * TRAY_CALL_INSET * g
+      let exp_h = TRAY_CALL_H + (glass_h - TRAY_CALL_H) * g
+      debug_assert(tray_chat_approx(rect.0, exp_x, 0.05), "T-d step \{step}: glass x=\{rect.0} != \{exp_x}")
+      debug_assert(tray_chat_approx(rect.2, exp_w, 0.05), "T-d step \{step}: glass w=\{rect.2} != \{exp_w}")
+      debug_assert(tray_chat_approx((rect.3 - TRAY_CALL_H) / (glass_h - TRAY_CALL_H), g, 0.001), "T-d step \{step}: glass G=\{(rect.3 - TRAY_CALL_H) / (glass_h - TRAY_CALL_H)} != \{g} (h=\{rect.3} exp=\{exp_h})")
+      let cap = match tray_call_capsule_box(wid) { Some(b) => b; None => panic("T-d step \{step}: capsule missing") }
+      let exp_cap_y = p.panel_y + TRAY_CALL_INSET * g
+      debug_assert(tray_chat_approx(cap.1, exp_cap_y, 0.05), "T-d step \{step}: cap y=\{cap.1} != \{exp_cap_y}")
+      let av = match tray_call_avatar_box(wid) { Some(b) => b; None => panic("T-d step \{step}: avatar missing") }
+      let exp_av_cy = p.panel_y + TRAY_CALL_INSET * g + TRAY_CALL_H * 0.5
+      debug_assert(tray_chat_approx(av.1 + av.3 * 0.5, exp_av_cy, 0.05), "T-d step \{step}: av cy=\{av.1 + av.3 * 0.5} != \{exp_av_cy}")
+      checked += 1
+    }
+    match tray_call_composer_box(wid) {
+      Some(cb) => {
+        if prev_comp_a >= 0.0 {
+          debug_assert(cb.4 + 1e-6 >= prev_comp_a, "T-d step \{step}: composer alpha must be monotonic: \{prev_comp_a} -> \{cb.4}")
+        }
+        prev_comp_a = cb.4
+        if cb.4 > max_comp_a { max_comp_a = cb.4 }
+        if cb.4 > 0.001 {
+          debug_assert(tray_chat_approx(cb.1, final_comp_y, 0.5), "T-d step \{step}: composer top y=\{cb.1} != \{final_comp_y} (must fade in place)")
+          comp_y_checked += 1
+        }
+      }
+      None => ()
+    }
+  }
+  debug_assert(checked >= 10, "T-d: checked >=10 analytic T8 frames: \{checked}")
+  debug_assert(comp_y_checked >= 5, "T-d: checked composer in-place top on >=5 frames: \{comp_y_checked}")
+  debug_assert(max_comp_a >= 0.99, "T-d: composer alpha reached >=0.99: \{max_comp_a}")
+
+  // Settled: hit rect height == glass_h; original draft survived capsule-only typing/Enter; clear draft, then type "hi" and Enter sends without expanding to 640.
+  t.run_for(300.0)
+  debug_assert(last_hits.v.length() == 1 && tray_chat_approx(last_hits.v[0].3, glass_h, 0.5), "T-d settled: hit rect h=\{last_hits.v[0].3} != \{glass_h}")
+  ui::as_window(wid, fn() {
+    match t.query(view::Role::TextField, label=msg("chat_send_message")) {
+      Some(s) => debug_assert(s.value == "keep", "T-d after expand: original draft ('keep') must still be intact, got '\{s.value}'")
+      None => debug_assert(false, "T-d after expand: TextField must exist")
+    }
+    for _ in 0..<4 { t.backspace() }
+  })
+  t.frame(ms=16.0)
+  fx.clear()
+  ui::as_window(wid, fn() {
+    t.type_text("hi")
+  })
+  t.frame(ms=16.0)
+  let mut typed_val = ""
+  ui::as_window(wid, fn() {
+    match t.query(view::Role::TextField, label=msg("chat_send_message")) {
+      Some(s) => typed_val = s.value
+      None => ()
+    }
+  })
+  debug_assert(typed_val == "hi", "T-d: typing enters composer, got '\{typed_val}'")
+  let mut pre_send_cnt = 0
+  for e in fx {
+    if r8_is_send_effect(e) {
+      pre_send_cnt += 1
+    }
+  }
+  debug_assert(pre_send_cnt == 0, "T-d: 0 send effects before Enter, got \{pre_send_cnt}")
+  let fx_before_send = fx.length()
+  ui::as_window(wid, fn() { t.key(ui::key_enter) })
+  t.run_for(300.0)
+  let mut send_cnt = 0
+  let mut direct_hi_cnt = 0
+  let mut direct_hi_key = ""
+  for i in fx_before_send..<fx.length() {
+    let e = fx[i]
+    if r8_is_send_effect(e) {
+      send_cnt += 1
+      match e {
+        comma_app_state::Effect::SendDirect("home", "hi", k, "") if k != "" => {
+          direct_hi_cnt += 1
+          direct_hi_key = k
+        }
+        _ => panic("T-d: unexpected send effect")
+      }
+    }
+  }
+  debug_assert(send_cnt == 1 && direct_hi_cnt == 1 && direct_hi_key != "", "T-d: Enter must emit exactly 1 SendDirect(home, hi, non-empty key, ''), got send=\{send_cnt} direct=\{direct_hi_cnt} key='\{direct_hi_key}'")
+  let h_after_send = host.rect_calls[host.rect_calls.length() - 1].2.3
+  debug_assert(tray_chat_approx(h_after_send, glass_h, 0.5), "T-d: send during call keeps glass_h (\{glass_h}), got \{h_after_send}")
+
+  // Collapse: within 2 frames composer alpha == 0, glass returns to 324x56, typing ignored.
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_collapse")) })
+  t.frame(ms=dt)
+  t.frame(ms=dt)
+  let comp_a_collapsed = match tray_call_composer_box(wid) { Some(cb) => cb.4; None => 0.0 }
+  debug_assert(comp_a_collapsed <= 0.001, "T-d collapse: composer alpha 0 within 2 frames, got \{comp_a_collapsed}")
+  t.run_for(600.0)
+  let r_col = host.rect_calls[host.rect_calls.length() - 1].2
+  debug_assert(tray_chat_approx(r_col.2, TRAY_CALL_W, 0.5) && tray_chat_approx(r_col.3, TRAY_CALL_H, 0.5), "T-d collapse: glass returns to 324x56, got \{r_col.2}x\{r_col.3}")
+  fx.clear()
+  ui::as_window(wid, fn() {
+    // Attempt clicking composer area and typing while capsule-only.
+    t.press_at(p.panel_x + 160.0, final_comp_y + 18.0)
+    t.release(p.panel_x + 160.0, final_comp_y + 18.0)
+    t.type_text("x")
+    t.key(ui::key_enter)
+  })
+  t.frame(ms=16.0)
+  let mut val_after_col = ""
+  ui::as_window(wid, fn() {
+    match t.query(view::Role::TextField, label=msg("chat_send_message")) {
+      Some(s) => val_after_col = s.value
+      None => ()
+    }
+  })
+  debug_assert(val_after_col == "", "T-d collapse: typing ignored while capsule-only, got '\{val_after_col}'")
+  let mut col_send_cnt = 0
+  for e in fx {
+    if r8_is_send_effect(e) {
+      col_send_cnt += 1
+    }
+  }
+  debug_assert(col_send_cnt == 0, "T-d collapse: 0 send effects while capsule-only, got \{col_send_cnt}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call T-g: call starting while closed or already active at build opens directly as 324x56 capsule" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let cap_ratio = TRAY_CALL_H / TRAY_CALL_W
+
+  // Case 1: open == false when CallConnected arrives, then open.
+  let m1 = tray_call_model()
+  let open1 = signals::signal(false)
+  open1.set_broadcast(true)
+  let rev1 = signals::signal(0)
+  rev1.set_broadcast(true)
+  let place1 = signals::signal(tray_chat_placement_default)
+  place1.set_broadcast(true)
+  let focus1 = signals::signal(true)
+  focus1.set_broadcast(true)
+  let t1 = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host1 = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m1, fn() { open1.get() }, fn() { rev1.get() }, fn() { place1.get() }, fn() { focus1.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid1 = ui::window_open_here("tray-chat")
+  t1.frame(ms=16.0)
+  let _ = m1.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t1.frame(ms=16.0)
+  host1.rect_calls.clear()
+  ui::as_window(wid1, fn() { comma_ui::cause(fn() { rev1.set(1); open1.set(true) }) })
+  t1.frame(ms=16.0)
+  debug_assert(host1.rect_calls.length() > 0, "T-g(1): rect_calls non-empty on frame 1")
+  let r1 = host1.rect_calls[host1.rect_calls.length() - 1].2
+  debug_assert(tray_chat_approx(r1.3 / r1.2, cap_ratio, 0.001), "T-g(1): frame 1 ratio=\{r1.3 / r1.2} != \{cap_ratio}")
+  ui::window_close_here(wid1)
+  hostapi::set_host(host1.before)
+  t1.dispose()
+
+  // Case 2: CallConnected already active before building tree.
+  let m2 = tray_call_model()
+  let _ = m2.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  let open2 = signals::signal(false)
+  open2.set_broadcast(true)
+  let rev2 = signals::signal(0)
+  rev2.set_broadcast(true)
+  let place2 = signals::signal(tray_chat_placement_default)
+  place2.set_broadcast(true)
+  let focus2 = signals::signal(true)
+  focus2.set_broadcast(true)
+  let t2 = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host2 = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m2, fn() { open2.get() }, fn() { rev2.get() }, fn() { place2.get() }, fn() { focus2.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid2 = ui::window_open_here("tray-chat")
+  t2.frame(ms=16.0)
+  host2.rect_calls.clear()
+  ui::as_window(wid2, fn() { comma_ui::cause(fn() { rev2.set(1); open2.set(true) }) })
+  t2.frame(ms=16.0)
+  debug_assert(host2.rect_calls.length() > 0, "T-g(2): rect_calls non-empty on frame 1")
+  let r2 = host2.rect_calls[host2.rect_calls.length() - 1].2
+  debug_assert(tray_chat_approx(r2.3 / r2.2, cap_ratio, 0.001), "T-g(2): frame 1 ratio=\{r2.3 / r2.2} != \{cap_ratio}")
+  ui::window_close_here(wid2)
+  hostapi::set_host(host2.before)
+  t2.dispose()
+
+  set_locale(prev_locale)
+}
+
+test "tray chat call R8b-1: T8 composer hides mic button and blocks Ctrl+D during active call" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model()
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.run_for(500.0)
+
+  // Before call: composer mic button is present.
+  let mut mic_before = false
+  ui::as_window(wid, fn() {
+    mic_before = t.query(view::Role::Button, label=msg("ui_ai_voice_input")).is_some()
+  })
+  debug_assert(mic_before, "R8b-1 pre: composer mic visible before call")
+
+  // Start call and expand to T8 (capsule + glass + composer).
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(600.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_expand")) })
+  t.run_for(600.0)
+
+  // During call (empty field AND with typed text): no composer voice input button; only capsule mute button exists.
+  let mut mic_empty = false
+  let mut mute_btn = false
+  ui::as_window(wid, fn() {
+    mic_empty = t.query(view::Role::Button, label=msg("ui_ai_voice_input")).is_some()
+    mute_btn = t.query(view::Role::Button, label=msg("voice_call_mute")).is_some()
+  })
+  debug_assert(!mic_empty, "R8b-1: composer mic button must be hidden in T8 when empty")
+  debug_assert(mute_btn, "R8b-1: capsule mute button must still be visible")
+
+  // Focus composer and press Ctrl+D -> must NOT start dictation (face stays 0, no notice).
+  let notice_before = match signals::untracked(fn() { m.ui.notice.get() }) { Some(n) => n.serial; None => 0 }
+  ui::as_window(wid, fn() {
+    t.click(view::Role::TextField, label=msg("chat_send_message"))
+    t.key(key_d, mods=ui::mod_ctrl)
+  })
+  t.frame(ms=16.0)
+  let notice_after = match signals::untracked(fn() { m.ui.notice.get() }) { Some(n) => n.serial; None => 0 }
+  debug_assert(signals::untracked(fn() { dictation_face(m) }) == 0, "R8b-1: Ctrl+D during call must not start dictation")
+  debug_assert(notice_after == notice_before, "R8b-1: Ctrl+D during call must be blocked silently")
+
+  // Typing text also keeps composer mic button hidden.
+  ui::as_window(wid, fn() { t.type_text("hello") })
+  t.frame(ms=16.0)
+  let mut mic_typed = false
+  ui::as_window(wid, fn() {
+    mic_typed = t.query(view::Role::Button, label=msg("ui_ai_voice_input")).is_some()
+  })
+  debug_assert(!mic_typed, "R8b-1: composer mic button must stay hidden in T8 when text is typed")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call R8b-2: call start and phone button cancel panel-owned dictation in all 3 phases" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model()
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.run_for(500.0)
+
+  // Phase 1 (Starting): start dictation in panel, then call becomes active -> dictation cancelled.
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("ui_ai_voice_input")) })
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { dictation_face(m) }) == 1, "R8b-2 p1: dictation starting")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallCalling, "ws-personal", "sess-1", "", "", false, 0L, [], []),
+  )))
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { dictation_face(m) }) == 0, "R8b-2 p1: call start cancels starting dictation")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  t.frame(ms=16.0)
+
+  // Phase 2 (Listening / Ticket): start dictation -> Ticket -> call becomes active -> cancelled.
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("ui_ai_voice_input")) })
+  t.frame(ms=16.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { dictation_face(m) }) == 1, "R8b-2 p2: dictation listening")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-2", "", "", false, 1000L, [], []),
+  )))
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { dictation_face(m) }) == 0, "R8b-2 p2: call start cancels listening dictation")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  t.frame(ms=16.0)
+
+  // Phase 3 (Transcribing / Stop): start dictation -> Ticket -> Stop -> click phone button -> cancelled immediately.
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("ui_ai_voice_input")) })
+  t.frame(ms=16.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Stop)))
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { dictation_face(m) }) == 2, "R8b-2 p3: dictation transcribing")
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_start")) })
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { dictation_face(m) }) == 0, "R8b-2 p3: phone button cancels transcribing dictation immediately")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call R8b-3: a call's end said as a failure hands the open panel over to the main window, once an open; another failure's notice, an end with nothing said, a hang up and a closed panel never do" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model()
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let fail_sig = signals::signal(0)
+  fail_sig.set_broadcast(true)
+  let mut to_main_count = 0
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_to_main: fn() { to_main_count += 1 },
+  }
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs, call_failed=fn() { fail_sig.get() })
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.run_for(500.0)
+  let fed = fn(act : comma_app_state::DesktopCallAct) {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(act)))
+  }
+  let call = fn(phase : comma_app_state::DesktopCallPhase, session : String, connected_at : Int64) {
+    fed(comma_app_state::DesktopCallAct::FedCore(true, phase, if phase == comma_app_state::DesktopCallPhase::CallIdle { "" } else { "ws-personal" }, session, "", "", false, connected_at, [], []))
+  }
+  let bump_fail = fn() { fail_sig.set(signals::untracked(fn() { fail_sig.get() }) + 1) }
+  let fails = fn() -> Int { signals::untracked(fn() { fail_sig.get() }) }
+  let mut opens = 1
+  let reopen = fn() {
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+    t.run_for(700.0)
+    opens += 1
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(opens); open_sig.set(true) }) })
+    t.run_for(500.0)
+  }
+
+  // 3a. The panel's dial is refused before it rings (the core never calls): said, counted, handed over once. A
+  // second failure said while the panel is still open is not a second hand-over.
+  debug_assert(fails() == 0, "R8b-3a: nothing counted before any call, got \{fails()}")
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_start")) })
+  t.frame(ms=16.0)
+  debug_assert(to_main_count == 0, "R8b-3a: the press alone hands nothing over: got \{to_main_count}")
+  bump_fail()
+  t.frame(ms=16.0)
+  debug_assert(fails() == 1 && to_main_count == 1, "R8b-3a: a failure said hands over once: count \{fails()}, handed \{to_main_count}")
+  m.say("Call failed", tone=comma_app_state::NoticeTone::NoticeFailed)
+  t.frame(ms=16.0)
+  bump_fail()
+  t.frame(ms=16.0)
+  debug_assert(fails() == 2 && to_main_count == 1, "R8b-3a: once an open: count \{fails()}, handed \{to_main_count}")
+
+  // 3b. A call that stands, hung up from the panel: nothing said, nothing handed over.
+  reopen()
+  call(comma_app_state::DesktopCallPhase::CallConnected, "sess-1", 1000L)
+  t.run_for(600.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_end")) })
+  t.frame(ms=16.0)
+  call(comma_app_state::DesktopCallPhase::CallIdle, "", 0L)
+  t.frame(ms=16.0)
+  debug_assert(to_main_count == 1, "R8b-3b: a hang up must not hand over: got \{to_main_count}")
+
+  // 3c. The panel closed: a failure said then is the main window's alone, and is not handed over at the next open.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(700.0)
+  bump_fail()
+  t.frame(ms=16.0)
+  debug_assert(fails() == 3 && to_main_count == 1, "R8b-3c: a closed panel must not hand over: count \{fails()}, handed \{to_main_count}")
+  opens += 1
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(opens); open_sig.set(true) }) })
+  t.run_for(500.0)
+  debug_assert(to_main_count == 1, "R8b-3c: what failed while it was closed is not handed over as it opens: got \{to_main_count}")
+
+  // 3d. The panel's dial rings: a notice of some other failure is none of its business; the dial's own failure,
+  // said by the bridge as the call leaves, is handed over once, and the toast of it is not a second.
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_start")) })
+  t.frame(ms=16.0)
+  call(comma_app_state::DesktopCallPhase::CallCalling, "sess-2", 0L)
+  t.run_for(600.0)
+  m.say("Credits are running low", tone=comma_app_state::NoticeTone::NoticeFailed)
+  t.frame(ms=16.0)
+  debug_assert(to_main_count == 1, "R8b-3d: another failure's notice while the dial rings must not hand over: got \{to_main_count}")
+  call(comma_app_state::DesktopCallPhase::CallIdle, "", 0L)
+  m.say("Call failed", tone=comma_app_state::NoticeTone::NoticeFailed)
+  bump_fail()
+  t.frame(ms=16.0)
+  debug_assert(to_main_count == 2, "R8b-3d: the dial's failure, said, must hand over once: got \{to_main_count}")
+
+  // 3e. The call stands: neither another failure's notice during it, nor its end with nothing said, nor a notice
+  // after it hands over.
+  reopen()
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_start")) })
+  t.frame(ms=16.0)
+  call(comma_app_state::DesktopCallPhase::CallCalling, "sess-3", 0L)
+  t.run_for(600.0)
+  call(comma_app_state::DesktopCallPhase::CallConnected, "sess-3", 1000L)
+  t.run_for(600.0)
+  m.say("Credits are running low", tone=comma_app_state::NoticeTone::NoticeFailed)
+  t.frame(ms=16.0)
+  debug_assert(to_main_count == 2, "R8b-3e: another failure's notice during a call must not hand over: got \{to_main_count}")
+  call(comma_app_state::DesktopCallPhase::CallIdle, "", 0L)
+  t.frame(ms=16.0)
+  debug_assert(to_main_count == 2, "R8b-3e: a call that ends with nothing said must not hand over: got \{to_main_count}")
+  m.say("A message could not be sent", tone=comma_app_state::NoticeTone::NoticeFailed)
+  t.frame(ms=16.0)
+  debug_assert(to_main_count == 2, "R8b-3e: a notice after the call, the panel still open, must not hand over: got \{to_main_count}")
+
+  // 3f. The panel's dial let go by its own end button while it rings: nothing said, nothing handed over; nor is a
+  // dial that leaves by itself with nothing said (as one asked for elsewhere and given up there).
+  t.run_for(600.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_start")) })
+  t.frame(ms=16.0)
+  call(comma_app_state::DesktopCallPhase::CallCalling, "sess-4", 0L)
+  t.run_for(600.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_end")) })
+  t.frame(ms=16.0)
+  call(comma_app_state::DesktopCallPhase::CallIdle, "", 0L)
+  t.frame(ms=16.0)
+  debug_assert(to_main_count == 2, "R8b-3f: a dial let go by the panel's end button must not hand over: got \{to_main_count}")
+  t.run_for(600.0)
+  call(comma_app_state::DesktopCallPhase::CallCalling, "sess-5", 0L)
+  t.run_for(600.0)
+  call(comma_app_state::DesktopCallPhase::CallIdle, "", 0L)
+  t.frame(ms=16.0)
+  debug_assert(to_main_count == 2, "R8b-3f: a dial that leaves with nothing said must not hand over: got \{to_main_count}")
+
+  // 3g. A call that stood ends as a failure said (out of credits): the reason is in the main window, handed over.
+  t.run_for(600.0)
+  call(comma_app_state::DesktopCallPhase::CallConnected, "sess-6", 1000L)
+  t.run_for(600.0)
+  call(comma_app_state::DesktopCallPhase::CallIdle, "", 0L)
+  bump_fail()
+  t.frame(ms=16.0)
+  debug_assert(to_main_count == 3, "R8b-3g: a call that stood and ended as a failure said must hand over: got \{to_main_count}")
+
+  // 3h. The count put back (signing out starts the call's state over): going down is no failure; the next one is.
+  reopen()
+  let had = fails()
+  fail_sig.set(0)
+  t.frame(ms=16.0)
+  debug_assert(had > 0 && fails() == 0 && to_main_count == 3, "R8b-3h: the count put back must not hand over: had \{had}, handed \{to_main_count}")
+  bump_fail()
+  t.frame(ms=16.0)
+  debug_assert(fails() == 1 && to_main_count == 4, "R8b-3h: the first failure after it must hand over: count \{fails()}, handed \{to_main_count}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray chat call R8b-3x: a panel built after a failure was already said hands nothing over as it is built; another failure's notice right after its dial is pressed, before the core says anything of the call, hands nothing over either" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model()
+  let fail_sig = signals::signal(1)
+  fail_sig.set_broadcast(true)
+  let fails = fn() -> Int { signals::untracked(fn() { fail_sig.get() }) }
+  debug_assert(fails() == 1, "R8b-3x: one failure counted before the panel is built, got \{fails()}")
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let mut to_main_count = 0
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_to_main: fn() { to_main_count += 1 },
+  }
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs, call_failed=fn() { fail_sig.get() })
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.run_for(500.0)
+  debug_assert(to_main_count == 0, "R8b-3x: built open with a failure already counted, the panel must hand nothing over: got \{to_main_count}")
+  // The dial pressed; before the core says anything of the call, a notice of some other failure.
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_start")) })
+  t.frame(ms=16.0)
+  m.say("A message could not be sent", tone=comma_app_state::NoticeTone::NoticeFailed)
+  t.frame(ms=16.0)
+  debug_assert(to_main_count == 0, "R8b-3x: another failure's notice right after the dial is pressed must not hand over: got \{to_main_count}")
+  // (the dial's own failure, said, still does: the panel was listening all along)
+  fail_sig.set(2)
+  t.frame(ms=16.0)
+  debug_assert(fails() == 2 && to_main_count == 1, "R8b-3x: the dial's own failure, said, must hand over: count \{fails()}, handed \{to_main_count}")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray chat call R8b-4: workspace mismatch collapses call glass and expand calls on_to_main without expanding" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model()
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let mut to_main_count = 0
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_to_main: fn() { to_main_count += 1 },
+  }
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.run_for(500.0)
+
+  // Start call on ws-personal and expand to glass.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallConnected, "ws-personal", "sess-1", "", "", false, 1000L, [], []),
+  )))
+  t.run_for(600.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_expand")) })
+  t.run_for(600.0)
+  let mut expanded_before = false
+  ui::as_window(wid, fn() {
+    expanded_before = t.query(view::Role::Button, label=msg("voice_call_collapse")).is_some()
+  })
+  debug_assert(expanded_before, "R8b-4 pre: call glass expanded on matching workspace")
+
+  // Switch current workspace to ws-other -> call glass collapses back to capsule alone.
+  m.ui.workspace_id.set("ws-other")
+  t.run_for(600.0)
+  let mut collapsed_after = false
+  ui::as_window(wid, fn() {
+    collapsed_after = t.query(view::Role::Button, label=msg("voice_call_expand")).is_some()
+  })
+  debug_assert(collapsed_after, "R8b-4: workspace mismatch must collapse call glass")
+  let r_col = host.rect_calls[host.rect_calls.length() - 1].2
+  debug_assert(tray_chat_approx(r_col.2, TRAY_CALL_W, 0.5) && tray_chat_approx(r_col.3, TRAY_CALL_H, 0.5),
+    "R8b-4: glass collapsed to 324x56, got \{r_col.2}x\{r_col.3}")
+
+  // Click expand while mismatched -> calls on_to_main once and does NOT expand glass.
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("voice_call_expand")) })
+  t.run_for(300.0)
+  debug_assert(to_main_count == 1, "R8b-4: expand on mismatched workspace must call on_to_main once: got \{to_main_count}")
+  let mut still_expand_btn = false
+  ui::as_window(wid, fn() {
+    still_expand_btn = t.query(view::Role::Button, label=msg("voice_call_expand")).is_some()
+  })
+  debug_assert(still_expand_btn, "R8b-4: glass must stay collapsed when expand hands off to main")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call R8b-5: concurrent in-flight direct sends preserve earlier key when a later send fails busy" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model()
+  let fx = effects_of(m)
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.run_for(500.0)
+
+  let seen_keys : Array[String] = []
+  let take_one_direct = fn(from : Int, want_words : String, step : String) -> String {
+    let mut found = ""
+    let mut count = 0
+    for i in from..<fx.length() {
+      match fx[i] {
+        comma_app_state::Effect::SendDirect(th, words, k, rep) => {
+          debug_assert(th == "home" && words == want_words && rep == "", "\{step}: unexpected SendDirect(\{th}, \{words}, \{k}, \{rep})")
+          count += 1
+          found = k
+        }
+        comma_app_state::Effect::SendMessage(_, _) => panic("\{step}: must not emit SendMessage")
+        _ => ()
+      }
+    }
+    debug_assert(count == 1 && found != "" && !seen_keys.contains(found), "\{step}: expected exactly 1 new non-empty SendDirect key, got count=\{count} key='\{found}'")
+    seen_keys.push(found)
+    found
+  }
+
+  // Send A (key_a stays in-flight).
+  let f0 = fx.length()
+  ui::as_window(wid, fn() {
+    t.click(view::Role::TextField, label=msg("chat_send_message"))
+    t.type_text("msg A")
+    t.key(ui::key_enter)
+  })
+  t.frame(ms=16.0)
+  let key_a = take_one_direct(f0, "msg A", "R8b-5(A)")
+
+  // Send B (key_b fails busy -> restores "msg B").
+  let f1 = fx.length()
+  ui::as_window(wid, fn() {
+    t.click(view::Role::TextField, label=msg("chat_send_message"))
+    t.type_text("msg B")
+    t.key(ui::key_enter)
+  })
+  t.frame(ms=16.0)
+  let key_b = take_one_direct(f1, "msg B", "R8b-5(B)")
+  m.act(comma_app_state::AppAction::DirectSendSaid(key_b, 2, "busy"))
+  t.frame(ms=16.0)
+  debug_assert(r8_field_value(t, wid) == Some("msg B"), "R8b-5: busy restores msg B")
+
+  // User sends msg B again (key_b2 succeeds -> field becomes empty).
+  let f2 = fx.length()
+  ui::as_window(wid, fn() {
+    t.click(view::Role::TextField, label=msg("chat_send_message"))
+    t.key(ui::key_enter)
+  })
+  t.frame(ms=16.0)
+  let key_b2 = take_one_direct(f2, "msg B", "R8b-5(B2)")
+  m.act(comma_app_state::AppAction::DirectSendSaid(key_b2, 1, ""))
+  t.frame(ms=16.0)
+  debug_assert(r8_field_value(t, wid) == Some(""), "R8b-5: field empty after key_b2 ok")
+
+  // Now key_a arrives refused -> msg A must STILL be restored (not lost when key_b was sent).
+  m.act(comma_app_state::AppAction::DirectSendSaid(key_a, 2, "refused"))
+  t.frame(ms=16.0)
+  debug_assert(r8_field_value(t, wid) == Some("msg A"), "R8b-5: late refused on earlier key_a must restore msg A")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  set_locale(prev_locale)
+}
+
+test "tray chat call B-call-failed-opt: omitted call_failed adds no subscription; provided source ignores non-zero init, hands off once while open, skips closed increments, and disposes on unmount" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let fail_sig = signals::signal(3)
+  fail_sig.set_broadcast(true)
+  let to_main = signals::ref_new(0)
+  let cbs = TrayChatCallbacks::{ ..tray_chat_callbacks_noop, on_to_main: fn() { to_main.v += 1 } }
+
+  // (1) Compare live signal nodes/links delta: omitted call_failed vs provided call_failed.
+  let measure_tree = fn(with_cf : Bool) -> (Int, Int) {
+    let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+    let host = TrayChatBackdropHost::install(false)
+    let n0 = signals::live_node_count()
+    let l0 = signals::live_link_count()
+    ui::set_window_tree(fn(_wid : Int, _what : String) {
+      fn(root : view::View) {
+        if with_cf {
+          tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs, call_failed=fn() { fail_sig.get() })
+        } else {
+          tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+        }
+      }
+    })
+    let wid = ui::window_open_here("tray-cf-measure")
+    t.frame(ms=16.0)
+    let dn = signals::live_node_count() - n0
+    let dl = signals::live_link_count() - l0
+    ui::window_close_here(wid)
+    hostapi::set_host(host.before)
+    t.dispose()
+    (dn, dl)
+  }
+  // Warm up one-time process/package allocations before comparing omitted vs provided.
+  let _ = measure_tree(false)
+  let (dn_omit, dl_omit) = measure_tree(false)
+  let (dn_omit2, dl_omit2) = measure_tree(false)
+  debug_assert(dn_omit2 == dn_omit && dl_omit2 == dl_omit, "B-call-failed-opt: consecutive omitted measurements must match: first=(\{dn_omit},\{dl_omit}) second=(\{dn_omit2},\{dl_omit2})")
+  let (dn_with, dl_with) = measure_tree(true)
+  // `root.reacts(cf, ...)` adds 1 memo + 1 effect = +2 nodes, +2 links vs omitted `call_failed`.
+  debug_assert(dn_with - dn_omit == 2 && dl_with - dl_omit == 2, "B-call-failed-opt: provided call_failed must add exactly +2 nodes and +2 links vs omitted: omit=(\{dn_omit},\{dl_omit}) with=(\{dn_with},\{dl_with})")
+
+  // (2) Behavior with non-zero initial value, open increment, closed increment, and unmount disposal.
+  open_sig.set(true)
+  rev_sig.set(1)
+  to_main.v = 0
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(false)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs, call_failed=fn() { fail_sig.get() })
+    }
+  })
+  let wid = ui::window_open_here("tray-cf-beh")
+  t.run_for(500.0)
+  debug_assert(to_main.v == 0, "B-call-failed-opt: non-zero initial value (3) must not hand off: got \{to_main.v}")
+  fail_sig.set(4)
+  t.frame(ms=16.0)
+  debug_assert(to_main.v == 1, "B-call-failed-opt: +1 while open must hand off once: got \{to_main.v}")
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(700.0)
+  fail_sig.set(5)
+  t.frame(ms=16.0)
+  debug_assert(to_main.v == 1, "B-call-failed-opt: +1 while closed must not hand off: got \{to_main.v}")
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.run_for(500.0)
+  debug_assert(to_main.v == 1, "B-call-failed-opt: reopen must not retroactively hand off closed increment: got \{to_main.v}")
+  ui::window_close_here(wid)
+  t.frame(ms=16.0)
+  fail_sig.set(6)
+  t.frame(ms=16.0)
+  debug_assert(to_main.v == 1, "B-call-failed-opt: unmounted tree must not react to further increments: got \{to_main.v}")
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}

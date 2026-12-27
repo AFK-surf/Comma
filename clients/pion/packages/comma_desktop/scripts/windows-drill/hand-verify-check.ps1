@@ -140,6 +140,11 @@ try {
   Hold "the Comma started first is asked to end, once, and no other program" ($W.asked.Count -eq 1 -and $W.asked[0] -eq $W.first) $W.asked
   Hold "a neighbour and another comma.exe are left alone" (-not $W.neighbour.gone -and -not $W.other.gone -and $W.closed -notcontains $W.neighbour.Id -and $W.closed -notcontains $W.other.Id) $W.closed
 
+  $r = Try-Verify {
+    $declared = '<?xml version="1.0" encoding="utf-8"?>' + (Spec $Id $Old)
+    [IO.File]::WriteAllText((Join-Path $InstallRoot "current\sq.version"), $declared, [Text.UTF8Encoding]::new($true))
+  }
+  Hold "an installed UTF-8 nuspec with a BOM allows both restarts" ($r.receipt -and $W.starts -eq 2) $r
   $r = Try-Verify { $W.app_ends = "close" }
   Hold "a Comma that ends as its window closes is not asked again" ($r.receipt -and $W.asked.Count -eq 0) $r
   $r = Try-Verify { Remove-Item -LiteralPath (Join-Path $W.data "comma.bearer-vault.secret") }

@@ -9188,6 +9188,58 @@
         "postgres.index/cmft_turn_usages_worker_session_latest_idx=valid"
       ],
       "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "salix-20261227050000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261227050000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261227050000_create_home_spaces_and_widgets.exs",
+      "checksum": "sha256:b67a0dba3ed047f84137003d77d237e7f230587fd8d5199ecb18fdeb0556e449",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.table/home_ui_views=present",
+        "postgres.table/home_workspace_revisions=present",
+        "postgres.table/home_spaces=present",
+        "postgres.index/home_spaces_workspace_active_order_idx=valid",
+        "postgres.index/home_spaces_workspace_default_uidx=valid",
+        "postgres.table/home_widgets=present",
+        "postgres.index/home_widgets_workspace_active_order_idx=valid",
+        "postgres.index/home_widgets_space_active_order_idx=valid",
+        "postgres.index/home_widgets_loop_active_idx=valid",
+        "postgres.index/home_widgets_schedule_active_idx=valid",
+        "postgres.index/home_widgets_dismissed_builtin_idx=valid",
+        "postgres.table/home_widget_records=present",
+        "postgres.index/home_widget_records_workspace_widget_idx=valid"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "comma-20261227150000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261227150000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261227150000_add_home_spaces_desktop_flag.exs",
+      "checksum": "sha256:c641025f7816f8052569d2aa3e59ccec8e7ee71fd8b882884033dc1679d086b7",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/comma_desktop_feature_flags.home_spaces_enabled=present-nullable",
+        "postgres.column/comma_desktop_feature_flags.home_spaces_user_ids=present-nullable",
+        "postgres.column/comma_user_desktop_flags.home_spaces_enabled=present"
+      ],
+      "repair": "rerun_step"
     }
   ],
   "orderingConstraints": [

@@ -688,13 +688,19 @@ export class PointToAskController implements PointToAskProvider {
       const threadQuestion = threadMessages.findIndex(
         (m) => m.messageId === questionId
       );
+      const isAnswerForQuestion = (m: {
+        role: string;
+        sourceMessageIds?: readonly string[] | undefined;
+      }) => m.role === "assistant" && Boolean(m.sourceMessageIds?.includes(questionId));
+      const isExactAnswer = (m: {
+        role: string;
+        sourceMessageIds?: readonly string[] | undefined;
+      }) => isAnswerForQuestion(m) && !m.sourceMessageIds?.some((id) => !ids.has(id));
       const answer =
-        homeMessages.find(
-          (m) => m.role === "assistant" && m.sourceMessageIds?.includes(questionId)
-        ) ??
-        threadMessages.find(
-          (m) => m.role === "assistant" && m.sourceMessageIds?.includes(questionId)
-        );
+        homeMessages.find(isExactAnswer) ??
+        threadMessages.find(isExactAnswer) ??
+        homeMessages.find(isAnswerForQuestion) ??
+        threadMessages.find(isAnswerForQuestion);
       const draft =
         (home?.assistantDraft?.sourceMessageIds?.includes(questionId)
           ? home.assistantDraft
@@ -711,9 +717,9 @@ export class PointToAskController implements PointToAskProvider {
       view.draftText = "";
       view.activitySummary = undefined;
       if (answer) {
-        pending = undefined;
         view.status = mixed ? "mixed_done" : "answered";
         if (!mixed) {
+          pending = undefined;
           latest = answer.messageId;
           view.messages = [
             ...view.messages,

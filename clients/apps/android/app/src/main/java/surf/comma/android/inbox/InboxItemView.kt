@@ -20,6 +20,7 @@ import android.widget.TextView
 import androidx.annotation.ColorRes
 import androidx.annotation.DrawableRes
 import androidx.core.view.isVisible
+import kotlin.math.roundToInt
 import org.json.JSONObject
 import surf.comma.android.R
 import surf.comma.android.core.CoreApi
@@ -33,18 +34,35 @@ import surf.comma.android.ui.theme.DesignFonts
 import surf.comma.android.ui.theme.DesignTypography
 import surf.comma.android.ui.theme.DesignTypography.Level
 
-/** A badge's colours: its fill and its glyph, the desktop's utility 50 and 700 steps of one hue. */
-enum class InboxBadgeTone(val fill: Int, val glyph: Int) {
-    GRAY(R.color.token_inbox_badge_gray_bg, R.color.token_inbox_badge_gray_fg),
-    BRAND(R.color.token_inbox_badge_brand_bg, R.color.token_inbox_badge_brand_fg),
-    SUCCESS(R.color.token_inbox_badge_success_bg, R.color.token_inbox_badge_success_fg),
-    WARNING(R.color.token_inbox_badge_warning_bg, R.color.token_inbox_badge_warning_fg),
-    ERROR(R.color.token_inbox_badge_error_bg, R.color.token_inbox_badge_error_fg),
-    ORANGE(R.color.token_inbox_badge_orange_bg, R.color.token_inbox_badge_orange_fg),
+/** A badge's one solid colour, the desktop's. */
+enum class InboxBadgeTone(@ColorRes val color: Int) {
+    GRAY(R.color.token_inbox_badge_gray),
+    BRAND(R.color.token_inbox_badge_brand),
+    SUCCESS(R.color.token_inbox_badge_success),
+    WARNING(R.color.token_inbox_badge_warning),
+    ERROR(R.color.token_inbox_badge_error),
+    ORANGE(R.color.token_inbox_badge_orange),
+    PURPLE(R.color.token_inbox_badge_purple),
+    PINK(R.color.token_inbox_badge_pink),
+}
+
+/** How a badge's glyph makes the badge: always one solid shape, never a round glyph in a second disc. */
+enum class InboxBadgeShape(val glyphDp: Float) {
+    /** A glyph of any shape, small on a disc of the tone. */
+    DISC(10f),
+    /** A round filled glyph, the badge whole, its sign cut out of it: its round fills 20 of its 24 box. */
+    ROUND(InboxAvatarView.BADGE_DP * 24f / 20f),
+    /** A glyph with no ground at all: a loader's spokes. */
+    BARE(14f),
 }
 
 /** What happened, as a filled glyph on the avatar's corner. [spins] turns it while motion is on: work under way. */
-data class InboxBadge(val icon: Int, val tone: InboxBadgeTone, val spins: Boolean = false)
+data class InboxBadge(
+    val icon: Int,
+    val tone: InboxBadgeTone,
+    val shape: InboxBadgeShape = InboxBadgeShape.DISC,
+    val spins: Boolean = false,
+)
 
 /** Who a notification is from: a person's face, or the mark of the app or Agent that did it. */
 sealed interface InboxAvatar {
@@ -308,8 +326,11 @@ internal class InboxAvatarView(context: Context) : FrameLayout(context) {
             }
         }
         this.badge = badge
-        glyph = badge?.let { context.getDrawable(it.icon)?.mutate()?.apply { setTint(context.getColor(it.tone.glyph)) } }
-        fill.color = badge?.let { context.getColor(it.tone.fill) } ?: 0
+        val page = context.getColor(R.color.token_bg_primary)
+        val tone = badge?.let { context.getColor(it.tone.color) } ?: 0
+        val disc = badge?.shape == InboxBadgeShape.DISC
+        glyph = badge?.let { context.getDrawable(it.icon)?.mutate()?.apply { setTint(if (disc) page else tone) } }
+        fill.color = if (disc) tone else page
         invalidate()
     }
 
@@ -329,10 +350,15 @@ internal class InboxAvatarView(context: Context) : FrameLayout(context) {
         super.dispatchDraw(canvas)
         canvas.drawCircle(cx, cy, context.dp(CUT_RADIUS_DP).toFloat(), cut)
         canvas.restoreToCount(layer)
-        canvas.drawCircle(cx, cy, context.dp(BADGE_DP).toFloat() / 2f, fill)
+        when (badge.shape) {
+            InboxBadgeShape.DISC -> canvas.drawCircle(cx, cy, context.dp(BADGE_DP) / 2f, fill)
+            // The page's colour, which the glyph's sign shows whatever the row's ground is.
+            InboxBadgeShape.ROUND -> canvas.drawCircle(cx, cy, context.dp(BADGE_SIGN_DP) / 2f, fill)
+            InboxBadgeShape.BARE -> Unit
+        }
         if (glyph == null) return
-        val half = context.dp(BADGE_GLYPH_DP) / 2
-        glyph.setBounds((cx - half).toInt(), (cy - half).toInt(), (cx + half).toInt(), (cy + half).toInt())
+        val half = (badge.shape.glyphDp * resources.displayMetrics.density / 2f).roundToInt()
+        glyph.setBounds(cx.toInt() - half, cy.toInt() - half, cx.toInt() + half, cy.toInt() + half)
         val turning = badge.spins && motionOn()
         if (turning) {
             canvas.save()
@@ -350,7 +376,7 @@ internal class InboxAvatarView(context: Context) : FrameLayout(context) {
 
     companion object {
         const val BADGE_DP = 16
-        const val BADGE_GLYPH_DP = 14
+        private const val BADGE_SIGN_DP = 12
         /** The hole around the badge: 2dp of whatever is behind the row. */
         const val CUT_RADIUS_DP = 10
         private const val TURN_MS = 1000L

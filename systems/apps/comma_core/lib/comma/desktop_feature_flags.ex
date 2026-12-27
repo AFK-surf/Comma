@@ -6,10 +6,11 @@ defmodule Comma.DesktopFeatureFlags do
   alias Comma.Repo
   alias SystemsRuntime.Server
 
-  @lists ~w(proactivity_user_ids proactive_image_user_ids proactive_demo_user_ids point_to_ask_user_ids)a
+  @lists ~w(proactivity_user_ids proactive_image_user_ids proactive_demo_user_ids point_to_ask_user_ids home_spaces_user_ids)a
   @switches ~w(proactivity_enabled proactivity_lane_f_enabled proactivity_lane_tr_enabled
-    proactive_image_enabled proactive_image_allow_tenant_pool proactive_demo_enabled point_to_ask_enabled)a
-  @off ~w(proactivity_enabled proactive_image_allow_tenant_pool point_to_ask_enabled)a
+    proactive_image_enabled proactive_image_allow_tenant_pool proactive_demo_enabled point_to_ask_enabled
+    home_spaces_enabled)a
+  @off ~w(proactivity_enabled proactive_image_allow_tenant_pool point_to_ask_enabled home_spaces_enabled)a
   @keys @lists ++ @switches
   @names Map.new(@keys, &{Atom.to_string(&1), &1})
   @ttl 5_000
@@ -93,14 +94,16 @@ defmodule Comma.DesktopFeatureFlags do
     q =
       from(f in @table,
         where: f.user_id == ^id,
-        select: {f.proactivity_enabled, f.point_to_ask_enabled}
+        select: {f.proactivity_enabled, f.point_to_ask_enabled, f.home_spaces_enabled}
       )
 
-    with {p, a} <- read(&Repo.one(q, &1)), do: {p == true, a == true}, else: (_ -> {false, false})
+    with {p, a, h} <- read(&Repo.one(q, &1)),
+         do: {p == true, a == true, h == true},
+         else: (_ -> {false, false, false})
   rescue
-    _ -> {false, false}
+    _ -> {false, false, false}
   catch
-    _, _ -> {false, false}
+    _, _ -> {false, false, false}
   end
 
   defp load_user(id) do
@@ -149,11 +152,14 @@ defmodule Comma.DesktopFeatureFlags do
     end
   end
 
-  @personal ~w(proactivity_enabled point_to_ask_enabled)
+  @personal ~w(proactivity_enabled point_to_ask_enabled home_spaces_enabled)
+
+  def home_spaces_enabled?(user_or_id),
+    do: Comma.HomeSpaces.Availability.enabled_for?(user_or_id)
 
   def update_personal(%{"kind" => "guest"}, _attrs), do: {:error, :forbidden}
 
-  def update_personal(%{"id" => id}, attrs) when is_map(attrs) and map_size(attrs) in 1..2 do
+  def update_personal(%{"id" => id}, attrs) when is_map(attrs) and map_size(attrs) in 1..3 do
     if Enum.all?(attrs, fn {key, v} -> key in @personal and is_boolean(v) end) do
       fields = Enum.map(Map.keys(attrs), &Map.fetch!(@names, &1))
       now = SystemsClock.timestamp(:utc_datetime_usec)
@@ -167,6 +173,7 @@ defmodule Comma.DesktopFeatureFlags do
             user_id: u.id,
             proactivity_enabled: ^Map.get(attrs, "proactivity_enabled", false),
             point_to_ask_enabled: ^Map.get(attrs, "point_to_ask_enabled", false),
+            home_spaces_enabled: ^Map.get(attrs, "home_spaces_enabled", false),
             updated_at: ^now
           }
         )
@@ -195,7 +202,7 @@ defmodule Comma.DesktopFeatureFlags do
   end
 
   defp personal?(id, switch) do
-    {p, a} =
+    {p, a, h} =
       if Repo.in_transaction?(),
         do: query_personal(id),
         else: cached({:personal, id}) || Server.call(__MODULE__, {:personal, id}, 1_500)
@@ -203,6 +210,7 @@ defmodule Comma.DesktopFeatureFlags do
     case switch do
       :proactivity_enabled -> p
       :point_to_ask_enabled -> a
+      :home_spaces_enabled -> h
       _ -> false
     end
   rescue

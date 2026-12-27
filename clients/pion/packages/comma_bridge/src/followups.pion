@@ -87,6 +87,8 @@ struct FollowLink {
   // What the Tasks' cards wear and their Workers' steps, the list's read as last told, and the drops not saved as
   // last counted.
   mut meta_seen : Array[comma_app_state::TaskMeta]
+  mut mini_apps_ver : (Int, Int, Int)
+  mut mini_apps_seen : Array[(String, comma_app_state::TaskMiniApp)]
   mut bans_seen : Option[Array[(String, String)]]
   mut steps_seen : Array[(String, String)]
   mut marks_seen : Array[(String, Int64, Bool)]
@@ -168,6 +170,8 @@ fn FollowLink::new() -> FollowLink {
     bot_joined_seq_seen: 0,
     paging_seen: comma_app_state::TaskPaging::{ has_more: false, loading_more: false },
     meta_seen: [],
+    mini_apps_ver: (-1, -1, -1),
+    mini_apps_seen: [],
     bans_seen: None,
     steps_seen: [],
     marks_seen: [],
@@ -229,6 +233,8 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.bot_joined_seq_seen = 0
   self.paging_seen = comma_app_state::TaskPaging::{ has_more: false, loading_more: false }
   self.meta_seen = []
+  self.mini_apps_ver = (-1, -1, -1)
+  self.mini_apps_seen = []
   self.bans_seen = None
   self.steps_seen = []
   self.marks_seen = []
@@ -1550,6 +1556,7 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
       self.fed(comma_app_state::MoreFeed::TaskMeta(metas))
     }
   }
+  self.publish_task_mini_apps()
   // The running Tasks' Workers, followed while the Tasks page shows their cards, or always on the desktop as the
   // Notch follows them (NotchTaskSync.tsx), and each one's step in the reader's words (TaskSteps).
   let route = signals::untracked(fn() { self.model.route.get() })

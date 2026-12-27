@@ -210,6 +210,8 @@ pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, e
     }
     holder_mounted.v = true
     signals::untracked(fn() {
+      // (a surface of its own over what it is opened from: off the chrome's ink, as light or dark as it)
+      let back_in = leave_chrome()
       let h = layer.holder(anchor)
       // (its submenus close with it, however it closes)
       let subs : Array[SubmenuGroup] = []
@@ -255,6 +257,7 @@ pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, e
           None => ()
         }
       })
+      back_in()
     })
   }
   anchor.reacts(fn() { cm.open.get() }, fn(open : Bool) {

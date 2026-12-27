@@ -61,6 +61,7 @@ import {
 } from "../activeWorkspace";
 import { useCommaAuth } from "../auth-context";
 import { useCommaClientSettings } from "../commaClientSettings";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
 import { UserAvatar } from "../UserAvatar";
 import { useProfileAvatarUrl } from "../useProfileAvatarUrl";
 import {
@@ -112,6 +113,7 @@ const sidebarItems: Record<SidebarNavItemId, SidebarItem> = {
  */
 export function SidebarChrome() {
   const messages = useCommaMessages();
+  const homeSpaces = useHomeSpacesEnabled();
   const { settings, update } = useCommaClientSettings();
   const inboxUnread = useInboxTabUnread();
   const { isGuest = false } = useCommaAuth();
@@ -165,8 +167,16 @@ export function SidebarChrome() {
     [messages, router]
   );
 
+  const accountMenu = (
+    <SidebarAccountMenu {...(!isGuest ? { onCreateTeam: openCreateTeam } : {})} />
+  );
   return (
-    <div className="comma-sidebar-body flex min-h-0 flex-1 flex-col items-center justify-between py-md">
+    <div
+      className={cx(
+        "comma-sidebar-body flex min-h-0 flex-1 flex-col items-center justify-between",
+        homeSpaces ? "pt-xs pb-(--comma-chrome-footer-inset)" : "py-md"
+      )}
+    >
       <div className="flex w-full flex-col items-center gap-xs">
         <nav
           aria-label={messages.nav_primary()}
@@ -204,9 +214,21 @@ export function SidebarChrome() {
           })}
         </nav>
       </div>
-      <div className="flex w-full flex-col items-center gap-xs">
+      <div
+        className={cx(
+          "flex w-full flex-col items-center",
+          homeSpaces ? "gap-md" : "gap-xs"
+        )}
+      >
         {!isGuest ? <SidebarCallItem /> : null}
-        <SidebarAccountMenu {...(!isGuest ? { onCreateTeam: openCreateTeam } : {})} />
+        {homeSpaces ? (
+          // On the middle line of a page's sidebar footer.
+          <div className="flex h-(--comma-chrome-footer-height) w-full items-center">
+            {accountMenu}
+          </div>
+        ) : (
+          accountMenu
+        )}
       </div>
       {creatingTeam ? (
         <CreateTeamWorkspaceDialog

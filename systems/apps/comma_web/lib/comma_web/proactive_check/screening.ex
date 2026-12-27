@@ -1576,7 +1576,9 @@ defmodule CommaWeb.ProactiveCheck.Screening do
     addr = mail_addressing(item)
 
     display_facts =
-      if is_map(facts), do: Map.drop(facts, ~w(userNames channelNames botUserIds)), else: facts
+      if is_map(facts),
+        do: Map.drop(facts, ~w(userNames channelNames botUserIds attendees)),
+        else: facts
 
     mentioned_others =
       ProactiveAttentionSource.mentioned_other_users(item, facts, member_identity)

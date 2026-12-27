@@ -9,10 +9,15 @@ import {
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type { ChatMessagePart } from "@comma/chat-contract";
 import { showsDynamicUiVersion } from "@comma/chat-contract/dynamic-ui-level";
-import { isDeclarativeViewPayload } from "@comma/chat-contract/dynamic-ui-view";
+import {
+  isDeclarativeViewPayload,
+  isTileSize,
+  type ViewSize,
+} from "@comma/chat-contract/dynamic-ui-view";
 import { DeclarativeUiView } from "./DeclarativeUiView";
 import { supportsDynamicUiWidgets } from "../../../nativePlatformActions";
 import { Button } from "@comma/ui/components/Button";
+import { cx } from "@comma/ui/components/utils";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import { ClockIcon, CircleInfoIcon, TrainIcon } from "@comma/ui/components/icons";
 import { useCommaUiThemeName } from "../../commaUiTheme";
@@ -63,6 +68,22 @@ type Props = {
   live: boolean;
   groupId: string;
   workspaceId: string;
+  /**
+   * Where the widget is drawn: a chat message unless the host says otherwise. In a
+   * Home tile (`regular`, `large`) the host is a flex column that bounds its height
+   * and a request goes straight to the composer; its colours are the host's
+   * scoped tokens.
+   */
+  size?: ViewSize;
+  /** Opens a tile's widget as a workspace. */
+  onExpand?: () => void;
+  /** The host's region has a colour of its own, a Space's: a view's drawings take it. */
+  themed?: boolean;
+  /**
+   * What the widget's answers are kept under, its content unless said. A Home widget
+   * gives its own id, so they outlive each new version of its view.
+   */
+  stateId?: string;
 };
 /** A running frame: how to take its place, and whether its widget is in view now. */
 type Running = { release: (inView: boolean) => void; inView: () => boolean };
@@ -113,7 +134,16 @@ export function DynamicUiWidget(props: Props) {
   return <NativeDynamicUiWidget {...props} />;
 }
 
-function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
+function NativeDynamicUiWidget({
+  part,
+  live,
+  groupId,
+  workspaceId,
+  size = "chat",
+  onExpand,
+  themed,
+  stateId = part.contentId,
+}: Props) {
   const messages = useCommaMessages();
   const locale = useCommaLocale();
   const localeRef = useRef(locale);
@@ -160,13 +190,7 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
   const conversationId = part.conversationId || fileSource?.conversationId || "";
   const user = snapshot.principal?.userId;
   const stateKey = user
-    ? JSON.stringify([
-        "comma-ui:1",
-        session.apiBaseUrl,
-        user,
-        workspaceId,
-        part.contentId,
-      ])
+    ? JSON.stringify(["comma-ui:1", session.apiBaseUrl, user, workspaceId, stateId])
     : undefined;
   const loadScope = JSON.stringify([
     stateKey,
@@ -194,7 +218,17 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
         }
       : null
   );
-  const payload = load?.status === "ready" ? load.ui : undefined;
+  const loaded = load?.status === "ready" ? load.ui : undefined;
+  // A widget written anew shows its last version until the next one is here.
+  const lastShown = useRef<{ key: string | undefined; ui: typeof loaded }>(undefined);
+  if (loaded) lastShown.current = { key: stateKey, ui: loaded };
+  const payload =
+    loaded ??
+    (load?.status !== "failed" &&
+    stateKey !== undefined &&
+    lastShown.current?.key === stateKey
+      ? lastShown.current?.ui
+      : undefined);
   // What this widget saved before, as the core keeps it for the account: every
   // window that shows the widget sees a save at once.
   const { value: saved, error: savedError } = useTopic(
@@ -685,14 +719,25 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
     }
   }, [savedCards]);
 
+  const addToChat = (words: string) =>
+    draft?.(
+      `${words}${part.originTaskId ? `\n\n[Continue original task](comma:task/${part.originTaskId})` : ""}\n\n> ${part.summary.replaceAll("\n", "\n> ")}`,
+      part.messageId
+    );
+
   return (
     <div
       ref={ref}
-      className="comma-chat-widget relative"
+      className={cx(
+        "comma-chat-widget relative",
+        isTileSize(size) && "flex min-h-0 flex-1 flex-col"
+      )}
       data-testid="dynamic-ui-widget"
       style={{
         minHeight:
-          !mounted && !nativeDeclarative && reading && !failure ? height : undefined,
+          !mounted && !nativeDeclarative && reading && !failure && !isTileSize(size)
+            ? height
+            : undefined,
       }}
     >
       {declarativeReady && isDeclarativeViewPayload(payload) ? (
@@ -700,10 +745,13 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
           key={`${stateKey}:${attempt}`}
           payload={payload}
           savedStateJson={resolvedSaved?.state}
+          size={size}
           locale={locale}
           timeZone={viewerTimeZone()}
           onSaveState={(next) => save.current("state", next)}
-          onRequest={setProposal}
+          onRequest={size === "chat" || !draft ? setProposal : addToChat}
+          onExpand={onExpand}
+          themed={themed}
           onOpenLink={(url) => openLinkRef.current?.(url)}
           onError={(reason) => setError({ kind: "display", reason })}
         />
@@ -766,10 +814,7 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
           <Button
             isDisabled={!draft}
             onPress={() => {
-              draft?.(
-                `${proposal}${part.originTaskId ? `\n\n[Continue original task](comma:task/${part.originTaskId})` : ""}\n\n> ${part.summary.replaceAll("\n", "\n> ")}`,
-                part.messageId
-              );
+              addToChat(proposal);
               setProposal("");
             }}
           >

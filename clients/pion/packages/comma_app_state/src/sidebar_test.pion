@@ -91,6 +91,7 @@ test "sidebar tabs: their window closed, a kept conversation showing a web page 
   let m = AppModel::new(tasks=[])
   let act = fn(a : SidebarAct) { let _ = m.dispatch(AppAction::Sidebar(a)) }
   let histories = fn(on : String) { let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("sessionHistoryEnabled", on)))) }
+  let boards = fn(on : String) { let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("whiteboardEnabled", on)))) }
   let mixed = fn(conv : String) {
     side_to(m, conv)
     act(SidebarAct::OpenTask("t-w"))
@@ -99,6 +100,7 @@ test "sidebar tabs: their window closed, a kept conversation showing a web page 
     side_page(m, "example.com/" + conv)
   }
   histories("true")
+  boards("true")
   mixed("t-history")
   // (the tab over the page closed: the page is shown, no other tab is the one shown last)
   side_to(m, "t-task")
@@ -328,4 +330,29 @@ test "screen handed back: a message that could not go is said to the person; one
   let _ = m.dispatch(AppAction::DirectSendSaid(screen_return_key + "2", 2, "refused"))
   let q = m.ui.notice_queue.untracked()
   debug_assert(q.length() == 1 && q[0].said == "remote_screen_control_released", "said")
+}
+
+test "Carbon R4 P2: sidebar_items filters SideTab::Board when whiteboardEnabled is false" {
+  let m = AppModel::new(tasks=[])
+  side_to(m, "t-wb")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenTask("t-sub")))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenBoard("wb_t_wb", "Whiteboard")))
+  // whiteboardEnabled is false by default -> SideTab::Board must be filtered out of sidebar_items()
+  let mut has_board_off = false
+  for it in m.sidebar_items() {
+    match it {
+      SidebarItem::SideMore(SideTab::Board(_)) => has_board_off = true
+      _ => ()
+    }
+  }
+  debug_assert(!has_board_off, "SideTab::Board filtered when whiteboardEnabled is false")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("whiteboardEnabled", "true"))))
+  let mut has_board_on = false
+  for it in m.sidebar_items() {
+    match it {
+      SidebarItem::SideMore(SideTab::Board(_)) => has_board_on = true
+      _ => ()
+    }
+  }
+  debug_assert(has_board_on, "SideTab::Board visible when whiteboardEnabled is true")
 }

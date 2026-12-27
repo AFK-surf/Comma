@@ -35,6 +35,13 @@ const platformSchema = lazySchema(() =>
     )
 );
 
+const attendeeWireSchema = lazySchema(() =>
+  z.object({
+    name: z.string().optional(),
+    email: z.string().optional(),
+  })
+);
+
 const upcomingMeetingWireSchema = lazySchema(() =>
   z.object({
     id: z.string().min(1),
@@ -42,6 +49,7 @@ const upcomingMeetingWireSchema = lazySchema(() =>
     start_at: z.string().min(1),
     end_at: z.string().min(1),
     attendee_count: z.number().int().nonnegative().default(0),
+    attendees: z.array(attendeeWireSchema).optional().default([]),
     meeting_url: maybeString(),
     meeting_platform: platformSchema,
     meet_code: maybeString(),
@@ -93,6 +101,10 @@ function toMeeting(
     startAt: wire.start_at,
     endAt: wire.end_at,
     attendeeCount: wire.attendee_count,
+    attendees: wire.attendees.slice(0, 4).map((a) => ({
+      ...(a.name ? { name: a.name } : {}),
+      ...(a.email ? { email: a.email } : {}),
+    })),
     meetingUrl: wire.meeting_url,
     meetingPlatform: wire.meeting_platform,
     meetCode: wire.meet_code,

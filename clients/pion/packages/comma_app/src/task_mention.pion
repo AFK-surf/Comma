@@ -167,9 +167,9 @@ fn Mention::face(self : Mention) -> MentionFace {
 /// its hover card while `preview`.
 pub fn inline_task_node(parent : view::View, t : comma_app_state::TaskItem, on_bubble~ : Bool = true, model? : comma_app_state::AppModel, preview~ : Bool = true) -> view::View {
   let m = match model {
-    Some(m) => m
-    None => {
-      let still = MentionFace::{ item: t, meta: None, titled: t.title != "", archived: false, lost: false }
+    Some(m) if t.id != "" => m
+    _ => {
+      let still = MentionFace::{ item: t, meta: None, titled: t.title != "", archived: false, lost: t.id == "" }
       return parent.box(fn(c : view::View) { mention_look(c, fn() { still }, false, on_bubble) })
     }
   }
@@ -183,7 +183,7 @@ pub fn inline_task_node(parent : view::View, t : comma_app_state::TaskItem, on_b
         let _ = slot.box(fn(c : view::View) { mention_look(c, face, false, on_bubble) })
         return
       }
-      let chip = plain_button(slot, fn() { face().item.title }, fn() { open_task_in(Some(m), x.id) }, fn(c : view::View) { mention_look(c, face, true, on_bubble) })
+      let chip = plain_button(slot, fn() { face().item.title }, tray_then_main(slot, fn() { open_task_in(Some(m), x.id) }), fn(c : view::View) { mention_look(c, face, true, on_bubble) })
       // (`:focus-visible`: 2px border-brand, 2 out)
       let _ = chip.focus_ring(view::Live::By(fn() { Some((2.0, 2.0, comma_ui::colors().border_brand)) }))
       match (mention_route.untracked(slot), layer_over(slot, None)) {
@@ -360,8 +360,24 @@ struct BubbleMention {
   link : String
 }
 
-fn BubbleMention::new(v : view::View, model : comma_app_state::AppModel, id : String) -> BubbleMention {
-  BubbleMention::{ mention: Mention::new(v, model, mention_unsaid(id)), link: task_link_of(id) }
+// Invar joins adjacent runs with the same href. Give a repeated reference its own anchor, keeping its
+// actual Task id in Mention for every action, including keyboard activation and context menus.
+fn bubble_mentions(v : view::View, model : Option[comma_app_state::AppModel], pieces : Array[SaidPiece]) -> Array[BubbleMention] {
+  let out : Array[BubbleMention] = []
+  let m = match model { Some(m) => m; None => return out }
+  let seen : Map[String, Bool] = Map::new()
+  for p in pieces {
+    match p {
+      SaidPiece::SaidTask(title, id) => {
+        let link = task_link_of(id) + (if seen.contains(id) { "#" + out.length().to_string() } else { "" })
+        seen.set(id, true)
+        let said = comma_app_state::TaskItem::{ ..mention_unsaid(id), title }
+        out.push(BubbleMention::{ mention: Mention::new(v, m, said), link })
+      }
+      _ => ()
+    }
+  }
+  out
 }
 
 // (a Task its message says nothing of but its id)

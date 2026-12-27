@@ -51,6 +51,7 @@ pub struct BoardAsset {
   pub source_conversation_id : String
   pub source_message_id : String
   pub source_attachment_index : Int
+  pub source_blob_uuid : String
 }
 
 ///|
@@ -61,6 +62,7 @@ pub fn BoardAsset::empty() -> BoardAsset {
     source_conversation_id: "",
     source_message_id: "",
     source_attachment_index: 0,
+    source_blob_uuid: "",
   }
 }
 
@@ -743,13 +745,17 @@ fn opt_int_json(v : Option[Int]) -> json::Json {
 
 ///|
 pub fn encode_node_json(n : BoardNode) -> json::Json {
-  let asset = json::Json::obj([
+  let asset_fields : Array[(String, json::Json)] = [
     ("file_path", json::Json::Str(n.asset.file_path)),
     ("mime_type", json::Json::Str(n.asset.mime_type)),
     ("source_conversation_id", json::Json::Str(n.asset.source_conversation_id)),
     ("source_message_id", json::Json::Str(n.asset.source_message_id)),
     ("source_attachment_index", json::Json::Int(n.asset.source_attachment_index.to_int64())),
-  ])
+  ]
+  if n.asset.source_blob_uuid != "" {
+    asset_fields.push(("source_blob_uuid", json::Json::Str(n.asset.source_blob_uuid)))
+  }
+  let asset = json::Json::obj(asset_fields)
   let crop = json::Json::obj([
     ("u0", json::Json::Float(n.crop.u0)),
     ("v0", json::Json::Float(n.crop.v0)),
@@ -932,6 +938,7 @@ pub fn decode_node_json(v : json::Json) -> Result[BoardNode, String] {
       source_conversation_id: j_str(a, "source_conversation_id", ""),
       source_message_id: j_str(a, "source_message_id", ""),
       source_attachment_index: j_int(a, "source_attachment_index", 0),
+      source_blob_uuid: j_str(a, "source_blob_uuid", ""),
     }
     None => BoardAsset::empty()
   }
@@ -1637,20 +1644,25 @@ pub fn merge_boards_at(base : BoardDoc, local : BoardDoc, remote : BoardDoc, now
   } else {
     remote.title
   }
-  let local_newer = local.updated_at_ms >= remote.updated_at_ms
   let background = if local.canvas.background == base.canvas.background {
     remote.canvas.background
-  } else if remote.canvas.background == base.canvas.background || local_newer {
+  } else if remote.canvas.background == base.canvas.background {
+    local.canvas.background
+  } else if local.updated_at_ms != remote.updated_at_ms {
+    if local.updated_at_ms > remote.updated_at_ms { local.canvas.background } else { remote.canvas.background }
+  } else if str_cmp(local.canvas.background, remote.canvas.background) >= 0 {
     local.canvas.background
   } else {
     remote.canvas.background
   }
   let show_grid = if local.canvas.show_grid == base.canvas.show_grid {
     remote.canvas.show_grid
-  } else if remote.canvas.show_grid == base.canvas.show_grid || local_newer {
+  } else if remote.canvas.show_grid == base.canvas.show_grid {
     local.canvas.show_grid
+  } else if local.updated_at_ms != remote.updated_at_ms {
+    if local.updated_at_ms > remote.updated_at_ms { local.canvas.show_grid } else { remote.canvas.show_grid }
   } else {
-    remote.canvas.show_grid
+    local.canvas.show_grid || remote.canvas.show_grid
   }
   let canvas = BoardCanvas::{ background, show_grid }
   let updated_at_ms = if local.updated_at_ms > remote.updated_at_ms { local.updated_at_ms } else { remote.updated_at_ms }
@@ -1872,6 +1884,189 @@ pub fn place_standalone_node(width : Double, height : Double, nodes : Array[Boar
 }
 
 ///|
+/// Places a newly added node centred at `(center_x, center_y)` in world coordinates:
+/// `(center_x - w * 0.5, center_y - h * 0.5)` when free; otherwise minimum-displacement spiral avoidance around that
+/// centre so the card lands in the current viewport without yanking the camera away.
+pub fn place_at_viewport_center(
+  width : Double,
+  height : Double,
+  center_x : Double,
+  center_y : Double,
+  nodes : Array[BoardNode],
+) -> (Double, Double) {
+  let w = max_d(width, 1.0)
+  let h = max_d(height, 1.0)
+  let x0 = center_x - w * 0.5
+  let y0 = center_y - h * 0.5
+  let hits = fn(px : Double, py : Double) -> Bool {
+    for n in nodes {
+      if aabb_hits_expanded(px, py, w, h, n.x, n.y, n.w, n.h, collision_margin) {
+        return true
+      }
+    }
+    false
+  }
+  if !hits(x0, y0) {
+    return (x0, y0)
+  }
+  let step = node_gap
+  for ring in 1..<33 {
+    let r = ring.to_double() * step
+    let mut best : Option[(Double, Double, Double)] = None
+    let try_pt = fn(px : Double, py : Double) {
+      if !hits(px, py) {
+        let dx = px - x0
+        let dy = py - y0
+        let d2 = dx * dx + dy * dy
+        match best {
+          Some((_, _, bd2)) if d2 >= bd2 => ()
+          _ => best = Some((px, py, d2))
+        }
+      }
+    }
+    let mut k = -ring
+    while k <= ring {
+      let d = k.to_double() * step
+      try_pt(x0 + d, y0 - r)
+      try_pt(x0 + d, y0 + r)
+      if k > -ring && k < ring {
+        try_pt(x0 - r, y0 + d)
+        try_pt(x0 + r, y0 + d)
+      }
+      k += 1
+    }
+    match best {
+      Some((bx, by, _)) => return (bx, by)
+      None => ()
+    }
+  }
+  place_standalone_node(w, h, nodes)
+}
+
+///|
+/// Unified live-node media deduplication across surfaces (Task chat, Router chat, Properties batch apply).
+/// Matches live nodes (skipping tombstoned IDs) by `source_blob_uuid`, then `(source_message_id, source_attachment_index)`,
+/// then `file_path`.
+pub fn find_live_node_by_media(
+  doc : BoardDoc,
+  source_message_id : String,
+  source_attachment_index : Int,
+  source_blob_uuid : String,
+  file_path : String,
+) -> Option[BoardNode] {
+  let is_dead = fn(id : String) -> Bool {
+    for kv in doc.tombstones {
+      if kv.0 == id {
+        return true
+      }
+    }
+    false
+  }
+  if source_blob_uuid != "" {
+    for n in doc.nodes {
+      if !is_dead(n.id) && n.asset.source_blob_uuid == source_blob_uuid {
+        return Some(n)
+      }
+    }
+  }
+  if source_message_id != "" {
+    for n in doc.nodes {
+      if !is_dead(n.id) &&
+        n.asset.source_message_id == source_message_id &&
+        n.asset.source_attachment_index == source_attachment_index {
+        return Some(n)
+      }
+    }
+  }
+  if file_path != "" {
+    for n in doc.nodes {
+      if !is_dead(n.id) && n.asset.file_path == file_path {
+        return Some(n)
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Normalizes a media card's natural pixel dimensions `(natural_w, natural_h)` onto a consistent visual baseline
+/// (long side 420.0, each side clamped to `[160.0, 560.0]`) while preserving true aspect ratio.
+pub fn batch_grid_card_size(natural_w : Int, natural_h : Int) -> (Double, Double) {
+  let nw = if natural_w > 0 { natural_w.to_double() } else { 4.0 }
+  let nh = if natural_h > 0 { natural_h.to_double() } else { 3.0 }
+  let base = 420.0
+  if nw >= nh {
+    let h = clamp_d(base * nh / nw, 160.0, 560.0)
+    (base, h)
+  } else {
+    let w = clamp_d(base * nw / nh, 160.0, 560.0)
+    (w, base)
+  }
+}
+
+///|
+/// Figma-style deterministic batch grid layout for applying multiple media items onto a whiteboard.
+/// - Normalizes each card's size via `batch_grid_card_size` (long side 420, sides clamped to `[160, 560]`).
+/// - Columns `cols = min(4, max(1, ceil(sqrt(n))))`, gap `28.0`, top-aligned rows with row height = tallest card in row.
+/// - Empty board (`existing.length() == 0`): centers the grid around `(0, 0)`.
+/// - Non-empty board: never moves existing cards; places the batch at `(max_x + 64.0, min_y)` to the right of existing cards.
+pub fn place_batch_grid(
+  items : Array[(Int, Int)],
+  existing : Array[BoardNode],
+) -> Array[WorldRect] {
+  let n = items.length()
+  if n == 0 {
+    return []
+  }
+  let cols = if n <= 1 { 1 } else if n <= 4 { 2 } else if n <= 9 { 3 } else { 4 }
+  let gap = 28.0
+  let raw : Array[WorldRect] = []
+  let mut cur_x = 0.0
+  let mut cur_y = 0.0
+  let mut row_max_h = 0.0
+  let mut total_w = 0.0
+  let mut total_h = 0.0
+  for i in 0..<n {
+    let col = i % cols
+    if i > 0 && col == 0 {
+      cur_x = 0.0
+      cur_y = cur_y + row_max_h + gap
+      row_max_h = 0.0
+    }
+    let (cw, ch) = batch_grid_card_size(items[i].0, items[i].1)
+    let rect = WorldRect::{ x: cur_x, y: cur_y, w: cw, h: ch }
+    raw.push(rect)
+    if cur_x + cw > total_w {
+      total_w = cur_x + cw
+    }
+    if ch > row_max_h {
+      row_max_h = ch
+    }
+    if cur_y + ch > total_h {
+      total_h = cur_y + ch
+    }
+    cur_x = cur_x + cw + gap
+  }
+  let (origin_x, origin_y) = if existing.length() == 0 {
+    (-total_w * 0.5, -total_h * 0.5)
+  } else {
+    let mut max_x = existing[0].x + existing[0].w
+    let mut min_y = existing[0].y
+    for node in existing {
+      let r = node.x + node.w
+      if r > max_x { max_x = r }
+      if node.y < min_y { min_y = node.y }
+    }
+    (max_x + 64.0, min_y)
+  }
+  let out : Array[WorldRect] = []
+  for r in raw {
+    out.push(WorldRect::{ x: r.x + origin_x, y: r.y + origin_y, w: r.w, h: r.h })
+  }
+  out
+}
+
+///|
 /// Finds a non-overlapping world position `(x, y)` for a new node `(w, h)` starting near `(anchor_x, anchor_y)`,
 /// stepping horizontally then wrapping into rows with `gap` spacing.
 pub fn place_without_overlap(doc : BoardDoc, w : Double, h : Double, anchor_x : Double, anchor_y : Double, gap~ : Double = 32.0) -> (Double, Double) {
@@ -1969,6 +2164,7 @@ pub fn format_selection_context(doc : BoardDoc, selected_ids : Array[String]) ->
       "\"/>",
     )
   }
+  lines.push("  When the user asks to edit, restyle, or generate variations of the attached whiteboard image(s), use the attached image(s) directly as the visual reference and preserve the subject and composition unless instructed otherwise.")
   lines.push("</whiteboard_selection_context>")
   lines.push("</user-reminder>")
   lines.join("\n")

@@ -1,4 +1,5 @@
 import { MarkdownStreamDarkContext } from "@comma/ui/components/markdown-stream";
+import { useThemeScopeAttributes } from "@comma/ui/components/theme-scope";
 import { createContext, useContext, type ReactNode } from "react";
 
 export type CommaUiThemeName = "Light mode" | "Dark mode";
@@ -21,6 +22,8 @@ export function CommaUiThemeProvider({
   );
 }
 
+/** The scheme drawn here: the region's own (ThemeScope), or the app's. */
 export function useCommaUiThemeName(): CommaUiThemeName {
-  return useContext(CommaUiThemeContext);
+  const appTheme = useContext(CommaUiThemeContext);
+  return useThemeScopeAttributes()?.["data-theme"] ?? appTheme;
 }

@@ -1,0 +1,844 @@
+// macOS menu bar chat panel host (`comma_desktop`):
+// - Pure click routing (`tray_click_route`): macOS signed-in left click -> chat panel, right click -> tray menu;
+//   macOS signed-out and Windows/Linux unchanged;
+// - Pure panel placement (`tray_chat_placement`): fixed-size window anchored at screen top (covering menu bar)
+//   so the flight layer draws over the status item without moving the window frame during animation;
+// - Warm non-activating borderless clear status-level `MBPanel` lifecycle (`TrayChatHost`) with injectable
+//   `TrayChatPorts` for unit testing, plus the menu bar voice call mini capsule (`TrayCallClock`, `call_sync`)
+//   that renders the active call in the status item while the panel is closed. Hiding the warm window happens
+//   only in `on_close_finished`; destroying it happens only in `close_panel` / `host_closed`.
+
+import "base64"
+import "comma_app"
+import "comma_host"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+
+///|
+/// Window kind identity for the macOS menu bar chat panel (`comma_host::window_kind("tray-chat", ...)`).
+pub let TRAY_CHAT_WHAT : String = "tray-chat:panel"
+
+///|
+/// Which popover a tray icon click opens.
+#derive(Eq)
+pub enum TrayClickRoute {
+  TrayMenu
+  TrayChat
+}
+
+///|
+/// Pure routing table for tray icon activation (`hostapi::TrayActivate::kind`):
+/// - macOS + signed in: `"secondary"` (right click) -> existing tray menu; everything else -> chat panel.
+/// - macOS + signed out, or Windows / Linux: existing tray menu unchanged.
+pub fn tray_click_route(mac : Bool, signed_in : Bool, kind : String) -> TrayClickRoute {
+  if mac && signed_in {
+    if kind == "secondary" {
+      TrayClickRoute::TrayMenu
+    } else {
+      TrayClickRoute::TrayChat
+    }
+  } else {
+    TrayClickRoute::TrayMenu
+  }
+}
+
+///|
+/// Computes the fixed-size window and window-local geometry for the macOS menu bar chat panel from `ev`
+/// (`TrayActivate`) and optional `place` (`hostapi::tray_place()`). The window starts at the screen top (covering
+/// the menu bar strip) so the flight layer can draw the status-item icon and `^` chevron without resizing or
+/// moving the window frame during open/close/expand motion.
+pub fn tray_chat_placement(ev : hostapi::TrayActivate, place : Option[hostapi::TrayPlace]) -> comma_app::TrayChatPlacement {
+  let (icon_x, icon_y, icon_w, icon_h, work_x, work_y, work_w, work_h, dark_menubar) = match place {
+    Some(p) => {
+      let use_ev_icon = ev.w > 0.0 && ev.h > 0.0
+      let use_ev_work = ev.work_w > 0.0 && ev.work_h > 0.0
+      (
+        if use_ev_icon { ev.x } else { p.x },
+        if use_ev_icon { ev.y } else { p.y },
+        if use_ev_icon { ev.w } else { p.w },
+        if use_ev_icon { ev.h } else { p.h },
+        if use_ev_work { ev.work_x } else { p.work_x },
+        if use_ev_work { ev.work_y } else { p.work_y },
+        if use_ev_work { ev.work_w } else { p.work_w },
+        if use_ev_work { ev.work_h } else { p.work_h },
+        p.dark,
+      )
+    }
+    None => (ev.x, ev.y, ev.w, ev.h, ev.work_x, ev.work_y, ev.work_w, ev.work_h, false)
+  }
+  let panel_w = comma_app::TRAY_CHAT_WIDTH
+  let pad = comma_app::TRAY_CHAT_SHADOW_PAD
+  let s = if ev.scale > 0.0 { ev.scale } else { 1.0 }
+  let has_work = work_w > 0.0 && work_h > 0.0
+  let icon_cx_screen = icon_x + icon_w * 0.5
+  let icon_cy_screen = icon_y + icon_h * 0.5
+  let disc_cx_screen = comma_app::tray_chat_icon_rest_center(icon_cx_screen, icon_cy_screen, s).0
+  let win_y_raw = if has_work && icon_y <= work_y { icon_y } else if !has_work && icon_y >= 0.0 { 0.0 } else { icon_y }
+  let win_y = win_y_raw.floor()
+  let panel_top_screen = if has_work {
+    let bar_bottom = if icon_h > 0.0 && icon_y + icon_h > work_y { icon_y + icon_h } else { work_y }
+    bar_bottom + comma_app::TRAY_CHAT_TOP_GAP
+  } else if icon_h > 0.0 {
+    icon_y + icon_h + comma_app::TRAY_CHAT_TOP_GAP
+  } else {
+    30.0 + comma_app::TRAY_CHAT_TOP_GAP
+  }
+  let panel_x_screen_raw = if has_work {
+    let min_x = work_x + TRAY_SCREEN_MARGIN
+    let max_x = work_x + work_w - panel_w - TRAY_SCREEN_MARGIN
+    clamp_d(disc_cx_screen - panel_w * 0.5, min_x, max_x)
+  } else {
+    let raw = disc_cx_screen - panel_w * 0.5
+    if raw < 0.0 { 0.0 } else { raw }
+  }
+  // Tie-break half-pixel left (toward the status item center, since the disc sits 0.5 pt right of it):
+  // on 1x this aligns the panel center exactly with integer status items (logo sits 0.5 pt right, unavoidable at 1x);
+  // on 2x there are no half-pixel ties, so the panel center stays exact on the disc.
+  let panel_x_screen = (panel_x_screen_raw * s - 0.5).ceil() / s
+  let avail_h = if has_work {
+    (work_y + work_h - TRAY_SCREEN_MARGIN) - panel_top_screen
+  } else {
+    comma_app::TRAY_CHAT_EXPANDED_HEIGHT
+  }
+  let max_h = if avail_h < 200.0 { 200.0 } else { avail_h }
+  let expanded_h = if comma_app::TRAY_CHAT_EXPANDED_HEIGHT > max_h { max_h } else { comma_app::TRAY_CHAT_EXPANDED_HEIGHT }
+  let win_x = (panel_x_screen - pad).floor()
+  let panel_x = panel_x_screen - win_x
+  let win_w = (panel_x + panel_w + pad).ceil()
+  let panel_y = panel_top_screen - win_y
+  let win_h = (panel_y + expanded_h + pad).ceil()
+  comma_app::TrayChatPlacement::{
+    win_x,
+    win_y,
+    win_w,
+    win_h,
+    panel_x,
+    panel_y,
+    expanded_h,
+    icon_cx: icon_cx_screen - win_x,
+    icon_cy: icon_cy_screen - win_y,
+    dark_menubar,
+  }
+}
+
+fn tray_fmt_rect4(x : Double, y : Double, w : Double, h : Double) -> String {
+  "(" + comma_app::tray_chat_fmt3(x) + "," + comma_app::tray_chat_fmt3(y) + "," + comma_app::tray_chat_fmt3(w) + "," + comma_app::tray_chat_fmt3(h) + ")"
+}
+
+fn tray_chat_place_log_line(
+  ev : hostapi::TrayActivate,
+  place : Option[hostapi::TrayPlace],
+  p : comma_app::TrayChatPlacement,
+) -> String {
+  let (px, py, pw, ph, wx, wy, ww, wh) = match place {
+    Some(pl) => {
+      let use_ev_work = ev.work_w > 0.0 && ev.work_h > 0.0
+      (
+        pl.x, pl.y, pl.w, pl.h,
+        if use_ev_work { ev.work_x } else { pl.work_x },
+        if use_ev_work { ev.work_y } else { pl.work_y },
+        if use_ev_work { ev.work_w } else { pl.work_w },
+        if use_ev_work { ev.work_h } else { pl.work_h },
+      )
+    }
+    None => (0.0, 0.0, 0.0, 0.0, ev.work_x, ev.work_y, ev.work_w, ev.work_h)
+  }
+  "tray_chat_place ev=" + tray_fmt_rect4(ev.x, ev.y, ev.w, ev.h)
+    + " place=" + tray_fmt_rect4(px, py, pw, ph)
+    + " work=" + tray_fmt_rect4(wx, wy, ww, wh)
+    + " win=" + tray_fmt_rect4(p.win_x, p.win_y, p.win_w, p.win_h)
+    + " icon=(" + comma_app::tray_chat_fmt3(p.icon_cx) + "," + comma_app::tray_chat_fmt3(p.icon_cy) + ")"
+}
+
+///|
+/// JSON spec passed to `ui::window_open_here` for the borderless clear non-activating status-level tray chat panel.
+pub fn tray_chat_spec(x : Double, y : Double, w : Double, h : Double) -> String {
+  let n = fn(d : Double) { d.to_string() }
+  "{\"what\":\"" + TRAY_CHAT_WHAT + "\",\"role\":\"tray_chat\",\"title\":\"Comma\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"visible\":false,\"ignoresMouseEvents\":true,\"dismissOnOutsideClick\":true,\"minW\":1,\"minH\":1,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+}
+
+///|
+/// Whether a window showing `shows` (`ui::window_shows`) is the tray chat panel (guards against recycled window IDs).
+pub fn tray_chat_shown_as(shows : Option[String]) -> Bool {
+  match shows {
+    Some(spec) => comma_host::spec_what(spec) == TRAY_CHAT_WHAT
+    None => false
+  }
+}
+
+///|
+/// How long a call has been connected, counted on the device's steady clock from where the core's clock had it as
+/// the call was first seen connected: the core's clock stands still between its steps, and the wall clock is another
+/// clock than the one the call's start is said on.
+pub struct TrayCallClock {
+  mut at : Int64    // the connected moment this counts for (the core's clock; 0: none)
+  mut base : Int64  // the call's length as it was first seen
+  mut mono : Int64  // the steady clock then
+}
+
+pub fn TrayCallClock::new() -> TrayCallClock {
+  TrayCallClock::{ at: 0L, base: 0L, mono: 0L }
+}
+
+pub fn TrayCallClock::ran_ms(self : TrayCallClock, connected_at : Int64, core_now : Int64, mono_ms : Int64) -> Int64 {
+  if connected_at <= 0L {
+    self.at = 0L
+    return 0L
+  }
+  if self.at != connected_at {
+    self.at = connected_at
+    self.base = if core_now > connected_at { core_now - connected_at } else { 0L }
+    self.mono = mono_ms
+  }
+  let d = self.base + (mono_ms - self.mono)
+  if d > 0L { d } else { 0L }
+}
+
+///|
+/// Injectable panel & status-item operations for `TrayChatHost` (live Invar host via `tray_chat_ports()`, or fake ports in tests).
+pub struct TrayChatPorts {
+  pub open : (String) -> Int
+  pub set_frame : (Int, Double, Double, Double, Double) -> Unit
+  pub set_visible : (Int, Bool) -> Unit
+  pub focus_no_activate : (Int) -> Unit
+  pub close : (Int) -> Unit
+  pub is_open : (Int) -> Bool
+  pub set_hit_rects : (Int, Array[(Double, Double, Double, Double)]) -> Unit
+  pub ignores_mouse : (Int, Bool) -> Unit
+  pub tray_update : (hostapi::TrayUpdate) -> Bool
+  pub tray_place : () -> Option[hostapi::TrayPlace]
+  pub window_focused : (Int) -> Bool
+  pub bring_main_front : () -> Unit
+  pub call_icon : (String) -> Option[(String, Double, Bool)]
+  pub wake_after : (Double) -> Unit
+}
+
+///|
+/// Live Invar floating panel & status-item ports.
+pub fn tray_chat_ports() -> TrayChatPorts {
+  TrayChatPorts::{
+    open: fn(spec : String) { ui::window_open_here(spec) },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { hostapi::window_set_frame(wid, x, y, w, h) },
+    set_visible: fn(wid : Int, vis : Bool) { hostapi::window_set_visible(wid, vis) },
+    focus_no_activate: fn(wid : Int) { ui::window_front_here(wid, activate=false) },
+    close: fn(wid : Int) { comma_host::close_aux_window(wid) },
+    is_open: fn(wid : Int) { tray_chat_shown_as(ui::window_shows(wid)) },
+    set_hit_rects: fn(wid : Int, rects : Array[(Double, Double, Double, Double)]) { ui::window_set_hit_rects(wid, rects) },
+    ignores_mouse: fn(wid : Int, on : Bool) { comma_host::aux_window_mouse(wid, on) },
+    tray_update: fn(u : hostapi::TrayUpdate) { hostapi::tray_update(u) },
+    tray_place: fn() { hostapi::tray_place() },
+    window_focused: fn(wid : Int) { ui::window_focused_of(wid) },
+    bring_main_front: fn() { window_to_front() },
+    call_icon: fn(label : String) {
+      match comma_app::tray_call_mini_png(label) {
+        Some((png, w, whole)) => Some((base64::encode(png), w, whole))
+        None => None
+      }
+    },
+    wake_after: fn(ms : Double) { ui::wake_after(ms) },
+  }
+}
+
+let tray_chat_click_through : Array[(Double, Double, Double, Double)] = [(0.0, 0.0, 0.0, 0.0)]
+
+// Tries of one label's picture before the menu bar takes it as it is, and the wait between two (what a decode needs).
+let TRAY_CALL_ICON_TRIES : Int = 4
+let TRAY_CALL_ICON_RETRY_MS : Int64 = 100L
+
+// Active close-flight state while the call capsule is flying from the panel into the status item.
+struct TrayCallFly {
+  label : String
+  png : String
+  w : Double
+  right_edge : Double
+}
+
+///|
+/// Desktop host controller managing the macOS menu bar chat panel lifecycle, placement, hit rects, and status-item updates.
+pub struct TrayChatHost {
+  pub mut wid : Int
+  pub mut open : Bool
+  pub mut closing : Bool
+  pub mut blur_closed_at_ms : Int64
+  pub mut last_frame : (Double, Double, Double, Double)
+  pub mut last_activate_reason : String
+  pub mut last_place_log : String
+  pub mut call_shown : Option[String]
+  mut call_shown_w : Double
+  // What the call's words are as the model has them at the moment asked (None: no call): the shell's (`said_by`).
+  mut call_said : () -> Option[String]
+  mut fly : Option[TrayCallFly]
+  mut fly_restored : Bool
+  mut call_tried : Option[String]
+  mut call_tries : Int
+  mut call_retry_at : Int64
+  mut call_refused : Bool
+  // True after a flying call capsule lands so the next same-label `call_sync` schedules `wake_after`; cleared only when consumed or when normal `call_sync` draws a new label (the only two paths back to `call_shown == Some(l)`).
+  mut call_wake_due : Bool
+  mut icon_w : Double
+  pub call_clock : TrayCallClock
+  pub open_sig : signals::Signal[Bool]
+  pub open_rev_sig : signals::Signal[Int]
+  pub placement_sig : signals::Signal[comma_app::TrayChatPlacement]
+  pub call_mini_sig : signals::Signal[Option[(Double, Double, Double)]]
+  ports : TrayChatPorts
+}
+
+pub fn TrayChatHost::new(ports~ : TrayChatPorts = tray_chat_ports()) -> TrayChatHost {
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let open_rev_sig = signals::signal(0)
+  open_rev_sig.set_broadcast(true)
+  let placement_sig = signals::signal(comma_app::tray_chat_placement_default)
+  placement_sig.set_broadcast(true)
+  let call_mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(None)
+  call_mini_sig.set_broadcast(true)
+  TrayChatHost::{
+    wid: 0,
+    open: false,
+    closing: false,
+    blur_closed_at_ms: -1L,
+    last_frame: (0.0, 0.0, 0.0, 0.0),
+    last_activate_reason: "",
+    last_place_log: "",
+    call_shown: None,
+    call_shown_w: 0.0,
+    call_said: fn() { None },
+    fly: None,
+    fly_restored: false,
+    call_tried: None,
+    call_tries: 0,
+    call_retry_at: 0L,
+    call_refused: false,
+    call_wake_due: false,
+    icon_w: 0.0,
+    call_clock: TrayCallClock::new(),
+    open_sig,
+    open_rev_sig,
+    placement_sig,
+    call_mini_sig,
+    ports,
+  }
+}
+
+///|
+/// Where the host asks the call's words (`comma_app::tray_call_mini_label`'s; None: no call) as it begins to close:
+/// the model as it is at that moment, never the words of the last `call_sync`. A close may follow a change of the
+/// model within one frame (a call that ended as a failure hands the open panel to the main window at once), before
+/// that frame's `call_sync`: words kept from it would still say the call that is over.
+pub fn TrayChatHost::said_by(self : TrayChatHost, said : () -> Option[String]) -> Unit {
+  self.call_said = said
+}
+
+///|
+/// Keeps the status item saying the call while the panel is not open: `label` the call's words now (None: no call;
+/// `comma_app::tray_call_mini_label`), `wait_ms` till they change (0: they do not), `mono_ms` the steady clock.
+/// Called before each frame: it draws the capsule only as its words change (one device, one call: a picture a
+/// second, nothing asked of the server). With no window shown the frames it runs before are the call's own (its
+/// levels wake the frame); `wake_after` asks for the next second's where a window is shown.
+pub fn TrayChatHost::call_sync(self : TrayChatHost, label : Option[String], wait_ms : Int64, mono_ms : Int64) -> Unit {
+  match self.fly {
+    Some(fl) => {
+      match label {
+        None => {
+          self.fly = None
+          self.fly_restored = true
+          self.call_tried = None
+          self.call_tries = 0
+          self.call_refused = false
+          let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0, pressed=false))
+          if signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
+            comma_ui::cause(fn() { self.call_mini_sig.set(None) })
+          }
+        }
+        Some(l) => {
+          let mut cur = fl
+          let mut resized_target : Option[(Double, Double, Double)] = None
+          if l != cur.label {
+            match (self.ports.call_icon)(l) {
+              Some((png, w_new, _)) => {
+                if (w_new - cur.w).abs() <= 0.01 {
+                  cur = TrayCallFly::{ ..cur, label: l, png }
+                  self.fly = Some(cur)
+                } else {
+                  let new_len = w_new + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+                  if (self.ports.tray_update)(hostapi::TrayUpdate::new(
+                    icon_png=comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64,
+                    template=false,
+                    height=comma_app::TRAY_CALL_MINI_H,
+                    length=new_len,
+                    pressed=false,
+                  )) {
+                    cur = TrayCallFly::{ ..cur, label: l, png, w: w_new }
+                    self.fly = Some(cur)
+                    let p = signals::untracked(fn() { self.placement_sig.get() })
+                    let cy = match signals::untracked(fn() { self.call_mini_sig.get() }) {
+                      Some(prev) => prev.1
+                      None => p.icon_cy
+                    }
+                    resized_target = Some((cur.right_edge - new_len * 0.5 - p.win_x, cy, w_new))
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          let next_opt = match resized_target {
+            Some(t) => Some(t)
+            None => match (self.ports.tray_place)() {
+              Some(pl) if pl.w > 0.0 && pl.h > 0.0 => {
+                let p = signals::untracked(fn() { self.placement_sig.get() })
+                Some((pl.x + pl.w * 0.5 - p.win_x, pl.y + pl.h * 0.5 - p.win_y, cur.w))
+              }
+              _ => None
+            }
+          }
+          match next_opt {
+            Some(next_t) => {
+              let changed = match signals::untracked(fn() { self.call_mini_sig.get() }) {
+                Some(prev) => (next_t.0 - prev.0).abs() > 0.5 || (next_t.1 - prev.1).abs() > 0.5 || (next_t.2 - prev.2).abs() > 0.5
+                None => true
+              }
+              if changed {
+                comma_ui::cause(fn() { self.call_mini_sig.set(Some(next_t)) })
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      return
+    }
+    None => ()
+  }
+  match label {
+    None => {
+      self.call_tried = None
+      self.call_tries = 0
+      self.call_refused = false
+      if self.call_shown is Some(_) {
+        self.call_shown = None
+        self.call_shown_w = 0.0
+        let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0))
+      }
+    }
+    Some(l) => {
+      if self.open || self.call_refused {
+        return
+      }
+      if self.call_shown == Some(l) {
+        if self.call_wake_due {
+          self.call_wake_due = false
+          if wait_ms > 0L {
+            (self.ports.wake_after)(wait_ms.to_double() + 20.0)
+          }
+        }
+        return
+      }
+      if self.call_tried != Some(l) {
+        self.call_tried = Some(l)
+        self.call_tries = 0
+        self.call_retry_at = 0L
+      }
+      if self.call_tries >= TRAY_CALL_ICON_TRIES || mono_ms < self.call_retry_at {
+        return
+      }
+      self.call_tries += 1
+      self.call_retry_at = mono_ms + TRAY_CALL_ICON_RETRY_MS
+      let last = self.call_tries >= TRAY_CALL_ICON_TRIES
+      match (self.ports.call_icon)(l) {
+        // (a picture short of its face's mark waits for the decode; the last try's is taken as it is)
+        Some((png, w, whole)) if whole || last => {
+          if self.call_shown is None {
+            match (self.ports.tray_place)() {
+              Some(p) if p.w > 0.0 => self.icon_w = p.w
+              _ => ()
+            }
+          }
+          if (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png=png, template=false, height=comma_app::TRAY_CALL_MINI_H, length=w + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN)) {
+            self.call_shown = Some(l)
+            self.call_shown_w = w
+            self.call_wake_due = false
+            if wait_ms > 0L {
+              (self.ports.wake_after)(wait_ms.to_double() + 20.0)
+            }
+          } else {
+            if self.call_shown is Some(_) {
+              // (it still shows an older moment of the call: its own icon back rather than a clock that stands still; the
+              // restore is asked, whether or not it is taken)
+              self.call_shown = None
+              self.call_shown_w = 0.0
+              let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0))
+            }
+            // (the status item took none of it: nothing more is asked till the call is over)
+            self.call_refused = true
+          }
+        }
+        _ => if !last { (self.ports.wake_after)(TRAY_CALL_ICON_RETRY_MS.to_double()) }
+      }
+    }
+  }
+}
+
+///|
+/// Clears the blur re-click debounce window: a click that went to the other tray popover (`TrayMenuHost`) was not the one this panel's own blur came with.
+pub fn TrayChatHost::forget_reclick(self : TrayChatHost) -> Unit {
+  self.blur_closed_at_ms = -1L
+}
+
+///|
+/// Whether the tray chat panel window currently holds keyboard focus (`ui::window_focused_of`).
+pub fn TrayChatHost::focused(self : TrayChatHost) -> Bool {
+  self.wid > 0 && (self.ports.window_focused)(self.wid)
+}
+
+///|
+/// Triggered when an action inside the open tray chat panel changes main-window route or settings:
+/// closes the tray chat panel and brings the main window to the front.
+pub fn TrayChatHost::on_main_window_handoff(self : TrayChatHost) -> Unit {
+  if self.open {
+    self.begin_close()
+    (self.ports.bring_main_front)()
+  }
+}
+
+///|
+/// Applies hit rects reported by `tray_chat_tree` to the live window.
+pub fn TrayChatHost::apply_hit_rects(self : TrayChatHost, rects : Array[(Double, Double, Double, Double)]) -> Unit {
+  if self.wid > 0 {
+    (self.ports.set_hit_rects)(self.wid, rects)
+  }
+}
+
+///|
+/// Forwards a `hostapi::TrayUpdate` requested by `tray_chat_tree` to the status item.
+/// While the mini call capsule occupies the status item, only `pressed` updates pass through so
+/// the closing panel's icon-restore does not overwrite the active call capsule.
+pub fn TrayChatHost::apply_tray_update(self : TrayChatHost, u : hostapi::TrayUpdate) -> Unit {
+  if self.call_shown is Some(_) {
+    match u.pressed {
+      Some(p) => { let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(pressed=p)) }
+      None => ()
+    }
+  } else {
+    let _ = (self.ports.tray_update)(u)
+  }
+}
+
+///|
+/// Begins the animated close transition; the window stays visible (but click-through) until `on_close_finished()`.
+/// During an active call (asked at this moment: `said_by`), widens the status item with a transparent slot and
+/// hands the target rect to the tree so the call capsule flies directly into the menu bar.
+pub fn TrayChatHost::begin_close(self : TrayChatHost) -> Unit {
+  if !self.open {
+    return
+  }
+  self.open = false
+  self.closing = true
+  if self.wid > 0 {
+    (self.ports.set_hit_rects)(self.wid, tray_chat_click_through)
+    (self.ports.ignores_mouse)(self.wid, true)
+  }
+  let mut fly_target : Option[(Double, Double, Double)] = None
+  if !self.call_refused {
+    match (self.call_said)() {
+      Some(l) => {
+        match ((self.ports.call_icon)(l), (self.ports.tray_place)()) {
+          (Some((png, w, _)), Some(pl)) if pl.w > 0.0 && pl.h > 0.0 => {
+            let new_len = w + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+            if (self.ports.tray_update)(hostapi::TrayUpdate::new(
+              icon_png=comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64,
+              template=false,
+              height=comma_app::TRAY_CALL_MINI_H,
+              length=new_len,
+              pressed=false,
+            )) {
+              if self.icon_w <= 0.0 {
+                self.icon_w = pl.w
+              }
+              let right_edge = pl.x + pl.w
+              self.fly = Some(TrayCallFly::{ label: l, png, w, right_edge })
+              let p = signals::untracked(fn() { self.placement_sig.get() })
+              fly_target = Some((right_edge - new_len * 0.5 - p.win_x, pl.y + pl.h * 0.5 - p.win_y, w))
+            } else {
+              self.call_refused = true
+            }
+          }
+          _ => ()
+        }
+      }
+      None => ()
+    }
+  }
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      self.call_mini_sig.set(fly_target)
+      if signals::untracked(fn() { self.open_sig.get() }) {
+        self.open_sig.set(false)
+      }
+    })
+  })
+}
+
+fn TrayChatHost::commit_call_landed(self : TrayChatHost, fl : TrayCallFly, pressed : Option[Bool]) -> Unit {
+  // (asked as the capsule lands, as the close's start asked: a call that ended while its capsule flew, before
+  // this frame's `call_sync`, lands nothing, and the status item takes its own icon and width back)
+  if (self.call_said)() is None {
+    self.call_tried = None
+    self.call_tries = 0
+    self.call_refused = false
+    let _ = match pressed {
+      Some(p) => (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0, pressed=p))
+      None => (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0))
+    }
+    return
+  }
+  let new_len = fl.w + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN
+  let ok = match pressed {
+    Some(p) => (self.ports.tray_update)(hostapi::TrayUpdate::new(
+      icon_png=fl.png,
+      template=false,
+      height=comma_app::TRAY_CALL_MINI_H,
+      length=new_len,
+      pressed=p,
+    ))
+    None => (self.ports.tray_update)(hostapi::TrayUpdate::new(
+      icon_png=fl.png,
+      template=false,
+      height=comma_app::TRAY_CALL_MINI_H,
+      length=new_len,
+    ))
+  }
+  if ok {
+    self.call_shown = Some(fl.label)
+    self.call_shown_w = fl.w
+    self.call_wake_due = true
+  } else {
+    self.call_refused = true
+    let _ = match pressed {
+      Some(p) => (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0, pressed=p))
+      None => (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0))
+    }
+  }
+}
+
+///|
+/// Invoked by `tray_chat_tree` on the frame the flying call capsule lands at the status-item slot:
+/// swaps the transparent placeholder to the pre-rendered mini capsule PNG (one frame before `on_close_finished` hides the window).
+pub fn TrayChatHost::on_call_landed(self : TrayChatHost) -> Unit {
+  match self.fly {
+    Some(fl) => {
+      self.fly = None
+      self.commit_call_landed(fl, None)
+    }
+    None => ()
+  }
+}
+
+///|
+/// Invoked by `tray_chat_tree` once the shell scale, return flight, and 550 ms highlight hold (or T9 landing + 1 frame)
+/// have all finished: restores the status item (or only releases `pressed` if the mini call capsule is shown) and hides the warm window.
+pub fn TrayChatHost::on_close_finished(self : TrayChatHost) -> Unit {
+  if self.open || !self.closing {
+    return
+  }
+  self.closing = false
+  match self.fly {
+    Some(fl) => {
+      self.fly = None
+      self.fly_restored = false
+      self.commit_call_landed(fl, Some(false))
+    }
+    None => if self.fly_restored {
+      self.fly_restored = false
+    } else if self.call_shown is Some(_) {
+      let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(pressed=false))
+    } else {
+      let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, pressed=false))
+    }
+  }
+  if self.wid > 0 {
+    (self.ports.set_hit_rects)(self.wid, tray_chat_click_through)
+    (self.ports.ignores_mouse)(self.wid, true)
+    (self.ports.set_visible)(self.wid, false)
+  }
+  if signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
+    comma_ui::cause(fn() { self.call_mini_sig.set(None) })
+  }
+}
+
+///|
+/// Closes and discards the floating panel (quit, logout, workspace switch, or `in_menu_bar` turned off).
+/// Restores the status item if the panel was open, closing, or showing a call capsule, then hides and destroys the native window.
+pub fn TrayChatHost::close_panel(self : TrayChatHost) -> Unit {
+  let was_active = self.open || self.closing
+  let had_capsule = self.call_shown is Some(_) || self.fly is Some(_)
+  self.open = false
+  self.closing = false
+  self.call_shown = None
+  self.call_shown_w = 0.0
+  self.fly = None
+  self.fly_restored = false
+  self.call_tried = None
+  self.call_tries = 0
+  self.call_retry_at = 0L
+  self.call_refused = false
+  if signals::untracked(fn() { self.open_sig.get() }) {
+    self.open_sig.set(false)
+  }
+  if signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
+    self.call_mini_sig.set(None)
+  }
+  if self.wid > 0 {
+    (self.ports.set_hit_rects)(self.wid, tray_chat_click_through)
+    (self.ports.ignores_mouse)(self.wid, true)
+    (self.ports.set_visible)(self.wid, false)
+    (self.ports.close)(self.wid)
+  }
+  self.wid = 0
+  if had_capsule {
+    let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0, pressed=false))
+  } else if was_active {
+    let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, pressed=false))
+  }
+}
+
+///|
+/// Forgets `wid` when the system closed the panel externally so the recycled window ID is never reused.
+pub fn TrayChatHost::host_closed(self : TrayChatHost, wid : Int) -> Unit {
+  if wid <= 0 || wid != self.wid {
+    return
+  }
+  let was_active = self.open || self.closing
+  let had_capsule = self.call_shown is Some(_) || self.fly is Some(_)
+  self.wid = 0
+  self.open = false
+  self.closing = false
+  self.call_shown = None
+  self.call_shown_w = 0.0
+  self.fly = None
+  self.fly_restored = false
+  self.call_tried = None
+  self.call_tries = 0
+  self.call_retry_at = 0L
+  self.call_refused = false
+  if signals::untracked(fn() { self.open_sig.get() }) {
+    self.open_sig.set(false)
+  }
+  if signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
+    self.call_mini_sig.set(None)
+  }
+  if had_capsule {
+    let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, length=0.0, pressed=false))
+  } else if was_active {
+    let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, pressed=false))
+  }
+}
+
+///|
+/// Handles `window_blur` for `wid`: begins animated close when the user clicks outside the panel.
+pub fn TrayChatHost::on_blur(self : TrayChatHost, wid : Int, now_ms : Int64) -> Bool {
+  if self.open && self.wid > 0 && wid == self.wid {
+    self.blur_closed_at_ms = now_ms
+    self.begin_close()
+    true
+  } else {
+    false
+  }
+}
+
+///|
+/// Handles left-click activation on the macOS status item: toggles the chat panel open/closed with blur debounce,
+/// and smoothly reverses mid-close clicks back to open without jumping.
+pub fn TrayChatHost::on_activate(self : TrayChatHost, ev : hostapi::TrayActivate, now_ms : Int64) -> Bool {
+  let since = if self.blur_closed_at_ms >= 0L { now_ms - self.blur_closed_at_ms } else { -1L }
+  if self.open {
+    self.last_activate_reason = "toggled_closed"
+    self.begin_close()
+    return false
+  }
+  // If closed by blur just milliseconds before the tray click arrived, treat as the same dismissal click.
+  if since >= 0L && since < TRAY_RECLICK_DEBOUNCE_MS {
+    self.last_activate_reason = "debounced"
+    return false
+  }
+  let was_capsule = self.call_shown is Some(_)
+  let was_fly = self.fly is Some(_)
+  let was_wide = was_capsule || was_fly
+  let shown_w = if self.call_shown_w > 0.0 { self.call_shown_w } else { comma_app::TRAY_CALL_MINI_H }
+  self.call_shown = None
+  self.call_shown_w = 0.0
+  self.fly = None
+  self.fly_restored = false
+  self.call_tried = None
+  self.call_tries = 0
+  if was_wide {
+    let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(
+      icon_png=comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64,
+      template=false,
+      length=0.0,
+      pressed=true,
+    ))
+  } else {
+    let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(pressed=true))
+  }
+  let raw_place = (self.ports.tray_place)()
+  let ev_use = if was_wide && self.icon_w > 0.0 && ev.w > self.icon_w + 0.5 {
+    hostapi::TrayActivate::{ ..ev, x: ev.x + ev.w - self.icon_w, w: self.icon_w }
+  } else {
+    ev
+  }
+  let place_use = match raw_place {
+    Some(pl) if was_wide && self.icon_w > 0.0 && pl.w > self.icon_w + 0.5 =>
+      Some(hostapi::TrayPlace::{ ..pl, x: pl.x + pl.w - self.icon_w, w: self.icon_w })
+    other => other
+  }
+  let p = tray_chat_placement(ev_use, place_use)
+  let frame = (p.win_x, p.win_y, p.win_w, p.win_h)
+  let init_compact_h = comma_app::TRAY_CHAT_HEADER_HEIGHT + comma_app::TRAY_CHAT_COMPOSER_DEFAULT_H + comma_app::TRAY_CHAT_COMPOSER_PAD
+  let mut just_opened = false
+  if self.wid <= 0 || !(self.ports.is_open)(self.wid) {
+    self.wid = (self.ports.open)(tray_chat_spec(p.win_x, p.win_y, p.win_w, p.win_h))
+    just_opened = true
+  }
+  if self.wid <= 0 {
+    if was_wide {
+      let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png="", template=true, pressed=false))
+    } else {
+      let _ = (self.ports.tray_update)(hostapi::TrayUpdate::new(pressed=false))
+    }
+    self.last_activate_reason = "open_failed"
+    return false
+  }
+  if !just_opened && frame != self.last_frame {
+    (self.ports.set_frame)(self.wid, p.win_x, p.win_y, p.win_w, p.win_h)
+  }
+  (self.ports.set_hit_rects)(self.wid, [(p.panel_x, p.panel_y, comma_app::TRAY_CHAT_WIDTH, init_compact_h)])
+  (self.ports.set_visible)(self.wid, true)
+  (self.ports.ignores_mouse)(self.wid, false)
+  (self.ports.focus_no_activate)(self.wid)
+  let was_closing = self.closing
+  self.open = true
+  self.closing = false
+  self.blur_closed_at_ms = -1L
+  self.last_frame = frame
+  self.last_activate_reason = if was_closing { "reopened_mid_close" } else { "opened" }
+  self.last_place_log = tray_chat_place_log_line(ev_use, place_use, p)
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      if was_capsule && ev.w > 0.0 && ev.h > 0.0 {
+        self.call_mini_sig.set(Some((ev.x + ev.w * 0.5 - p.win_x, ev.y + ev.h * 0.5 - p.win_y, shown_w)))
+      }
+      if signals::untracked(fn() { self.placement_sig.get() }) != p {
+        self.placement_sig.set(p)
+      }
+      self.open_rev_sig.set(signals::untracked(fn() { self.open_rev_sig.get() }) + 1)
+      if !signals::untracked(fn() { self.open_sig.get() }) {
+        self.open_sig.set(true)
+      }
+    })
+  })
+  true
+}

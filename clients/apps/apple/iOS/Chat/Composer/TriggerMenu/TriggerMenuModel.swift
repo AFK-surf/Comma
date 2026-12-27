@@ -143,6 +143,8 @@ final class TriggerMenuModel {
             chooseModel(model, effort: effort, match: match, in: text, pane: pane)
         case (.skill(let skill), .skill):
             apply(ComposerTrigger.completing(match, in: text, with: "/" + skill.skillID, trailingSpace: true), to: pane)
+        case (.tool(_, _, let insertion), .skill):
+            apply(ComposerTrigger.completing(match, in: text, with: insertion, trailingSpace: true), to: pane)
         case (.command(_, let body), .skill):
             let command = AgentCommand(body: body)
             if command?.takesPath == true {

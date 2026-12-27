@@ -6,10 +6,12 @@ import {
   CloudIcon,
   DevicesIcon,
   GlobeIcon,
+  LoadingCircleIcon,
   MacbookAirIcon,
   MacbookIcon,
   PhoneDynamicIslandIcon,
   PlusSmallIcon,
+  SquareGridCircleIcon,
 } from "@comma/ui/components/icons";
 import { Menu, MenuItem, MenuPopover, MenuTrigger } from "@comma/ui/components/menu";
 import { taskStatusBucket, taskStatusIcon } from "@comma/ui/components/task-workspace";
@@ -95,6 +97,18 @@ export interface TaskDetailsPanelProps {
     | undefined;
   /** Opens or focuses the Task's cloud browser (docked in the sidebar when available). */
   onOpenBrowser?: (() => void) | undefined;
+  /** Whiteboard summary for the Task's Properties panel; absent when whiteboard is disabled. */
+  whiteboard?:
+    | {
+        unplacedCount: number;
+        hasNodes: boolean;
+        open: boolean;
+        applying: boolean;
+        readOnly?: boolean | undefined;
+      }
+    | undefined;
+  /** Applies unplaced Task media to the whiteboard or opens the whiteboard sidebar. */
+  onWhiteboardAction?: (() => void) | undefined;
   /** Opens the picker that runs the Task on another model; absent when the viewer cannot switch it. */
   onSwitchRun?: (() => void) | undefined;
   /** Opens the Tasks page narrowed to the clicked property. */
@@ -188,6 +202,8 @@ export function TaskDetailsPanel({
   onOpenCodingTerminal,
   browser,
   onOpenBrowser,
+  whiteboard,
+  onWhiteboardAction,
   onSwitchRun,
   onOpenTasksFilter,
   onOpenFile,
@@ -567,6 +583,55 @@ export function TaskDetailsPanel({
             onOpenFile={onOpenFile}
             working={activityWorking}
           />
+        ) : null}
+
+        {whiteboard &&
+        onWhiteboardAction &&
+        (whiteboard.readOnly
+          ? whiteboard.hasNodes
+          : whiteboard.unplacedCount > 0 || whiteboard.hasNodes) ? (
+          <section
+            className="comma-task-panel-section"
+            data-testid="task-panel-whiteboard"
+          >
+            <h2 className="comma-task-panel-heading">
+              {messages.whiteboard_default_title()}
+            </h2>
+            <div className="comma-task-panel-row">
+              {(() => {
+                const showApply = !whiteboard.readOnly && whiteboard.unplacedCount > 0;
+                return (
+                  <button
+                    aria-busy={whiteboard.applying ? "true" : undefined}
+                    aria-pressed={
+                      !showApply && !whiteboard.applying ? whiteboard.open : undefined
+                    }
+                    className="comma-task-panel-pill min-w-0"
+                    data-interactive="true"
+                    data-testid="task-panel-whiteboard-button"
+                    disabled={whiteboard.applying}
+                    onClick={onWhiteboardAction}
+                    type="button"
+                  >
+                    {whiteboard.applying ? (
+                      <LoadingCircleIcon className="size-4 shrink-0 animate-spin text-quaternary" />
+                    ) : (
+                      <SquareGridCircleIcon className="size-4 shrink-0 text-quaternary" />
+                    )}
+                    <span className="truncate">
+                      {whiteboard.applying
+                        ? messages.whiteboard_applying()
+                        : showApply
+                          ? messages.whiteboard_apply_count({
+                              count: String(whiteboard.unplacedCount),
+                            })
+                          : messages.whiteboard_open()}
+                    </span>
+                  </button>
+                );
+              })()}
+            </div>
+          </section>
         ) : null}
 
         <WorkerSessionsRoster

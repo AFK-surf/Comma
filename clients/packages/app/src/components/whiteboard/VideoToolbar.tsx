@@ -66,6 +66,12 @@ function ToolbarDivider() {
   );
 }
 
+const VIDEO_TOOLBAR_IDLE_BUTTON_CLASSES =
+  "text-secondary [--comma-button-hover-bg:var(--color-bg-secondary-hover)] [--comma-button-hover-fg:var(--color-text-primary)] hover:bg-secondary-hover hover:text-primary active:bg-quaternary";
+
+const VIDEO_TOOLBAR_ACTIVE_BUTTON_CLASSES =
+  "bg-quaternary font-medium text-primary [--comma-button-hover-bg:var(--color-bg-quaternary)] [--comma-button-hover-fg:var(--color-text-primary)] hover:bg-quaternary";
+
 function VideoToolbarAction({
   label,
   icon,
@@ -88,10 +94,8 @@ function VideoToolbarAction({
     whiteboardToolbarButtonFocusClasses,
     showLabel && "text-sm",
     active === true
-      ? "bg-quaternary text-primary hover:bg-quaternary"
-      : showLabel
-        ? "text-primary"
-        : "text-secondary"
+      ? VIDEO_TOOLBAR_ACTIVE_BUTTON_CLASSES
+      : VIDEO_TOOLBAR_IDLE_BUTTON_CLASSES
   );
   const pressed = active === undefined ? {} : { "aria-pressed": active };
   if (showLabel) {
@@ -136,6 +140,8 @@ export interface VideoToolbarProps {
   isTrimmed: boolean;
   hideAiActions?: boolean | undefined;
   canExtractFrame?: boolean | undefined;
+  canSendToChat?: boolean | undefined;
+  canEditVideo?: boolean | undefined;
   isExporting?: boolean | undefined;
   isBusy?: boolean | undefined;
   onBarWidthChange?: ((width: number) => void) | undefined;
@@ -158,6 +164,8 @@ export const VideoToolbar = memo(function VideoToolbar({
   isTrimmed,
   hideAiActions = false,
   canExtractFrame = true,
+  canSendToChat = true,
+  canEditVideo = true,
   isExporting = false,
   isBusy = false,
   onBarWidthChange,
@@ -296,18 +304,20 @@ export const VideoToolbar = memo(function VideoToolbar({
           testId="whiteboard-action-download"
           onPress={onDownload}
         />
-        <VideoToolbarAction
-          label={
-            isExporting
-              ? messages.whiteboard_video_exporting()
-              : messages.whiteboard_send_to_chat()
-          }
-          icon={<SendIcon />}
-          showLabel={false}
-          isDisabled={isBusy || isExporting}
-          testId="whiteboard-action-send-to-chat"
-          onPress={onSendToChat}
-        />
+        {canSendToChat ? (
+          <VideoToolbarAction
+            label={
+              isExporting
+                ? messages.whiteboard_video_exporting()
+                : messages.whiteboard_send_to_chat()
+            }
+            icon={<SendIcon />}
+            showLabel={false}
+            isDisabled={isBusy || isExporting}
+            testId="whiteboard-action-send-to-chat"
+            onPress={onSendToChat}
+          />
+        ) : null}
 
         <ToolbarDivider />
 
@@ -321,7 +331,8 @@ export const VideoToolbar = memo(function VideoToolbar({
               isDisabled={isBusy}
               iconLeading={<MoreHorizontalIcon />}
               className={cx(
-                "shrink-0 rounded-md text-secondary",
+                "shrink-0 rounded-md",
+                VIDEO_TOOLBAR_IDLE_BUTTON_CLASSES,
                 whiteboardToolbarButtonFocusClasses
               )}
               aria-label={messages.whiteboard_more_actions()}
@@ -355,7 +366,7 @@ export const VideoToolbar = memo(function VideoToolbar({
               >
                 {messages.whiteboard_duplicate_node()}
               </MenuItem>
-              {isTrimmed ? (
+              {canEditVideo && isTrimmed ? (
                 <MenuItem
                   id="reset-trim"
                   icon={<ResetIcon />}

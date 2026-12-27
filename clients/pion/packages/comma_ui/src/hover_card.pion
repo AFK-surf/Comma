@@ -196,6 +196,8 @@ pub fn hover_card_node(
     }
     holder_mounted.v = true
     signals::untracked(fn() {
+      // (a surface of its own over what it is opened from: off the chrome's ink, as light or dark as it)
+      let back_in = leave_chrome()
       let h = layer.holder(anchor)
       escape_closes(h, fn() { is_open.get() }, shut)
       h.show(fn() { is_open.get() }, leave=comma_tokens::ms_hover_card_exit, fn(slot : view::View) -> Unit {
@@ -232,6 +234,7 @@ pub fn hover_card_node(
           body(c)
         })
       })
+      back_in()
     })
   }
   anchor.reacts(fn() { is_open.get() }, fn(open : Bool) {

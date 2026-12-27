@@ -1,0 +1,237 @@
+// What a generated UI marks a thing with (viewDraw.ts `partTone`, `iconTone`, `rowMarks`, `facePile`; DeclarativeUiView.tsx
+// `StatusGlyph`, `StatusBadge`, `ViewMark`, `Faces`): where it stands, who it is about and the service it comes from.
+
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "json"
+import "signals"
+import "view"
+
+fn duv_status_tone(status : Option[String]) -> Option[String] {
+  match status {
+    Some("done") => Some("success")
+    Some("active") => Some("info")
+    Some("waiting") => Some("warning")
+    Some("failed") => Some("error")
+    Some("todo") => Some("neutral")
+    _ => None
+  }
+}
+
+// (the tone a part, a surface, a row or a badge, is in: its own, else its status's, `partTone`)
+fn duv_part_tone(part : json::Json) -> Option[String] {
+  match part.get_str("tone") {
+    Some(t) => Some(t)
+    None => duv_status_tone(part.get_str("status"))
+  }
+}
+
+// (a glyph's ink, `ICON_INK`: a drawing's own colours, a step brighter than words take)
+fn duv_glyph_ink(tone : Option[String]) -> Int64 {
+  match tone {
+    Some(t) if t != "neutral" => duv_tone_fill(tone)
+    _ => comma_ui::colors().fg_tertiary
+  }
+}
+
+// (the glyph each `icon` name draws: `ICONS`)
+fn duv_icon(name : Option[String]) -> Option[comma_icons::Icon] {
+  match name {
+    Some("sun") => Some(comma_icons::outlined_sun)
+    Some("moon") => Some(comma_icons::outlined_moon)
+    Some("cloud") => Some(comma_icons::outlined_cloud)
+    Some("partly-cloudy") => Some(comma_icons::outlined_cloudy_sun)
+    Some("rain") => Some(comma_icons::outlined_rainy)
+    Some("snow") => Some(comma_icons::outlined_snow_flakes)
+    Some("clock") => Some(comma_icons::outlined_clock)
+    Some("calendar") => Some(comma_icons::outlined_calendar_days)
+    Some("location") => Some(comma_icons::outlined_map_pin)
+    Some("bell") => Some(comma_icons::outlined_bell)
+    Some("check") => Some(comma_icons::outlined_checkmark_1_small)
+    Some("info") => Some(comma_icons::outlined_circle_info)
+    Some("tag") => Some(comma_icons::outlined_tag)
+    Some("train") => Some(comma_icons::outlined_train_front_view)
+    Some("airplane") => Some(comma_icons::outlined_airplane)
+    Some("car") => Some(comma_icons::outlined_car_front_view)
+    Some("shopping-bag") => Some(comma_icons::outlined_shopping_bag_3)
+    _ => None
+  }
+}
+
+// (the logo each service's name draws: viewBrandLogos.ts)
+fn duv_brand(name : Option[String]) -> Option[String] {
+  match name {
+    Some("github") => Some("GithubProviderLogo")
+    Some("linear") => Some("LinearProviderLogo")
+    Some("slack") => Some("SlackProviderLogo")
+    Some("notion") => Some("NotionProviderLogo")
+    Some("figma") => Some("FigmaProviderLogo")
+    Some("stripe") => Some("StripeProviderLogo")
+    Some("google") => Some("GoogleProviderLogo")
+    Some("gmail") => Some("GmailProviderLogo")
+    Some("google-calendar") => Some("GoogleCalendarProviderLogo")
+    Some("google-drive") => Some("GoogleDriveProviderLogo")
+    Some("google-meet") => Some("GoogleMeetProviderLogo")
+    Some("zoom") => Some("ZoomProviderLogo")
+    Some("microsoft-teams") => Some("MicrosoftTeamsProviderLogo")
+    Some("outlook") => Some("OutlookProviderLogo")
+    Some("telegram") => Some("TelegramProviderLogo")
+    Some("wechat") => Some("WeChatProviderLogo")
+    Some("feishu") => Some("FeishuProviderLogo")
+    Some("dropbox") => Some("DropboxProviderLogo")
+    Some("hubspot") => Some("HubSpotProviderLogo")
+    _ => None
+  }
+}
+
+// (whether an `icon` name draws anything)
+fn duv_has_mark(name : Option[String]) -> Bool {
+  duv_icon(name) is Some(_) || duv_brand(name) is Some(_)
+}
+
+// (an `icon`, `side` across: a service's logo in its own colours, or a glyph in `tone`, the weather's in its own)
+fn duv_mark_node(parent : view::View, name : Option[String], side : Double, tone : Option[String]) -> Unit {
+  match (duv_brand(name), duv_icon(name)) {
+    (Some(brand), _) => { let _ = comma_ui::brand_logo_node(parent, brand, side) }
+    (None, Some(glyph)) => {
+      let named = match (tone, name) {
+        (Some(_), _) => tone
+        (None, Some("sun")) | (None, Some("partly-cloudy")) => Some("warning")
+        (None, Some("moon")) | (None, Some("rain")) | (None, Some("snow")) => Some("info")
+        _ => None
+      }
+      let _ = comma_ui::icon_node(parent, glyph, side, fn() { duv_glyph_ink(named) })
+    }
+    _ => ()
+  }
+}
+
+// (one glyph for each `status`: `STATUS_ICONS`)
+fn duv_status_icon(status : Option[String]) -> Option[comma_icons::Icon] {
+  match status {
+    Some("done") => Some(comma_icons::filled_circle_check)
+    Some("active") => Some(comma_icons::outlined_loading_circle)
+    Some("waiting") => Some(comma_icons::filled_exclamation_circle)
+    Some("failed") => Some(comma_icons::filled_circle_x)
+    Some("todo") => Some(comma_icons::outlined_circle_dashed)
+    _ => None
+  }
+}
+
+fn duv_status_name(status : String) -> String {
+  match status {
+    "done" => msg("tasks_done")
+    "active" => msg("tasks_in_progress")
+    "waiting" => msg("tasks_activity_waiting")
+    "failed" => msg("tasks_activity_failed")
+    _ => msg("chat_ui_status_todo")
+  }
+}
+
+// (a `status` as its glyph alone, `size-4`, in its one colour, read out by its name)
+fn duv_status_node(parent : view::View, status : String) -> Unit {
+  match duv_status_icon(Some(status)) {
+    Some(icon) => {
+      let tone = duv_status_tone(Some(status))
+      let _ = comma_ui::icon_node(parent, icon, comma_ui::tw(4.0), fn() { if status == "todo" { comma_ui::colors().fg_quaternary } else { duv_tone_fill(tone) } }, label=duv_status_name(status))
+    }
+    None => ()
+  }
+}
+
+// (a pill in the tone of `part`, its status's glyph before the words where `marked`)
+fn duv_badge(parent : view::View, words : () -> String, part : json::Json, marked~ : Bool = true) -> Unit {
+  let _ = comma_ui::badge_node(parent, words, tone=duv_badge_tone(duv_part_tone(part)), icon?=if marked { duv_status_icon(part.get_str("status")) } else { None })
+}
+
+// (the names in `part`'s `people`)
+fn duv_people(part : json::Json) -> Array[String] {
+  let out : Array[String] = []
+  match part.get("people") {
+    Some(json::Json::Array(xs)) => { for x in xs { match x { json::Json::Str(name) => out.push(name); _ => () } } }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// The faces a pile of `count` shows, and how many more it counts: three places in all (`facePile`).
+pub fn duv_face_pile(count : Int) -> (Int, Int) {
+  let shown = if count > 3 { 2 } else { count }
+  (shown, count - shown)
+}
+
+// (people by name, each a `size-5` circle of their initials in a colour that is always theirs, laid 2 px (`-space-x-xxs`)
+// over one another with a 1.5 px ring of the card's ground between them (`ring-[1.5px]`); one image to who listens)
+fn duv_faces_node(parent : view::View, people : Array[String], state : signals::Signal[Array[(String, DuvVal)]]) -> Unit {
+  if people.length() == 0 { return }
+  let names = fn() -> Array[String] {
+    let out : Array[String] = []
+    for p in people { out.push(duv_interpolate(p, state.get())) }
+    out
+  }
+  let (shown, more) = duv_face_pile(people.length())
+  let seat = fn(row : view::View, first : Bool, body : (view::View) -> Unit) {
+    row.box(fn(at : view::View) -> Unit {
+      let _ = at.shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full))
+      if people.length() > 1 {
+        let _ = at.ring(view::Live::By(fn() { (1.5, 0.0, duv_card_ground()) }))
+      }
+      if !first {
+        let _ = at.margin(view::Live::Is((-comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
+      }
+      body(at)
+    })
+  }
+  parent.box(fn(pile : view::View) -> Unit {
+    let _ = pile.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=names().join(", "))) }))
+    pile.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).hides(view::Live::Is(true))
+      for i in 0..<shown {
+        seat(row, i == 0, fn(at : view::View) {
+          let name = fn() -> String { names()[i] }
+          let _ = comma_ui::avatar_node(at, name, size=comma_ui::AvatarSize::AvatarCompact, tint=fn() { Some(comma_ui::workspace_tint(name())) })
+        })
+      }
+      if more > 0 {
+        seat(row, false, fn(at : view::View) {
+          let _ = at.width(view::Live::Is(Some(comma_ui::tw(5.0)))).height(view::Live::Is(Some(comma_ui::tw(5.0)))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+          // (`text-[9px] leading-none`, the faces' own)
+          let _ = duv_figure_node(at, fn() { "+" + more.to_string() }, comma_tokens::TypeRole::{ size: 9.0, line: 9.0, tracking: 0.0 }, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_semibold)
+        })
+      }
+    })
+  })
+}
+
+// (what a row starts with, `rowMarks`)
+enum DuvLead {
+  Icon
+  Status
+  Face
+  Dot
+  Bare
+}
+
+///|
+/// What a list row starts and ends with (`rowMarks`): the mark that leads it, whether its number stands, and whether its
+/// status and its faces stand at its end.
+fn duv_row_marks(item : json::Json, marker : Option[String]) -> (DuvLead, Bool, Bool, Bool) {
+  let plain = marker != Some("bar") && marker != Some("number")
+  let people = duv_people(item).length()
+  let status = duv_status_icon(item.get_str("status")) is Some(_)
+  let lead = if duv_has_mark(item.get_str("icon")) {
+    DuvLead::Icon
+  } else if status && marker != Some("bar") {
+    DuvLead::Status
+  } else if plain && people == 1 {
+    DuvLead::Face
+  } else if plain && item.get_str("tone") is Some(_) {
+    DuvLead::Dot
+  } else {
+    DuvLead::Bare
+  }
+  (lead, marker == Some("number") && !(lead is DuvLead::Status), status && !(lead is DuvLead::Status), people > 0 && !(lead is DuvLead::Face))
+}

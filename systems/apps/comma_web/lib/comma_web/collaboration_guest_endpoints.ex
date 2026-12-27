@@ -400,7 +400,7 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
   ## Guest-authenticated task whiteboard endpoints (strictly pinned to canonical wb_<task_id>)
 
   def get_whiteboard(conn) do
-    with_open_guest_whiteboard(conn, fn %{collaborator: collab, workspace: ws} ->
+    with_readable_guest_whiteboard(conn, fn %{collaborator: collab, workspace: ws} ->
       board_id = Comma.Whiteboards.canonical_task_board_id(collab.conversation_id)
 
       case Comma.Whiteboards.get(ws, board_id) do
@@ -504,7 +504,7 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
         board_id = Comma.Whiteboards.canonical_task_board_id(collab.conversation_id)
         path = "/uploads/" <> to_string(name)
 
-        with :ok <- Comma.Collaborations.open_task(ws, collab.conversation_id),
+        with :ok <- Comma.Collaborations.readable_task(ws, collab.conversation_id),
              {:ok, %{"board" => board}} <- Comma.Whiteboards.get(ws, board_id),
              true <- Comma.Whiteboards.board_references_upload_path?(board, path),
              {:ok, upload} <- Comma.GroupFiles.open_upload(ws, name),
@@ -515,9 +515,6 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
           conn
         else
           false ->
-            send_public_json(conn, 404, %{"error" => "not_found"})
-
-          {:error, {:conflict, "task_closed"}} ->
             send_public_json(conn, 404, %{"error" => "not_found"})
 
           {:error, :not_found} ->
@@ -534,7 +531,7 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
     with_guest(conn,
       allow_query_token?: true,
       fun: fn %{collaborator: collab, workspace: ws} ->
-        with :ok <- Comma.Collaborations.open_task(ws, collab.conversation_id),
+        with :ok <- Comma.Collaborations.readable_task(ws, collab.conversation_id),
              true <-
                CommaWeb.Whiteboards.target_user_belongs_to_whiteboard?(
                  ws,
@@ -552,8 +549,23 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
           false ->
             send_public_json(conn, 404, %{"error" => "not_found"})
 
-          {:error, {:conflict, "task_closed"}} ->
+          {:error, :not_found} ->
             send_public_json(conn, 404, %{"error" => "not_found"})
+
+          {:error, _reason} ->
+            send_public_json(conn, 503, %{"error" => "temporarily_unavailable"})
+        end
+      end
+    )
+  end
+
+  defp with_readable_guest_whiteboard(conn, fun) do
+    with_guest(conn,
+      allow_query_token?: false,
+      fun: fn %{collaborator: collab, workspace: ws} = auth ->
+        case Comma.Collaborations.readable_task(ws, collab.conversation_id) do
+          :ok ->
+            fun.(auth)
 
           {:error, :not_found} ->
             send_public_json(conn, 404, %{"error" => "not_found"})

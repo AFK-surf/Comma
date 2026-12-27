@@ -25,15 +25,23 @@ defmodule SalixIM.Provider.Slack.View do
   @link_limit_error "link exceeds Slack's 3000-character section limit"
   @diff_styles %{"del" => %{"strike" => true}, "add" => %{"bold" => true}}
   @delta_arrows %{"up" => "↑ ", "down" => "↓ ", "flat" => "→ "}
+  @status_marks %{
+    "done" => "✅",
+    "active" => "🔄",
+    "waiting" => "⏳",
+    "failed" => "❌",
+    "todo" => "⚪"
+  }
 
   @spec parameter() :: map()
   def parameter do
     %{
       "type" => "object",
       "description" =>
-        "Optional declarative Comma UI view tree (surface, stack, row, grid, divider, text, metric, badge, progress, kv, table, chart, diff, range_bar, tabs, collapse, link, button with openUrl). " <>
+        "Optional declarative Comma UI view tree (surface, inset, stack, row, grid, divider, text, metric, badge, progress, gauge, kv, list, table, chart, diff, range_bar, tabs, collapse, link, button with openUrl). " <>
           "Rendered with classic Slack Block Kit blocks (header, section, context, divider, rich_text, table); optional state supplies when conditions and {key} interpolation (with {{ and }} literal brace escapes). " <>
-          "Never pass raw Slack blocks JSON. button.action.request is rejected; use question for decisions."
+          "Never pass raw Slack blocks JSON. button.action.request is rejected; use question for decisions. " <>
+          "Core node fields: surface {title?, subtitle?, children}, kv {items: [{label, value}]}, metric {label, value, unit?, caption?}, table {columns, rows}, text {text, role?}, divider {}."
     }
   end
 
@@ -50,6 +58,7 @@ defmodule SalixIM.Provider.Slack.View do
           {:ok, %{text: String.t(), blocks: [map()]}} | {:error, String.t()}
   def render(view, state \\ nil, opts \\ []) do
     max_blocks = Keyword.get(opts, :max_blocks, @max_blocks)
+    view = DynamicUIView.complete(view)
 
     with :ok <- validate(view, state),
          :ok <- reject_request_actions(view),
@@ -91,7 +100,7 @@ defmodule SalixIM.Provider.Slack.View do
   end
 
   defp validate(view, state) do
-    case DynamicUIView.validate(view, state) do
+    case DynamicUIView.validate(view, state, :drawn) do
       :ok -> :ok
       {:error, _field, msg, hint} -> {:error, "invalid view: #{msg}. #{hint}"}
     end
@@ -100,19 +109,19 @@ defmodule SalixIM.Provider.Slack.View do
   defp reject_request_actions(%{"type" => "button", "action" => %{"request" => _}}),
     do: {:error, @request_error}
 
-  defp reject_request_actions(%{} = node) do
-    tab_bodies = for %{"body" => b} <- List.wrap(node["items"]), is_list(b), c <- b, do: c
+  defp reject_request_actions(%{"type" => "list", "items" => items}) do
+    if Enum.any?(items, &match?(%{"action" => %{"request" => _}}, &1)),
+      do: {:error, @request_error},
+      else: :ok
+  end
 
-    Enum.reduce_while(
-      List.wrap(node["children"]) ++ List.wrap(node["body"]) ++ tab_bodies,
-      :ok,
-      fn c, :ok ->
-        case reject_request_actions(c) do
-          :ok -> {:cont, :ok}
-          err -> {:halt, err}
-        end
+  defp reject_request_actions(%{} = node) do
+    Enum.reduce_while(DynamicUIView.child_nodes(node), :ok, fn c, :ok ->
+      case reject_request_actions(c) do
+        :ok -> {:cont, :ok}
+        err -> {:halt, err}
       end
-    )
+    end)
   end
 
   defp reject_request_actions(_), do: :ok
@@ -136,7 +145,12 @@ defmodule SalixIM.Provider.Slack.View do
 
     sub =
       join(
-        [if(badge != "", do: "[#{badge}]"), val_str(n["subtitle"], s), val_str(n["meta"], s)],
+        [
+          with_status(n["status"], if(badge != "", do: "[#{badge}]", else: "")),
+          val_str(n["subtitle"], s),
+          val_str(n["meta"], s),
+          names(n["people"], s)
+        ],
         " · "
       )
 
@@ -153,7 +167,7 @@ defmodule SalixIM.Provider.Slack.View do
     render_all(n["body"], s, emit(acc, if(h != "", do: bold_sections(h), else: []), h))
   end
 
-  defp render_type(kind, n, s, acc) when kind in ["stack", "row", "grid"],
+  defp render_type(kind, n, s, acc) when kind in ["stack", "row", "grid", "inset"],
     do: render_all(n["children"], s, acc)
 
   defp render_type("divider", _, _, acc), do: {:ok, emit(acc, [%{"type" => "divider"}], nil)}
@@ -165,7 +179,7 @@ defmodule SalixIM.Provider.Slack.View do
       cond do
         n["role"] == "title" -> title_blocks(t)
         n["role"] == "heading" or n["bold"] == true -> bold_sections(t)
-        n["role"] == "caption" or n["muted"] == true -> context_blocks(t)
+        n["role"] in ["caption", "label"] or n["muted"] == true -> context_blocks(t)
         n["role"] == "mono" -> mono_sections(t)
         true -> sections(esc(t))
       end
@@ -175,7 +189,7 @@ defmodule SalixIM.Provider.Slack.View do
 
   defp render_type("metric", n, s, acc) do
     {label, cap} = {val_str(n["label"], s), val_str(n["caption"], s)}
-    val = with_unit(val_str(n["value"], s), val_str(n["unit"], s))
+    val = figure_words(n["value"], val_str(n["unit"], s), s)
 
     delta =
       case n["delta"] do
@@ -185,28 +199,44 @@ defmodule SalixIM.Provider.Slack.View do
 
     detail = join([val, delta], "  ")
     cap_md = if cap != "", do: "\n_#{esc(cap)}_", else: ""
-    field = mrkdwn("*#{esc(label)}*\n#{esc(detail)}#{cap_md}", @field_limit)
+    head = if label == "", do: "*#{esc(detail)}*", else: "*#{esc(label)}*\n#{esc(detail)}"
+    field = mrkdwn(head <> cap_md, @field_limit)
 
     {:ok,
      emit(
        acc,
        [{:metric_field, field}],
-       "#{label}: #{detail}" <> if(cap != "", do: " (#{cap})", else: "")
+       join([label, detail], ": ") <> if(cap != "", do: " (#{cap})", else: "")
      )}
   end
 
   defp render_type("badge", n, s, acc) do
-    l = val_str(n["label"], s)
+    l = with_status(n["status"], val_str(n["label"], s))
     {:ok, emit(acc, [{:badge, l}], "[#{l}]")}
   end
 
-  defp render_type("progress", n, s, acc) do
-    {label, val, max_v, vt} =
-      {val_str(n["label"], s), n["value"], n["max"] || 100, val_str(n["valueText"], s)}
+  defp render_type("progress", %{"segments" => [_ | _] = segments} = n, s, acc) do
+    head = join([val_str(n["label"], s), val_str(n["valueText"], s)], ": ")
+
+    parts =
+      Enum.map_join(segments, "  ·  ", fn part ->
+        value =
+          if part["valueText"], do: val_str(part["valueText"], s), else: group(part["value"])
+
+        "#{val_str(part["label"], s)} #{value}"
+      end)
+
+    line = join([if(head != "", do: "*#{esc(head)}*"), esc(parts)], "\n")
+    {:ok, emit(acc, sections(line), join([head, parts], " — "))}
+  end
+
+  defp render_type(kind, n, s, acc) when kind in ["progress", "gauge"] do
+    {min_v, max_v} = {if(kind == "gauge", do: n["min"] || 0, else: 0), n["max"] || 100}
+    {label, val, vt} = {val_str(n["label"], s), n["value"], val_str(n["valueText"], s)}
 
     {bar, disp} =
-      if is_number(val) and is_number(max_v) and max_v > 0 do
-        r = val |> Kernel./(max_v) |> max(0.0) |> min(1.0)
+      if is_number(val) and is_number(max_v) and max_v > min_v do
+        r = (val - min_v) |> Kernel./(max_v - min_v) |> max(0.0) |> min(1.0)
         f = round(r * 10)
 
         {String.duplicate("█", f) <> String.duplicate("░", 10 - f),
@@ -242,6 +272,49 @@ defmodule SalixIM.Provider.Slack.View do
     {:ok, emit(acc, blocks, fb)}
   end
 
+  defp render_type("list", n, s, acc) do
+    n["items"]
+    |> Enum.filter(&visible?(&1, s))
+    |> Enum.with_index(1)
+    |> Enum.reduce_while({:ok, acc}, fn {it, step}, {:ok, cur} ->
+      title = val_str(it["title"], s)
+      lead = val_str(it["lead"], s)
+
+      {mark, plain_mark} =
+        case {@status_marks[it["status"]], n["marker"]} do
+          {mark, _} when is_binary(mark) -> {mark, mark}
+          {_, "number"} -> {"#{step}.", "#{step}."}
+          _ -> {"•", "-"}
+        end
+
+      badge = val_str(it["badge"], s)
+
+      detail =
+        join(
+          [
+            val_str(it["subtitle"], s),
+            val_str(it["meta"], s),
+            val_str(it["at"], s),
+            names(it["people"], s)
+          ],
+          " · "
+        )
+
+      with {:ok, title_md} <- list_item_title(it["action"], title) do
+        line =
+          "#{mark} #{if(lead != "", do: "#{esc(lead)}  ")}#{title_md}" <>
+            if(badge != "", do: " `#{code_esc(badge)}`", else: "") <>
+            if(detail != "", do: "\n    #{esc(detail)}", else: "")
+
+        {:cont,
+         {:ok,
+          emit(cur, sections(line), join([join([plain_mark, lead, title], " "), detail], " — "))}}
+      else
+        err -> {:halt, err}
+      end
+    end)
+  end
+
   defp render_type("table", n, s, acc) do
     cols = Enum.map(n["columns"] || [], &val_str(&1, s))
     rows = Enum.map(n["rows"] || [], fn row -> Enum.map(row, &table_cell(&1, s)) end)
@@ -273,7 +346,7 @@ defmodule SalixIM.Provider.Slack.View do
         [
           {normalize_cell_text(l), false}
           | Enum.map(series, fn {_, vs} ->
-              {with_unit(val_str(Enum.at(vs, i), s), unit), false}
+              {figure_words(Enum.at(vs, i), unit, s), false}
             end)
         ]
       end)
@@ -354,6 +427,9 @@ defmodule SalixIM.Provider.Slack.View do
   end
 
   defp render_type("button", %{"action" => %{"request" => _}}, _, _), do: {:error, @request_error}
+
+  # Slack shows the whole view already, so there is nothing to open.
+  defp render_type("button", %{"action" => %{"expand" => _}}, _, acc), do: {:ok, acc}
   defp render_type("button", n, s, acc), do: {:ok, emit(acc, [], "[#{val_str(n["label"], s)}]")}
 
   defp render_type("tabs", n, s, acc) do
@@ -407,14 +483,14 @@ defmodule SalixIM.Provider.Slack.View do
 
         "segmented" ->
           opts = Enum.map_join(n["options"] || [], " / ", &val_str(&1["label"], s))
-          "#{l}: #{if is_nil(v), do: opts, else: format_scalar(v)}"
+          "#{l}: #{if v in [nil, ""], do: opts, else: format_scalar(v)}"
 
         _ ->
           u = val_str(n["unit"], s)
 
           if is_nil(v),
-            do: "#{l} (#{with_unit("#{val_str(n["min"], s)}–#{val_str(n["max"], s)}", u)})",
-            else: "#{l}: #{with_unit(format_scalar(v), u)}"
+            do: "#{l} (#{figure_words("#{val_str(n["min"], s)}–#{val_str(n["max"], s)}", u, s)})",
+            else: "#{l}: #{figure_words(v, u, s)}"
       end
 
     {:ok, emit(acc, [], fb)}
@@ -432,6 +508,12 @@ defmodule SalixIM.Provider.Slack.View do
 
     {:ok, emit(acc, [], [aria | texts] |> Enum.uniq() |> Enum.join(" — "))}
   end
+
+  defp list_item_title(%{"openUrl" => url}, title) do
+    with :ok <- safe_url(url), do: format_mrkdwn_link(url, title, bold?: true)
+  end
+
+  defp list_item_title(_, title), do: {:ok, "*#{esc(title)}*"}
 
   defp render_table_data(cols, rows, align, title, acc) do
     cols = Enum.map(cols, &normalize_cell_text/1)
@@ -783,7 +865,17 @@ defmodule SalixIM.Provider.Slack.View do
     end
   end
 
+  # A Slack message is drawn as a chat message is.
   defp visible?(%{"when" => expr}, state) when is_binary(expr) do
+    case DynamicUIView.size_match(expr, "chat") do
+      nil -> state_visible?(expr, state)
+      shown -> shown
+    end
+  end
+
+  defp visible?(_, _), do: true
+
+  defp state_visible?(expr, state) do
     {s, t} = {if(is_map(state), do: state, else: %{}), String.trim(expr)}
 
     cond do
@@ -808,8 +900,6 @@ defmodule SalixIM.Provider.Slack.View do
         valid_state_key?(t) and truthy_scalar?(Map.get(s, t))
     end
   end
-
-  defp visible?(_, _), do: true
 
   defp truthy_scalar?(v) when is_boolean(v), do: v
   defp truthy_scalar?(v) when is_number(v), do: match?({:ok, f} when f != 0.0, to_finite_float(v))
@@ -940,10 +1030,54 @@ defmodule SalixIM.Provider.Slack.View do
     do: scan_template(rest, state, [<<ch::utf8>> | acc])
 
   defp rev_bin(acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
-  defp with_unit(v, ""), do: v
-  defp with_unit(v, "%" <> _ = u), do: v <> u
-  defp with_unit(v, "°" <> _ = u), do: v <> u
-  defp with_unit(v, u), do: v <> " " <> u
+
+  defp with_status(status, label), do: join([@status_marks[status], label], " ")
+  defp names(people, s), do: people |> List.wrap() |> Enum.map_join(", ", &val_str(&1, s))
+
+  # A figure as every client sets it (viewDraw.ts `figureWords`): thousands apart, a
+  # currency's sign before the digits. Words with no digit take no sign, and a sign
+  # already there is not set twice.
+  defp figure_words(value, unit, s) do
+    sign = String.trim(unit)
+    currency? = Regex.match?(~r/^(?:[A-Z]{1,3})?[$€£¥₩₹]$/u, sign)
+    said = if groups?(value, unit, currency?), do: group(value), else: val_str(value, s)
+    figure? = Regex.match?(~r/\d/, said)
+
+    cond do
+      unit == "" ->
+        said
+
+      sign == "%" ->
+        if figure? and not Regex.match?(~r/%\s*$/, said), do: said <> "%", else: said
+
+      currency? ->
+        if figure? and not Regex.match?(~r/[$€£¥₩₹]/u, said),
+          do: String.replace(said, ~r/^\D*/u, &(&1 <> sign), global: false),
+          else: said
+
+      String.starts_with?(unit, ["%", "°"]) ->
+        said <> unit
+
+      true ->
+        said <> " " <> unit
+    end
+  end
+
+  # A short figure of no unit may be a year.
+  defp groups?(value, unit, currency?) when is_number(value),
+    do: currency? or abs(value) >= 10_000 or (abs(value) >= 1000 and unit not in ["", "年"])
+
+  defp groups?(_, _, _), do: false
+
+  defp group(value) do
+    text = format_scalar(value)
+
+    case Regex.run(~r/^(-?\d+)(\.\d+)?$/, text) do
+      [_, whole | rest] -> Regex.replace(~r/\B(?=(\d{3})+$)/, whole, ",") <> Enum.join(rest)
+      _ -> text
+    end
+  end
+
   defp maybe_put(map, _k, nil), do: map
   defp maybe_put(map, k, v), do: Map.put(map, k, v)
   defp join(parts, sep), do: parts |> Enum.reject(&(&1 in [nil, ""])) |> Enum.join(sep)

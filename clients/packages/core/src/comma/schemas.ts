@@ -370,6 +370,22 @@ export const taskRunsOnSchema = lazySchema(() =>
 );
 
 /**
+ * The Comma Mini App a build Task is creating or updating.
+ * Decorates the Task card with a building placeholder, so an unreadable value leaves the Task without.
+ */
+export const taskMiniAppSchema = lazySchema(() =>
+  z
+    .object({
+      app_id: z.string().min(1).max(256),
+      name: z.string().min(1).max(256).optional(),
+      latest_version: z.number().int().positive().optional(),
+    })
+    .strip()
+    .optional()
+    .catch(undefined)
+);
+
+/**
  * The model a Task runs on as its summary and list carry it. Decorates list rows,
  * so an unreadable value leaves the Task without and never fails its list.
  */
@@ -413,6 +429,8 @@ export const taskConversationSchema = lazySchema(() =>
       origin: z.string().max(256).optional(),
       /** Set when this Comma-initiated Task runs on a connected Monoid (`still.fail`) station. */
       runs_on: taskRunsOnSchema,
+      /** Set when this Task builds a Comma Mini App. */
+      mini_app: taskMiniAppSchema,
       labels: z.array(z.string()).optional(),
       /** A coding Task's pull request, as last read from GitHub. */
       pull_request: taskPullRequestSchema,
@@ -610,9 +628,16 @@ export const taskSummarySchema = lazySchema(() =>
       labels: z.array(z.string()).optional(),
       origin: z.string().max(256).optional(),
       runs_on: taskRunsOnSchema,
+      mini_app: taskMiniAppSchema,
       loop: z.unknown().transform(taskLoop).optional(),
       /** The model the Task runs on, when known. */
       model: taskModelSummarySchema,
+      review_version: z
+        .number()
+        .int()
+        .nonnegative()
+        .nullish()
+        .transform((value) => (value == null ? undefined : value)),
       run_started_at: z.number().int().positive().optional(),
       status: z.string().min(1).max(256),
       title: z.string().max(2_048),

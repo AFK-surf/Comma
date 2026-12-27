@@ -134,7 +134,7 @@ export function InboxInvitationRowView({
         avatar={<HostAvatar host={invitation.host} size="sm" />}
         avatarLabel={nameOf(invitation.host)}
         badge={<PeopleGroupFilledIcon />}
-        badgeTone="brand"
+        badgeTone="purple"
         className={inboxItemHover}
         selected={selected}
         subtitle={m.people_invited_by({ name: nameOf(invitation.host) })}

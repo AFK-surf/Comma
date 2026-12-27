@@ -99,7 +99,11 @@ export interface FloatingToolbarProps {
   canResetCrop?: boolean | undefined;
   /** Hides AI editing actions (Quick edit, Remove BG, Upscale, Split layers) for External Email Guests. */
   hideAiActions?: boolean | undefined;
+  /** Shows the "Send to Chat" button only when the host surface supports staging selections. */
+  canSendToChat?: boolean | undefined;
   isBusy?: boolean | undefined;
+  /** Monotonic token incremented when an external trigger (e.g. context menu) opens Quick edit. */
+  quickEditRequestToken?: number | undefined;
   outerRef?: RefObject<HTMLDivElement | null> | undefined;
   onBarWidthChange?: ((width: number) => void) | undefined;
   onEditAction: (action: WhiteboardEditAction, prompt?: string) => void;
@@ -121,6 +125,12 @@ function ToolbarDivider() {
   );
 }
 
+const TOOLBAR_IDLE_BUTTON_CLASSES =
+  "text-secondary [--comma-button-hover-bg:var(--color-bg-secondary-hover)] [--comma-button-hover-fg:var(--color-text-primary)] hover:bg-secondary-hover hover:text-primary active:bg-quaternary";
+
+const TOOLBAR_ACTIVE_BUTTON_CLASSES =
+  "bg-quaternary font-medium text-primary [--comma-button-hover-bg:var(--color-bg-quaternary)] [--comma-button-hover-fg:var(--color-text-primary)] hover:bg-quaternary";
+
 /**
  * A 32px action in the bar (8px corners, concentric with the bar's 12px
  * corners and 4px padding). Labelled actions collapse to an icon with a
@@ -131,7 +141,7 @@ function ToolbarAction({
   icon,
   showLabel,
   isDisabled,
-  emphasized = false,
+  active,
   testId,
   onPress,
 }: {
@@ -139,7 +149,7 @@ function ToolbarAction({
   icon: ReactNode;
   showLabel: boolean;
   isDisabled: boolean;
-  emphasized?: boolean;
+  active?: boolean;
   testId: string;
   onPress: () => void;
 }) {
@@ -147,10 +157,9 @@ function ToolbarAction({
     "shrink-0 rounded-md",
     whiteboardToolbarButtonFocusClasses,
     showLabel && "text-sm",
-    emphasized
-      ? "bg-quaternary font-medium text-primary hover:bg-quaternary"
-      : "text-secondary"
+    active === true ? TOOLBAR_ACTIVE_BUTTON_CLASSES : TOOLBAR_IDLE_BUTTON_CLASSES
   );
+  const pressed = active === undefined ? {} : { "aria-pressed": active };
   if (showLabel) {
     return (
       <Button
@@ -160,6 +169,7 @@ function ToolbarAction({
         iconLeading={icon}
         className={className}
         data-testid={testId}
+        {...pressed}
         onPress={onPress}
       >
         {label}
@@ -177,6 +187,7 @@ function ToolbarAction({
         className={className}
         aria-label={label}
         data-testid={testId}
+        {...pressed}
         onPress={onPress}
       />
     </Tooltip>
@@ -194,7 +205,9 @@ export const FloatingToolbar = memo(function FloatingToolbar({
   canCrop,
   canResetCrop = false,
   hideAiActions = false,
+  canSendToChat = true,
   isBusy = false,
+  quickEditRequestToken,
   outerRef,
   onBarWidthChange,
   onEditAction,
@@ -253,6 +266,13 @@ export const FloatingToolbar = memo(function FloatingToolbar({
     setQuickEditOpen(false);
   }, [selectedCount]);
 
+  // Open inline prompt when triggered externally (e.g. canvas card context menu)
+  useEffect(() => {
+    if (quickEditRequestToken && quickEditRequestToken > 0) {
+      setQuickEditOpen(true);
+    }
+  }, [quickEditRequestToken]);
+
   const handleQuickEditSubmit = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = prompt.trim();
@@ -300,7 +320,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
                   label={messages.whiteboard_quick_edit()}
                   icon={<BubblePlusIcon />}
                   showLabel
-                  emphasized
+                  active={quickEditOpen}
                   isDisabled={isBusy}
                   testId="whiteboard-action-quick-edit"
                   onPress={() => setQuickEditOpen((v) => !v)}
@@ -345,14 +365,16 @@ export const FloatingToolbar = memo(function FloatingToolbar({
           testId="whiteboard-action-download"
           onPress={onDownload}
         />
-        <ToolbarAction
-          label={messages.whiteboard_send_to_chat()}
-          icon={<SendIcon />}
-          showLabel={false}
-          isDisabled={isBusy}
-          testId="whiteboard-action-send-to-chat"
-          onPress={onSendToChat}
-        />
+        {canSendToChat ? (
+          <ToolbarAction
+            label={messages.whiteboard_send_to_chat()}
+            icon={<SendIcon />}
+            showLabel={false}
+            isDisabled={isBusy}
+            testId="whiteboard-action-send-to-chat"
+            onPress={onSendToChat}
+          />
+        ) : null}
 
         {hasOverflow ? (
           <>
@@ -366,7 +388,8 @@ export const FloatingToolbar = memo(function FloatingToolbar({
                   isDisabled={isBusy}
                   iconLeading={<MoreHorizontalIcon />}
                   className={cx(
-                    "shrink-0 rounded-md text-secondary",
+                    "shrink-0 rounded-md",
+                    TOOLBAR_IDLE_BUTTON_CLASSES,
                     whiteboardToolbarButtonFocusClasses
                   )}
                   aria-label={messages.whiteboard_more_actions()}

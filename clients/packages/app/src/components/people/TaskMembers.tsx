@@ -40,6 +40,36 @@ import { AvatarStack, type Face } from "./AvatarStack";
 import { addMembersFailure } from "./startFailure";
 import { usePeopleAvatars } from "./usePersonName";
 
+export interface MembershipResolution {
+  membership: Collaboration | undefined;
+  isResolving: boolean;
+  isForeignGroup: boolean;
+}
+
+/**
+ * Resolves whether `conversationId` in `groupId` belongs to another Group and whether the
+ * account's active collaboration membership has finished loading.
+ */
+export function useMembershipResolution(
+  conversationId: string | undefined,
+  groupId: string | undefined
+): MembershipResolution {
+  // The account's own Group, from the workspace the app already follows: no subscription of its own.
+  const own = useActiveWorkspace()?.workspace;
+  const hasIds = Boolean(conversationId && groupId);
+  const isForeignGroup = Boolean(hasIds && own && own.groupId !== groupId);
+  const { value } = useTopic(isForeignGroup ? { topic: "collaborations" } : null);
+  const collaborationsPending =
+    value === undefined || (value.items === null && !value.error);
+  const isResolving = Boolean(
+    hasIds && (!own || (isForeignGroup && collaborationsPending))
+  );
+  const membership = value?.items?.find(
+    (item) => item.status === "active" && item.task.id === conversationId
+  );
+  return { membership, isResolving, isForeignGroup };
+}
+
 /**
  * The Task together the account joined as a member, if `conversationId` is one. Only a Task of another Group
  * (`groupId` not the account's own) can be: a Task of its own Group reads no memberships.
@@ -48,15 +78,7 @@ export function useMembership(
   conversationId: string | undefined,
   groupId: string | undefined
 ): Collaboration | undefined {
-  // The account's own Group, from the workspace the app already follows: no subscription of its own.
-  const own = useActiveWorkspace()?.workspace;
-  const elsewhere = Boolean(
-    conversationId && groupId && own && own.groupId !== groupId
-  );
-  const { value } = useTopic(elsewhere ? { topic: "collaborations" } : null);
-  return value?.items?.find(
-    (item) => item.status === "active" && item.task.id === conversationId
-  );
+  return useMembershipResolution(conversationId, groupId).membership;
 }
 
 /**

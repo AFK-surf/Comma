@@ -37,12 +37,13 @@ fn rs4(rs : Array[(Double, Double, Double, Double)]) -> String {
 
 test "content split: the route and the open Chat Sidebar are two cards space-md apart; closed, the route's card alone" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("req-1"), w=1440.0, h=900.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, home_spaces_enabled: true })))
   let t = page(m)
   t.run_shown(400.0)
   let one = split_cards(t)
   debug_assert(one.length() == 1, "one card while the sidebar is closed: \{rs4(one)}")
   let (x0, y0, w0, h0) = one[0]
-  debug_assert(x0 == comma_ui::left_rail_width && x0 + w0 == 1440.0 - comma_tokens::space_xs, "the route's card from the rail to the window's gutter: \{r4(one[0])}")
+  debug_assert(x0 == comma_ui::left_rail_width + m.page_sidebar_width() && x0 + w0 == 1440.0 - comma_tokens::space_xs, "the canvas from the page's sidebar to the window's gutter: \{r4(one[0])}")
   m.act(comma_app_state::AppAction::ToggleRightSidebar)
   t.run_shown(600.0)
   let two = split_cards(t)
@@ -86,22 +87,23 @@ test "left rail: a press where none of its places is moves the window; its place
   t.dispose()
 }
 
-// (the Chat Sidebar's card as drawn now: the content panel's card right of the rail's; None while it is not drawn)
+// (the Chat Sidebar's card as drawn now: the second of the content panel's cards; None while it is not drawn)
 fn side_card(t : ui::Tester) -> Option[(Double, Double, Double, Double)] {
-  for c in split_cards(t) {
-    if c.0 > comma_ui::left_rail_width + 1.0 {
-      return Some(c)
-    }
-  }
-  None
+  let cards = split_cards(t)
+  if cards.length() == 2 { Some(cards[1]) } else { None }
+}
+
+fn enable_home_spaces(m : comma_app_state::AppModel) -> Unit {
+  m.settings_feed.set(comma_app_state::SettingsFeed::{ ..m.settings_feed.untracked(), home_spaces_enabled: true })
 }
 
 test "content split: in a narrow window the sidebar's card keeps its drawn width all the way in and all the way out" {
-  // (960: the route's minimum 560 leaves the sidebar 344, less than the 440 chosen)
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("req-1"), w=960.0, h=800.0)
-  let t = page(m, w=960.0, h=800.0)
+  // (860: the canvas's least leaves the sidebar 379, less than the 440 chosen)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("req-1"), w=860.0, h=800.0)
+  enable_home_spaces(m)
+  let t = page(m, w=860.0, h=800.0)
   t.run_shown(400.0)
-  let want = 960.0 - 4.0 - comma_app_state::left_rail_width - 560.0 - comma_app_state::split_panel_gap
+  let want = 860.0 - 4.0 - comma_app_state::left_rail_width - comma_tokens::shell_canvas_min_width - comma_app_state::split_panel_gap
   comma_ui::cause(fn() { m.act(comma_app_state::AppAction::ToggleRightSidebar) })
   let mut seen_in = 0
   for _ in 0..<20 {
@@ -116,7 +118,7 @@ test "content split: in a narrow window the sidebar's card keeps its drawn width
   }
   t.run_shown(400.0)
   let (rest_x, _, rest_w, _) = side_card(t).unwrap_or((0.0, 0.0, 0.0, 0.0))
-  debug_assert(rest_w == want && rest_x == 960.0 - 4.0 - want, "at rest: \{rest_x} \{rest_w}")
+  debug_assert(rest_w == want && rest_x == 860.0 - 4.0 - want, "at rest: \{rest_x} \{rest_w}")
   debug_assert(seen_in > 1, "seen on its way in: \{seen_in} frames")
   comma_ui::cause(fn() { m.act(comma_app_state::AppAction::ToggleRightSidebar) })
   let mut seen_out = 0
@@ -136,5 +138,30 @@ test "content split: in a narrow window the sidebar's card keeps its drawn width
   debug_assert(seen_out > 1 && last_x > rest_x, "seen on its way out: \{seen_out} frames, to \{last_x}")
   t.run_shown(400.0)
   debug_assert(side_card(t) is None, "gone once out")
+  t.dispose()
+}
+
+test "home_spaces_enabled gates the unified shell chrome and live-switches without losing the frame" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("req-1"), w=1440.0, h=900.0)
+  debug_assert(!m.home_spaces_enabled(), "defaults off")
+  let t = page(m)
+  t.run_shown(400.0)
+  let off_cards = split_cards(t)
+  debug_assert(off_cards.length() == 1 && off_cards[0].0 == comma_ui::left_rail_width, "off: single full route card from left rail: \{rs4(off_cards)}")
+  debug_assert(m.page_side.get() == None, "off: no page sidebar state")
+  debug_assert(!m.shortcut_on(comma_app_state::Shortcut::TogglePageSidebar), "off: page sidebar shortcut disabled")
+  // Live-enable home_spaces_enabled
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, home_spaces_enabled: true })))
+  t.run_shown(400.0)
+  let on_cards = split_cards(t)
+  debug_assert(on_cards.length() == 1 && on_cards[0].0 == comma_ui::left_rail_width + m.page_sidebar_width(), "on: canvas starts past page sidebar: \{rs4(on_cards)}")
+  debug_assert(m.page_side.get() is Some(_), "on: page sidebar state active")
+  debug_assert(m.shortcut_on(comma_app_state::Shortcut::TogglePageSidebar), "on: page sidebar shortcut enabled")
+  // Live-disable back to legacy shell
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, home_spaces_enabled: false })))
+  t.run_shown(400.0)
+  let back_cards = split_cards(t)
+  debug_assert(back_cards.length() == 1 && back_cards[0].0 == comma_ui::left_rail_width, "back to off: full route card restored: \{rs4(back_cards)}")
+  debug_assert(m.page_side.get() == None, "back to off: page sidebar cleared")
   t.dispose()
 }

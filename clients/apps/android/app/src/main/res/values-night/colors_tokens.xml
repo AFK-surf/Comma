@@ -83,18 +83,14 @@
     <color name="token_surface_ink">#0FF6F6F6</color>
 
     <!-- The Inbox's rows, as the desktop draws them in the dark. -->
-    <color name="token_inbox_badge_gray_bg">#18191B</color>
-    <color name="token_inbox_badge_gray_fg">#D1D1D1</color>
-    <color name="token_inbox_badge_brand_bg">#00010B</color>
-    <color name="token_inbox_badge_brand_fg">#3B7CFF</color>
-    <color name="token_inbox_badge_warning_bg">#4E1D09</color>
-    <color name="token_inbox_badge_warning_fg">#FEC84B</color>
-    <color name="token_inbox_badge_success_bg">#053321</color>
-    <color name="token_inbox_badge_success_fg">#75E0A7</color>
-    <color name="token_inbox_badge_error_bg">#55160C</color>
-    <color name="token_inbox_badge_error_fg">#FDA29B</color>
-    <color name="token_inbox_badge_orange_bg">#511C10</color>
-    <color name="token_inbox_badge_orange_fg">#F7B27A</color>
+    <color name="token_inbox_badge_gray">#D1D1D1</color>
+    <color name="token_inbox_badge_brand">#3B7CFF</color>
+    <color name="token_inbox_badge_warning">#F79009</color>
+    <color name="token_inbox_badge_success">#17B26A</color>
+    <color name="token_inbox_badge_error">#F04438</color>
+    <color name="token_inbox_badge_orange">#F7B27A</color>
+    <color name="token_inbox_badge_purple">#BDB4FE</color>
+    <color name="token_inbox_badge_pink">#FAA7E0</color>
     <color name="token_inbox_initials_bg">#54565A</color>
     <!-- An unread Inbox row's ground: the desktop's bg-tertiary in light, bg-secondary in dark. -->
     <color name="token_inbox_unread_bg">#18191B</color>

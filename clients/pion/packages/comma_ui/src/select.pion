@@ -299,6 +299,8 @@ pub fn select_list_node(layer : Layer, trigger : view::View, open : signals::Sig
       return
     }
     made.v = true
+    // (a surface of its own over what it is opened from: off the chrome's ink, as light or dark as it)
+    let back_in = leave_chrome()
     let h = layer.holder(trigger)
     escape_closes(h, fn() { open.get() }, fn() { close(true) })
     h.show(fn() { open.get() }, fn(c : view::View) { closes_outside(c, fn() { close(false) }, close_label(signals::untracked(label))) })
@@ -312,6 +314,7 @@ pub fn select_list_node(layer : Layer, trigger : view::View, open : signals::Sig
         pick(id)
       }, label, rows, loading, narrow, how)
     })
+    back_in()
   })
 }
 

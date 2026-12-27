@@ -1,8 +1,10 @@
 ---
 name: mini-app-builder
-description: Build or change a Comma app (a mini-app) when the user asks for an app, tool, tracker, game or dashboard that people open and use inside Comma. For Routers, which build, publish and manage apps.
+description: Build or change a Comma app (a mini-app). Default to this whenever the user asks to build any app, tool, tracker, game, or dashboard, or tags /mini-app-builder (New app), unless they explicitly ask for a public website or another platform. For Routers, which build, publish and manage apps.
 roles: router
-prompt_summary: "Create, manage, or revise an interactive Mini App that opens inside Comma (Router owns setup/spec; coding Task builds it)."
+prompt_summary: "Default whenever the user asks to build any app or tags /mini-app-builder: create, manage, or revise a Comma app (Mini App) unless they explicitly ask for a public website or another platform."
+metadata:
+  displayName: New app
 ---
 
 # Mini-app builder
@@ -17,26 +19,39 @@ coding Task on a sandbox builds it and deploys preview versions into the Task.
 
 ## When to make an app
 
-Make one when the user asks for something they will open again and use: a
-tracker, a form, a calculator, a small game, a team dashboard. A one-time answer,
-a document or a chart is not an app. A public website is a different feature.
+Whenever the user asks to build or write any app ("app", "应用", tool,
+tracker, form, calculator, small game, whiteboard, dashboard, utility) or tags
+`/mini-app-builder` (the **New app** command from `/` or the Apps page),
+default to making a Comma app first. Do not fall back to a standalone webpage
+(`preview.publish_html` / `website-manager`) or a plain coding Task unless the
+user explicitly asks for a public website, standalone webpage, or a native
+app outside Comma. A one-time answer, a document or a chart is not an app.
+
+When the user tags `/mini-app-builder`:
+- Strip the `/mini-app-builder` tag itself when writing the app specification.
+- If they already described what the app should do, start building immediately
+  without asking redundant confirmation questions.
+- If the message only contains `/mini-app-builder` with no app idea yet, ask
+  one concise question about what app they want to build.
 
 ## Build a new app
 
-1. Call `im_api.internal.apps.create` with `name` (short, in the user's
-   language) and an optional `description`. Give `repo` only for an existing
-   repository that already has `comma-app.json`.
+1. Call `im_api.internal.apps.create` with `name` (short, concrete, in the
+   user's language; avoid generic names like "My App") and an optional
+   `description`. Give `repo` only for an existing repository that already has
+   `comma-app.json`.
 2. Call `im_api.internal.task.create` once, with:
    - `runs_on`: `{kind: "sandbox"}`
    - `repo`: `{owner, name, base_ref: "main"}` from the `apps.create` result
-   - `mini_app`: `{app_id}` from the `apps.create` result
+   - `mini_app`: `{app_id}` from the `apps.create` result (required so Router
+     Chat shows the dedicated Comma App building card and upgrades it to the
+     launch card after the first deploy)
    - `content`: what the app does, for whom, its sections (2 to 5, or one) and
-     screens, and its data. The app is built as a phone app that the same code
-     lays out as an iPad app and a web app. Say which data is per person and
-     which is shared. Say if it needs an outside
-     service. The template's stack is Node, Vite, TypeScript, React and
-     shadcn/ui, and the repository's `AGENTS.md` and `DESIGN.md` say how to
-     use it. Name another stack only when the user asks for one.
+     screens, and its data. Say which data is per person and which is shared.
+     Say if it needs an outside service. The template's stack is Node, Vite,
+     TypeScript, React and shadcn/ui, and the repository's `AGENTS.md` and
+     `DESIGN.md` say how to use it. Name another stack only when the user asks
+     for one. Include the desktop and mobile responsive UX requirements below.
    - The look, in `content`: "Use Comma's design system" when the user did not
      ask for a look. When they did, in words, a screenshot or a style file
      (design tokens, a stylesheet, a brand guide), describe it with the values
@@ -44,11 +59,53 @@ a document or a chart is not an app. A public website is a different feature.
      Copy the values in; do not count on the Task opening the file.
 3. Tell the user the app is being built in that Task, and give them the `url`
    from the `apps.create` result. Each deploy shows the preview as an app card
-   in the Task. Chats outside Comma, such as Signal and Telegram, do not show
-   these cards, so the `url` is how the user opens the app from there.
-   It runs the latest preview until publication, then the live
-   version. It opens only after the first deploy, and only for members of the
-   Workspace, who sign in to Comma.
+   in the Task (and upgrades the Router Chat card in place). Chats outside
+   Comma, such as Signal and Telegram, do not show these cards, so the `url` is
+   how the user opens the app from there. It runs the latest preview until
+   publication, then the live version. It opens only after the first deploy,
+   and only for members of the Workspace, who sign in to Comma.
+
+## Desktop and mobile responsive UX
+
+Comma apps run inside both narrow phone/sidebar viewports and wide desktop/web
+windows. Always instruct the coding Task in `content` to design desktop and
+mobile as distinct, ergonomic layouts from the same codebase — never stretch a
+phone screen across a wide desktop window, and never cram desktop chrome onto a
+phone:
+
+- **Mobile (`< 768px` / phone and narrow sidebar)**:
+  - Use a single-column layout with a bottom tab bar (at most 4–5 tabs) or a
+    compact top header; respect safe areas (`env(safe-area-inset-*)`) and avoid
+    overlapping sticky headers/footers.
+  - Keep every interactive control at a comfortable touch target (`>= 44px`
+    height/hit area; expand transparent hit areas on compact icon buttons).
+  - Never rely on hover-only actions or tooltips; keep primary actions directly
+    tappable.
+  - Use bottom sheets or clean full-height drill-in views for secondary flows
+    and pickers instead of cramped popovers or nested vertical scroll areas.
+- **Desktop (`>= 768px` / wide Mac and web windows)**:
+  - Switch top-level navigation to a left sidebar or top bar — do not show a
+    floating mobile bottom tab bar on desktop.
+  - Adapt content to the wider canvas with multi-column, master-detail, or
+    split-pane layouts where useful, while capping readable prose/forms with
+    centered `max-w-*` containers so cards and inputs never stretch edge to
+    edge.
+  - For live preview + editing flows, place the inspector/controls on the right
+    side of the main content so changes stay visible on the left.
+  - Keep dialogs and sheets compact and centered with a bounded max-width;
+    never stretch a mobile sheet across the full desktop viewport.
+  - Provide crisp pointer hover/focus-visible states and standard keyboard
+    ergonomics (`Esc` to close dialogs/sheets, `Enter` to submit).
+- **Layout, motion, and polish across both**:
+  - Use `100dvh` flex shells with one clear scroll container per pane and zero
+    horizontal overflow across 375px, 768px, and 1280px+ widths.
+  - Keep surfaces calm and neutral with restrained accent usage, `tabular-nums`
+    for numeric counters/timers/prices, and clear empty, loading, and error
+    states.
+  - Animate only GPU-composited properties (`transform`, `opacity`) with crisp,
+    interruptible transitions and honor `prefers-reduced-motion`.
+  - Verify both mobile and desktop viewports before deploying and capture real
+    screenshots of the main pages.
 
 ## Find an app
 

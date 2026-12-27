@@ -7,8 +7,10 @@ import type {
 import { initializeCommaI18n } from "@comma/i18n";
 import { CommaI18nProvider } from "@comma/i18n/react";
 import { cleanup, render } from "@comma/test-utils/render";
+import type { CSSProperties } from "react";
 import { afterEach, describe, expect, it } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
+import homeWidgets from "../../../../../../../shared/home-widgets.json";
 import { DeclarativeUiView } from "../DeclarativeUiView";
 
 afterEach(cleanup);
@@ -234,5 +236,375 @@ describe("DeclarativeUiView chart axis layout (real browser)", () => {
     const heads = [...container.querySelectorAll<HTMLElement>("th")];
     expect(heads).toHaveLength(6);
     for (const head of heads) expect(inkHeight(head)).toBeLessThan(24);
+  });
+});
+
+describe("DeclarativeUiView in a Home tile (real browser)", () => {
+  it("keeps each widget inside its tile and drops a row it has no room for whole", async () => {
+    await page.viewport(640, 500);
+    let dropped = 0;
+    const waiting = { type: "metric", value: 12, unit: "waiting" };
+    const rows = Array.from({ length: 12 }, (_, i) => ({ title: `Row ${i + 1}` }));
+    const widgets = {
+      ...homeWidgets,
+      crowded: {
+        version: 5,
+        view: {
+          type: "surface",
+          title: "Queue",
+          children: [waiting, { type: "list", items: rows }],
+        },
+      },
+      short: {
+        version: 5,
+        view: { type: "surface", title: "Queue", children: [waiting] },
+      },
+    };
+    const heights: Record<string, number> = {};
+    for (const [name, payload] of Object.entries(widgets))
+      for (const [size, width, height] of [
+        ["regular", 154, 154],
+        ["large", 320, 320],
+      ] as const) {
+        const { container, unmount } = render(
+          <CommaI18nProvider locale={locale}>
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                width,
+                minHeight: 154,
+                maxHeight: height,
+              }}
+            >
+              <DeclarativeUiView
+                payload={payload as unknown as DeclarativeUiPayload}
+                size={size}
+                locale="en"
+                onSaveState={() => {}}
+                onRequest={() => {}}
+                onOpenLink={() => {}}
+                onError={() => {}}
+              />
+            </div>
+          </CommaI18nProvider>
+        );
+        const tile = container.querySelector("section")!.getBoundingClientRect();
+        expect(tile.width, `${name} ${size}`).toBe(width);
+        expect(tile.height, `${name} ${size}`).toBeGreaterThanOrEqual(154);
+        expect(tile.height, `${name} ${size}`).toBeLessThanOrEqual(height);
+        if (size === "large") heights[name] = tile.height;
+        for (const row of container.querySelectorAll("li")) {
+          const box = row.getBoundingClientRect();
+          const list = row.parentElement!.getBoundingClientRect();
+          if (box.left >= list.right - 0.5) {
+            dropped++;
+            continue;
+          }
+          expect(box.bottom, `${name} ${size}: ${row.textContent}`).toBeLessThanOrEqual(
+            Math.min(list.bottom, tile.bottom) + 0.5
+          );
+        }
+        // Only a list gives way: a figure or a chart of these samples always shows.
+        expect(
+          [...container.querySelectorAll("[inert]:not(li)")].map(
+            (el) => el.textContent
+          ),
+          `${name} ${size}`
+        ).toEqual([]);
+        for (const button of container.querySelectorAll("button"))
+          if (!button.closest("li"))
+            expect(
+              button.getBoundingClientRect().bottom,
+              `${name} ${size}: ${button.textContent}`
+            ).toBeLessThanOrEqual(tile.bottom);
+        unmount();
+      }
+    expect(dropped).toBeGreaterThan(0);
+    // The full row is as tall as what it holds, from one cell to two.
+    expect(heights.short).toBe(154);
+    expect(heights.crowded).toBe(320);
+  });
+
+  it("keeps a row's title and time whole in the square, whoever comes to it", async () => {
+    await page.viewport(400, 400);
+    const rows = [
+      { title: "产品晨会", lead: "09:30–10:00", people: ["Lin", "Kai", "Maya"] },
+      { title: "Review", lead: "2:00 PM" },
+    ];
+    const drawn = (size: "regular" | "large", width: number) =>
+      render(
+        <CommaI18nProvider locale={locale}>
+          <div style={{ display: "flex", width, height: 154 }}>
+            <DeclarativeUiView
+              payload={{
+                version: 5,
+                summary: "Today",
+                view: {
+                  type: "surface",
+                  title: "Today",
+                  children: [{ type: "list", marker: "bar", items: rows }],
+                },
+              }}
+              locale="en"
+              size={size}
+              onSaveState={() => {}}
+              onRequest={() => {}}
+              onOpenLink={() => {}}
+              onError={() => {}}
+            />
+          </div>
+        </CommaI18nProvider>
+      );
+    const large = drawn("large", 320);
+    expect(large.container.textContent).toContain("09:30–10:00");
+    expect(large.container.textContent).toContain("LKM");
+    large.unmount();
+    const { container } = drawn("regular", 154);
+    const tile = container.querySelector("section")!.getBoundingClientRect();
+    for (const words of ["产品晨会", "09:30", "Review", "2:00 PM"]) {
+      const said = [...container.querySelectorAll<HTMLElement>("li span")].find(
+        (el) => el.textContent === words && el.childElementCount === 0
+      );
+      expect(said, words).toBeDefined();
+      const range = document.createRange();
+      range.selectNodeContents(said!);
+      const box = said!.getBoundingClientRect();
+      expect(range.getBoundingClientRect().height, words).toBeLessThan(24);
+      expect(said!.scrollWidth, words).toBeLessThanOrEqual(Math.ceil(box.width));
+      expect(box.right, words).toBeLessThanOrEqual(tile.right);
+      expect(box.bottom, words).toBeLessThanOrEqual(tile.bottom);
+    }
+  });
+
+  it("sets a gauge's ends clear of its tips, wherever it is drawn", async () => {
+    await page.viewport(640, 500);
+    const gauge: ViewNode = {
+      type: "gauge",
+      value: 11,
+      min: 4,
+      max: 12,
+      valueText: "11°",
+      label: "Clouds",
+      ends: ["4°", "12°"],
+    };
+    const small: ViewNode = {
+      type: "grid",
+      cols: 3,
+      children: [1, 2, 3].map(() => ({ type: "inset", children: [gauge] })),
+    };
+    for (const [size, width, child] of [
+      ["regular", 154, gauge],
+      ["chat", 400, gauge],
+      ["large", 320, small],
+    ] as const) {
+      const { container, unmount } = render(
+        <CommaI18nProvider locale={locale}>
+          <div
+            style={{ display: "flex", width, height: size === "regular" ? 154 : 320 }}
+          >
+            <DeclarativeUiView
+              payload={{
+                version: 5,
+                summary: "Tokyo",
+                view: { type: "surface", title: "Tokyo", children: [child] },
+              }}
+              locale="en"
+              size={size}
+              onSaveState={() => {}}
+              onRequest={() => {}}
+              onOpenLink={() => {}}
+              onError={() => {}}
+            />
+          </div>
+        </CommaI18nProvider>
+      );
+      const track = container.querySelector<SVGPathElement>(
+        "svg[viewBox] path[stroke]"
+      )!;
+      const svg = track.ownerSVGElement!;
+      const at = track.getPointAtLength(0);
+      const tips =
+        svg.getBoundingClientRect().top +
+        at.y +
+        Number(svg.getAttribute("stroke-width")) / 2;
+      const ends = [...container.querySelectorAll("span")].filter(
+        (el) => el.textContent === "4°"
+      );
+      expect(ends.length, size).toBeGreaterThan(0);
+      expect(ends[0]!.getBoundingClientRect().top, size).toBeGreaterThanOrEqual(
+        tips - 0.5
+      );
+      expect(ends[0]!.closest("[inert]"), size).toBeNull();
+      unmount();
+    }
+  });
+
+  it("drops the last parts of a stack that fills the tile, none cut across", async () => {
+    await page.viewport(640, 500);
+    const lines = Array.from({ length: 9 }, (_, i) => `Line ${i + 1}`);
+    const { container } = render(
+      <CommaI18nProvider locale={locale}>
+        <div
+          style={{ display: "flex", flexDirection: "column", width: 154, height: 154 }}
+        >
+          <DeclarativeUiView
+            payload={{
+              version: 5,
+              summary: "Lines",
+              view: {
+                type: "surface",
+                title: "Lines",
+                children: [
+                  {
+                    type: "stack",
+                    children: lines.map((text) => ({ type: "text", text })),
+                  },
+                ],
+              },
+            }}
+            size="regular"
+            locale="en"
+            onSaveState={() => {}}
+            onRequest={() => {}}
+            onOpenLink={() => {}}
+            onError={() => {}}
+          />
+        </div>
+      </CommaI18nProvider>
+    );
+    const tile = container.querySelector("section")!.getBoundingClientRect();
+    const seen = lines.filter((text) => {
+      const line = page.getByText(text, { exact: true }).element();
+      const box = line.getBoundingClientRect();
+      return !line.closest("[inert]") && box.top < tile.bottom && box.left < tile.right;
+    });
+    expect(seen.length).toBeGreaterThan(1);
+    expect(seen).toEqual(lines.slice(0, seen.length));
+    expect(seen.length).toBeLessThan(lines.length);
+    for (const text of seen)
+      expect(
+        page.getByText(text, { exact: true }).element().getBoundingClientRect().bottom,
+        text
+      ).toBeLessThanOrEqual(tile.bottom);
+  });
+
+  it("draws in the colour of the region it stands in, and in ink where that has none", async () => {
+    await page.viewport(640, 500);
+    const fillIn = (hue: number, themed: boolean, tone?: "success") => {
+      const { container, unmount } = render(
+        <CommaI18nProvider locale={locale}>
+          <div
+            style={
+              {
+                "--comma-theme-h": `${hue}deg`,
+                "--comma-theme-c": "0.015",
+              } as CSSProperties
+            }
+          >
+            <DeclarativeUiView
+              payload={{
+                version: 5,
+                summary: "Release",
+                view: {
+                  type: "surface",
+                  title: "Release",
+                  children: [
+                    { type: "progress", value: 40, ...(tone ? { tone } : {}) },
+                  ],
+                },
+              }}
+              size="large"
+              themed={themed}
+              locale="en"
+              onSaveState={() => {}}
+              onRequest={() => {}}
+              onOpenLink={() => {}}
+              onError={() => {}}
+            />
+          </div>
+        </CommaI18nProvider>
+      );
+      const card = getComputedStyle(container.querySelector("section")!);
+      const bar = container.querySelector('[role="progressbar"] > *')!;
+      const drawn = {
+        fill: getComputedStyle(bar).backgroundColor,
+        ground: `${card.backgroundColor} ${card.backgroundImage}`,
+      };
+      unmount();
+      return drawn;
+    };
+    const [green, purple, plain] = [
+      fillIn(150, true),
+      fillIn(300, true),
+      fillIn(150, false),
+    ];
+    expect(green.fill).toMatch(/^oklch\(0\.55 0\.13 150\)$/);
+    expect(purple.fill).toMatch(/^oklch\(0\.55 0\.13 300\)$/);
+    expect(plain.fill).not.toMatch(/ 150\)$/);
+    // A tone says something of its own: the region does not repaint it.
+    expect(fillIn(150, true, "success").fill).toBe(fillIn(300, false, "success").fill);
+    // The ground is the card's own, whatever is drawn on it.
+    expect(green.ground).toBe(fillIn(150, false, "success").ground);
+    expect(green.ground).toContain("none");
+  });
+
+  it("leaves no control to press or reach by Tab where a tile had no room for it", async () => {
+    await page.viewport(640, 500);
+    const expand = { expand: true } as const;
+    const views: Record<string, ViewNode[]> = {
+      part: [
+        { type: "button", label: "Shown", action: expand },
+        { type: "metric", label: "One", value: 1 },
+        { type: "metric", label: "Two", value: 2 },
+        { type: "metric", label: "Three", value: 3 },
+        { type: "button", label: "Hidden", action: expand },
+      ],
+      row: [
+        {
+          type: "list",
+          items: Array.from({ length: 12 }, (_, i) => ({
+            title: i === 0 ? "Shown" : i === 11 ? "Hidden" : `Row ${i}`,
+            action: expand,
+          })),
+        },
+      ],
+    };
+    for (const [name, children] of Object.entries(views)) {
+      const { container, unmount } = render(
+        <CommaI18nProvider locale={locale}>
+          <div style={{ display: "flex", flexDirection: "column", height: 154 }}>
+            <DeclarativeUiView
+              payload={{
+                version: 5,
+                summary: "s",
+                view: { type: "surface", title: "Queue", children },
+              }}
+              size="large"
+              locale="en"
+              onSaveState={() => {}}
+              onRequest={() => {}}
+              onOpenLink={() => {}}
+              onError={() => {}}
+              onExpand={() => {}}
+            />
+          </div>
+        </CommaI18nProvider>
+      );
+      const tile = container.querySelector("section")!;
+      const place = tile.getBoundingClientRect().left;
+      const reached: string[] = [];
+      for (let i = 0; i < 16; i++) {
+        await userEvent.tab();
+        const at = document.activeElement;
+        if (at && container.contains(at)) reached.push(at.textContent!);
+      }
+      expect(reached, name).toContain("Shown");
+      expect(reached, name).not.toContain("Hidden");
+      for (const held of [tile, ...tile.querySelectorAll("*")])
+        expect([held.scrollLeft, held.scrollTop], name).toEqual([0, 0]);
+      expect(tile.getBoundingClientRect().left, name).toBe(place);
+      unmount();
+    }
   });
 });

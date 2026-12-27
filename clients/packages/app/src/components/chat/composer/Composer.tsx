@@ -753,7 +753,7 @@ export const Composer = memo(function Composer({
                 id: skill.skill_id,
                 label,
                 description: describe(messages),
-                searchText: skill.skill_id,
+                searchText: `${skill.skill_id} ${label.toLowerCase().replace(/\s+/g, "-")}`,
                 icon,
                 descriptionPlacement: "inline" as const,
                 plainText: `/${skill.skill_id}`,

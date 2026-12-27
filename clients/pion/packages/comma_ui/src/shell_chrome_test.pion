@@ -1,0 +1,152 @@
+// The shell's chrome: what stands on it is ink over its ground, light or dark on its own; what floats over it is not;
+// and the window bar's row, with a page's sidebar and without.
+
+import "comma_icons"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+test "chrome: words, icons, lines and lit rows are ink over the ground, black in light and white in dark, whatever the app is" {
+  set_theme(None)
+  set_dark(Some(true))
+  let mode = signals::signal(ScopeMode::ScopeLight)
+  let chrome = ThemeScope::new(fn() { mode.get() }, chrome=true)
+  let read = fn() { theme_scope(chrome, fn() { let c = colors(); (c.text_primary, c.sidebar_icon_primary, c.sidebar_bg_item, chrome_selected(), c.border_primary, c.main_panel_bg) }) }
+  let share = fn(ink : Int64, pct : Double) { alpha(ink, pct / 100.0) }
+  debug_assert(read() == (share(0x000000FFL, 90.0), share(0x000000FFL, 64.0), share(0x000000FFL, 5.0), share(0x000000FFL, 10.0), share(0x000000FFL, 10.0), colors_as(false).bg_window), "light ink over a light ground under a dark app")
+  mode.set(ScopeMode::ScopeDark)
+  set_dark(Some(false))
+  debug_assert(read() == (share(0xFFFFFFFFL, 96.0), share(0xFFFFFFFFL, 64.0), share(0xFFFFFFFFL, 5.0), share(0xFFFFFFFFL, 10.0), share(0xFFFFFFFFL, 10.0), colors_as(true).bg_window), "white ink over a dark ground under a light app")
+  // (a surface of its own: the scope's dark, none of its ink; a plain scope has none either)
+  debug_assert(theme_scope(chrome, fn() { off_chrome(fn() { colors().text_primary }) }) == colors_as(true).text_primary, "off the chrome, the scope's own dark colours")
+  debug_assert(theme_scope(chrome, fn() { in_app_theme(fn() { colors().text_primary }) }) == colors_as(false).text_primary, "in the app's theme, the app's light ones")
+  debug_assert(off_chrome(fn() { colors().text_primary }) == colors_as(false).text_primary && theme_scope_now() is None, "outside the chrome it changes nothing")
+}
+
+test "chrome: a menu and a tooltip opened from it keep solid grounds of the scope's own" {
+  set_theme(None)
+  set_dark(Some(false))
+  let chrome = ThemeScope::new(fn() { ScopeMode::ScopeDark }, chrome=true)
+  let open = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    theme_scope(chrome, fn() {
+      let a = button_node(p, fn() { "More" }, fn() { open.set(true) })
+      menu_node(layer, a, open, fn() { [menu_item("Rename", fn() { () })] }, width=211.0)
+    })
+  })
+  open.set(true)
+  t.run_shown(600.0)
+  let mut ground = 0L
+  for d in t.drawn() {
+    if near(d.w, 211.0) && d.ground != 0L { ground = d.ground }
+  }
+  debug_assert(ground == colors_as(true).bg_popup_secondary, "the menu's panel is the dark popup's own")
+  let mut ink = 0L
+  for w in t.drawn_words_found() {
+    if w.0.words == "Rename" { ink = w.0.ink }
+  }
+  debug_assert((ink & 0xFFL) == 0xFFL, "its rows' words are whole ink, not the chrome's share of it")
+  t.dispose()
+}
+
+test "window bar: the sidebar's button then back and forward stand after the lights, in one place folded or not; the search hint keeps the middle" {
+  let there = signals::signal(true)
+  let shown = signals::signal(true)
+  let crowded = signals::signal(false)
+  let guest = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(800.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label="Bar"))))
+      let _ = window_bar_node(row, fn() { "Find" }, fn() { () }, fn() { () }, traffic_lights=true, window_keys=fn() { false }, sidebar=bar_sidebar(
+        there=fn() { there.get() },
+        shown=fn() { shown.get() },
+        crowded=fn() { crowded.get() },
+        label=fn() { "Inbox" },
+        press=fn() { shown.set(!shown.get()) },
+      ), middle=fn(mid : view::View) { let _ = mid.box(fn(b : view::View) -> Unit { let _ = b.width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(20.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label="Guest")))) }) }, middle_there=fn() { guest.get() },
+      trailing=fn(v : view::View) { let _ = shell_icon_button_node(v, comma_icons::outlined_settings_gear_2, fn() { "Side" }, fn() { () }) })
+    })
+  })
+  t.run_shown(100.0)
+  let bar = rect_of(t, view::Role::Group, "Bar")
+  let in_bar = fn(role : view::Role, name : String) -> (Double, Double, Double, Double) {
+    let r = rect_of(t, role, name)
+    (r.0 - bar.0, r.1 - bar.1, r.2, r.3)
+  }
+  let row = fn(name : String, x : Double) {
+    let r = in_bar(view::Role::Button, name)
+    debug_assert(near(r.0, x) && near(r.1, 10.0) && near(r.2, tw(6.0)) && near(r.3, tw(6.0)), "\{name}: \{r.0},\{r.1}, not \{x},10")
+  }
+  let centred = fn(role : view::Role, name : String) {
+    let r = in_bar(role, name)
+    debug_assert(near(r.0 + r.2 / 2.0, (800.0 + comma_tokens::space_sm - comma_tokens::space_lg) / 2.0) && near(r.1 + r.3 / 2.0, 22.0), "\{name} in the middle of the bar's insets: \{r.0},\{r.1} \{r.2},\{r.3}")
+  }
+  debug_assert(near(bar.3, 42.0), "as high as it was: \{bar.3}")
+  // (`pl-sm`, the 64 slot, `gap-md`, the button, `gap-md`, then the two `gap-xs` apart; `pr-lg` at the other end)
+  row("Collapse Inbox panel", 78.0)
+  row("Back", 110.0)
+  row("Forward", 138.0)
+  row("Side", 800.0 - comma_tokens::space_lg - tw(6.0))
+  centred(view::Role::Button, "Find")
+  debug_assert(near(in_bar(view::Role::Button, "Find").2, window_bar_search_max_width), "up to its most: \{in_bar(view::Role::Button, "Find").2}")
+  t.click(view::Role::Button, label="Collapse Inbox panel")
+  t.run_shown(200.0)
+  row("Expand Inbox panel", 78.0)
+  row("Back", 110.0)
+  row("Forward", 138.0)
+  crowded.set(true)
+  t.run_shown(50.0)
+  debug_assert(t.get(view::Role::Button, label="Expand Inbox panel").disabled, "crowded out, it does nothing")
+  there.set(false)
+  t.run_shown(50.0)
+  debug_assert(t.query(view::Role::Button, label="Expand Inbox panel") is None, "no sidebar: no button")
+  row("Back", 78.0)
+  centred(view::Role::Button, "Find")
+  guest.set(true)
+  t.run_shown(50.0)
+  debug_assert(t.query(view::Role::Button, label="Find") is None, "a guest's prompt in its place")
+  centred(view::Role::Status, "Guest")
+  t.dispose()
+}
+
+test "window bar: in the shell's chrome the search field keeps the panel's ground, light and dark, off the bar's" {
+  set_theme(None)
+  set_dark(Some(false))
+  for dark in [false, true] {
+    let chrome = ThemeScope::new(fn() { if dark { ScopeMode::ScopeDark } else { ScopeMode::ScopeLight } }, chrome=true)
+    let t = case(fn(p : view::View) {
+      theme_scope(chrome, fn() {
+        let _ = p.box(fn(row : view::View) -> Unit {
+          let _ = row.width(view::Live::Is(Some(800.0)))
+          let _ = window_bar_node(row, fn() { "Find" }, fn() { () }, fn() { () }, window_keys=fn() { false })
+        })
+      })
+    })
+    t.run_shown(100.0)
+    let field = ground_of_width(t, window_bar_search_max_width)
+    debug_assert(field == colors_as(dark).main_panel_bg && field != colors_as(dark).bg_window, "the field on its own ground, dark \{dark}: \{field}")
+    t.dispose()
+  }
+}
+
+test "left rail: its places start at its top and its foot stands at the shared footer inset" {
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(shell : view::View) {
+      let _ = shell.row(view::Live::Is(true)).height(view::Live::Is(Some(420.0)))
+      let _ = left_rail_of(shell, [rail_item("Home", comma_icons::outlined_home_roof), rail_item("Inbox", comma_icons::outlined_box_2)], fn(i : Int) { i == 0 }, fn(_i : Int) { () },
+        foot=fn(r : view::View) { let _ = r.box(fn(b : view::View) -> Unit { let _ = b.width(view::Live::Is(Some(21.0))).height(view::Live::Is(Some(comma_tokens::shell_footer_height))).ground(view::Live::Is(0x123456FFL)) }) })
+    })
+  })
+  t.run_shown(50.0)
+  let rail = rect_of(t, view::Role::Navigation, "Main")
+  let home = rect_of(t, view::Role::Button, "Home")
+  let inbox = rect_of(t, view::Role::Button, "Inbox")
+  debug_assert(near(home.1 - rail.1, left_rail_top) && near(inbox.1 - home.1, tw(7.0) + left_rail_gap), "from the top, a step apart: \{home.0},\{home.1} \{inbox.0},\{inbox.1}")
+  for d in t.drawn() {
+    if d.ground == 0x123456FFL {
+      debug_assert(near(rail.1 + rail.3 - (d.y + d.h), comma_tokens::shell_footer_inset), "the foot stands at the footers' inset: \{d.y + d.h}")
+    }
+  }
+  t.dispose()
+}

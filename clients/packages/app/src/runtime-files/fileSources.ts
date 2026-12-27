@@ -16,6 +16,7 @@ export interface ConversationFileSource {
   mimeType?: string;
   size?: number;
   workspacePath?: string;
+  blobUuid?: string | null;
 }
 
 export const conversationFileSourceKey = (source: ConversationFileSource) =>

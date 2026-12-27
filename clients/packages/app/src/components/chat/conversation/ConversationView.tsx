@@ -28,6 +28,7 @@ import {
 import { measureImageBlobDimensions } from "../../whiteboard/cropExport";
 import {
   decodeVideoMetadataAndPoster,
+  detectBlobImageMime,
   inferVideoMimeType,
 } from "../../whiteboard/mediaDrop";
 import { createCoreWhiteboardClient } from "../../whiteboard/whiteboardApi";
@@ -35,7 +36,25 @@ import {
   defaultConversationBoardId,
   whiteboardTaskConversationId,
 } from "../../whiteboard/engine/schema";
-import { enqueueIncomingWhiteboardImage } from "../../whiteboard/whiteboardStore";
+import {
+  enqueueIncomingWhiteboardBatch,
+  enqueueIncomingWhiteboardImage,
+  getLoadedWhiteboardIndex,
+  isMediaSourceOnLoadedWhiteboard,
+  isWhiteboardBatchApplying,
+  isWhiteboardPanelActive,
+  recordWhiteboardSendToChat,
+  subscribeLoadedWhiteboardIndex,
+  subscribeWhiteboardBatchApplying,
+  subscribeWhiteboardPanelActive,
+  tryAcquireWhiteboardBatchApply,
+  whiteboardMediaSourceKey,
+  type IncomingWhiteboardImage,
+} from "../../whiteboard/whiteboardStore";
+import {
+  extractTaskWhiteboardMediaItems,
+  resolveRouterMediaTargetTask,
+} from "../../whiteboard/routerMediaTargetTask";
 import {
   pressedMedia,
   whiteboardBoardKey,
@@ -78,6 +97,8 @@ import type {
 import { useTaskSummary } from "../../tasks/useTaskArchive";
 import {
   ThreadWhiteboardOpenContext,
+  type ThreadWhiteboardMediaCheckTarget,
+  type ThreadWhiteboardOpenFn,
   type ThreadWhiteboardOpenTarget,
 } from "../thread/threadContexts";
 import { useTaskSequenceEntry } from "../../tasks/taskSequence";
@@ -124,6 +145,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentProps,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
@@ -1000,50 +1022,123 @@ export const ConversationView = memo(function ConversationView({
       const resolvedGroupId = groupId ?? stateRef.current.conversation?.group_id;
       const resolvedWorkspaceId =
         workspaceId ?? (membership ? resolvedGroupId : undefined);
-      const resolvedConversationId =
-        whiteboardConversationId ?? stateRef.current.conversation?.id;
       if (
         !resolvedGroupId ||
         !resolvedWorkspaceId ||
-        !resolvedConversationId ||
         !optionalSidebarActions ||
         !source.fromAgent ||
         !source.attachment
       ) {
         return;
       }
+
+      const isRouterRedirect = !whiteboardConversationId;
+      let targetConversationId: string | undefined = whiteboardConversationId;
+      let targetGroupId = resolvedGroupId;
+      let targetTitle =
+        stateRef.current.conversation?.title?.trim() ||
+        messages.whiteboard_default_title();
+
+      if (isRouterRedirect) {
+        const resolvedTask = resolveRouterMediaTargetTask(
+          stateRef.current.messages,
+          source.attachment.messageId
+        );
+        if (!resolvedTask) return;
+        targetConversationId = resolvedTask.conversationId;
+        targetGroupId = resolvedTask.groupId ?? resolvedGroupId;
+        targetTitle = resolvedTask.title?.trim() || messages.whiteboard_default_title();
+      }
+      if (!targetConversationId) return;
+
+      const blobUuid = source.blobUuid ?? source.attachment.blobUuid ?? null;
+
       // One board per Task.
-      const targetBoardId = defaultConversationBoardId(resolvedConversationId);
-      // The picture lifts off, then the sidebar opens, both in the click itself:
-      // the board loads while the file is pinned and read.
-      const flightId = whiteboardFly.begin({
-        boardKey: whiteboardBoardKey(resolvedGroupId, targetBoardId),
-        mediaKey: `${source.attachment.messageId}:${source.attachment.attachmentIndex}`,
-        media: pressedMediaRef.current,
-      });
+      const targetBoardId = defaultConversationBoardId(targetConversationId);
+      // For same-page Task media, lift the picture off while the sidebar opens.
+      // For Router Chat redirect, navigate straight to the Task page + whiteboard.
+      const flightId = isRouterRedirect
+        ? undefined
+        : whiteboardFly.begin({
+            boardKey: whiteboardBoardKey(targetGroupId, targetBoardId),
+            mediaKey: `${source.attachment.messageId}:${source.attachment.attachmentIndex}`,
+            media: pressedMediaRef.current,
+          });
       optionalSidebarActions.openWhiteboard(
         {
           workspaceId: resolvedWorkspaceId,
-          groupId: resolvedGroupId,
-          conversationId: resolvedConversationId,
+          groupId: targetGroupId,
+          conversationId: targetConversationId,
         },
         {
           boardId: targetBoardId,
-          title:
-            stateRef.current.conversation?.title?.trim() ||
-            messages.whiteboard_default_title(),
-          groupId: resolvedGroupId,
-          conversationId: resolvedConversationId,
+          title: targetTitle,
+          groupId: targetGroupId,
+          conversationId: targetConversationId,
           workspaceId: resolvedWorkspaceId,
         }
       );
+      if (isRouterRedirect && router) {
+        void router.navigate({
+          params: {
+            conversationId: targetConversationId,
+            groupId: targetGroupId,
+            workspaceId: resolvedWorkspaceId,
+          },
+          to: "/tasks/$workspaceId/$groupId/$conversationId",
+        });
+      } else if (onOpenPage) {
+        onOpenPage();
+      }
+
+      if (
+        isMediaSourceOnLoadedWhiteboard(
+          targetGroupId,
+          targetBoardId,
+          source.attachment.messageId,
+          source.attachment.attachmentIndex,
+          blobUuid
+        )
+      ) {
+        const rawMimeType =
+          source.attachment.mimeType || resolvedBlob?.type || "image/png";
+        const isVideo =
+          source.kind === "video" ||
+          Boolean(source.video) ||
+          rawMimeType.startsWith("video/");
+        enqueueIncomingWhiteboardImage({
+          id: `focus-${source.attachment.messageId}-${source.attachment.attachmentIndex}-${uiClock.now()}`,
+          kind: isVideo ? "video" : "image",
+          groupId: targetGroupId,
+          conversationId: targetConversationId,
+          boardId: targetBoardId,
+          title: (source.fileName || (isVideo ? "Video" : "Image")).replace(
+            /\.[^.]+$/,
+            ""
+          ),
+          asset: {
+            file_path: "",
+            mime_type: rawMimeType,
+            source_conversation_id:
+              source.attachment.conversationId ?? targetConversationId,
+            source_message_id: source.attachment.messageId,
+            source_attachment_index: source.attachment.attachmentIndex,
+            ...(blobUuid ? { source_blob_uuid: blobUuid } : {}),
+          },
+          naturalWidth: 1024,
+          naturalHeight: 1024,
+          focusExistingOnly: true,
+          ...(flightId !== undefined ? { flightId } : {}),
+        });
+        return;
+      }
       const boardClient = createCoreWhiteboardClient(
         callCore,
         membership
           ? {
               scope: "collaborator",
-              groupId: resolvedGroupId,
-              taskId: resolvedConversationId,
+              groupId: targetGroupId,
+              taskId: targetConversationId,
             }
           : undefined
       );
@@ -1054,20 +1149,26 @@ export const ConversationView = memo(function ConversationView({
       try {
         if (source.attachment) {
           const pinned = await boardClient.pinMessageAttachment(
-            resolvedGroupId,
+            targetGroupId,
             source.attachment.conversationId,
             source.attachment.messageId,
             source.attachment.attachmentIndex
           );
           filePath = pinned.path;
           if (!blob) {
+            const resolved = await source.resolve().catch(() => undefined);
+            if (resolved && resolved.size > 0) {
+              blob = resolved;
+            }
+          }
+          if (!blob) {
             blob =
-              (await boardClient.fetchGroupFileBlob(resolvedGroupId, filePath)) ??
+              (await boardClient.fetchGroupFileBlob(targetGroupId, filePath)) ??
               undefined;
           }
         } else if (blob) {
           const uploaded = await boardClient.uploadGroupFile(
-            resolvedGroupId,
+            targetGroupId,
             blob,
             source.fileName || "image.png"
           );
@@ -1093,7 +1194,9 @@ export const ConversationView = memo(function ConversationView({
         rawMimeType.startsWith("video/");
       const mimeType = isVideo
         ? inferVideoMimeType(source.fileName || "video.mp4", rawMimeType)
-        : rawMimeType;
+        : blob
+          ? await detectBlobImageMime(blob, rawMimeType)
+          : rawMimeType;
 
       let naturalWidth = 1024;
       let naturalHeight = 1024;
@@ -1123,7 +1226,7 @@ export const ConversationView = memo(function ConversationView({
         if (!posterPath && videoInfo.posterBlob) {
           try {
             const posterUp = await boardClient.uploadGroupFile(
-              resolvedGroupId,
+              targetGroupId,
               videoInfo.posterBlob,
               `${(source.fileName || "video").replace(/\.[^.]+$/, "")}-poster.png`
             );
@@ -1144,8 +1247,8 @@ export const ConversationView = memo(function ConversationView({
       enqueueIncomingWhiteboardImage({
         id: `${filePath}-${uiClock.now()}`,
         kind: isVideo ? "video" : "image",
-        groupId: resolvedGroupId,
-        conversationId: resolvedConversationId,
+        groupId: targetGroupId,
+        conversationId: targetConversationId,
         boardId: targetBoardId,
         title: (source.fileName || (isVideo ? "Video" : "Image")).replace(
           /\.[^.]+$/,
@@ -1155,9 +1258,10 @@ export const ConversationView = memo(function ConversationView({
           file_path: filePath,
           mime_type: mimeType,
           source_conversation_id:
-            source.attachment?.conversationId ?? resolvedConversationId,
+            source.attachment?.conversationId ?? targetConversationId,
           source_message_id: source.attachment?.messageId ?? null,
           source_attachment_index: source.attachment?.attachmentIndex ?? null,
+          ...(blobUuid ? { source_blob_uuid: blobUuid } : {}),
         },
         naturalWidth,
         naturalHeight,
@@ -1173,19 +1277,51 @@ export const ConversationView = memo(function ConversationView({
       groupId,
       membership,
       messages,
+      onOpenPage,
       optionalSidebarActions,
+      router,
       whiteboardConversationId,
       whiteboardEnabled,
       workspaceId,
     ]
   );
 
-  const handleOpenMediaInWhiteboard = useCallback(
-    (target: ThreadWhiteboardOpenTarget) => {
+  const canOpenMediaInWhiteboard = Boolean(
+    whiteboardEnabled &&
+    optionalSidebarActions &&
+    taskGroupId &&
+    (workspaceId || membership)
+  );
+
+  const canOpenWhiteboardTarget = useCallback(
+    (target: Pick<ThreadWhiteboardMediaCheckTarget, "messageId">): boolean => {
+      if (!canOpenMediaInWhiteboard) return false;
+      if (whiteboardConversationId) return true;
+      return Boolean(
+        resolveRouterMediaTargetTask(stateRef.current.messages, target.messageId)
+      );
+    },
+    [canOpenMediaInWhiteboard, whiteboardConversationId]
+  );
+
+  const canAddMediaSourceToWhiteboard = useCallback(
+    (source: MediaMenuSource): boolean => {
+      if (!source.fromAgent || !source.attachment) return false;
+      return canOpenWhiteboardTarget({ messageId: source.attachment.messageId });
+    },
+    [canOpenWhiteboardTarget]
+  );
+
+  const handleOpenMediaInWhiteboard = useMemo<
+    ThreadWhiteboardOpenFn | undefined
+  >(() => {
+    if (!canOpenMediaInWhiteboard) return undefined;
+    const fn: ThreadWhiteboardOpenFn = (target: ThreadWhiteboardOpenTarget) => {
       void handleAddToWhiteboard({
         fileName: target.fileName,
         fromAgent: true,
         kind: target.kind,
+        ...(target.blobUuid ? { blobUuid: target.blobUuid } : {}),
         ...(target.durationMs !== undefined ? { durationMs: target.durationMs } : {}),
         ...(target.posterPath !== undefined ? { posterPath: target.posterPath } : {}),
         attachment: {
@@ -1196,25 +1332,20 @@ export const ConversationView = memo(function ConversationView({
           fileName: target.fileName,
           ...(target.mimeType ? { mimeType: target.mimeType } : {}),
           ...(target.size !== undefined ? { size: target.size } : {}),
+          ...(target.blobUuid ? { blobUuid: target.blobUuid } : {}),
         },
         resolve: target.resolve ?? (async () => new Blob()),
       });
-    },
-    [handleAddToWhiteboard]
-  );
-
-  const canOpenMediaInWhiteboard = Boolean(
-    whiteboardEnabled &&
-    optionalSidebarActions &&
-    taskGroupId &&
-    (workspaceId || membership) &&
-    whiteboardConversationId
-  );
+    };
+    fn.canOpenMedia = (target) => canOpenWhiteboardTarget(target);
+    return fn;
+  }, [canOpenMediaInWhiteboard, canOpenWhiteboardTarget, handleAddToWhiteboard]);
 
   const { open: openImageMenu, menu: imageMenu } = useMediaContextMenu(
     handleAttachFiles,
     actions.attachConversationFiles,
-    canOpenMediaInWhiteboard ? handleAddToWhiteboard : undefined
+    canOpenMediaInWhiteboard ? handleAddToWhiteboard : undefined,
+    canOpenMediaInWhiteboard ? canAddMediaSourceToWhiteboard : undefined
   );
   // handleSend only needs the state at click time. Reading it through a ref
   // keeps the callback identity stable across emits, which keeps the memoized
@@ -1825,6 +1956,20 @@ export const ConversationView = memo(function ConversationView({
         submittedSelections
       );
       if (submittedSelections.length > 0) {
+        const sentAtMs = uiClock.now();
+        const convIdForWb = stateRef.current.conversation?.id ?? conversationId;
+        if (convIdForWb) {
+          for (const sel of submittedSelections) {
+            if (sel.about.kind === "whiteboard") {
+              recordWhiteboardSendToChat(
+                convIdForWb,
+                sel.about.boardId,
+                sel.about.nodeId,
+                sentAtMs
+              );
+            }
+          }
+        }
         noteSelectionsSent(submittedSelectionIds);
         markVersionsSent(true);
         setSelections((current) =>
@@ -1870,7 +2015,7 @@ export const ConversationView = memo(function ConversationView({
       }
       return result;
     },
-    [launchOutgoing, messages, onOpenInCommaBrowser]
+    [conversationId, launchOutgoing, messages, onOpenInCommaBrowser]
   );
 
   const handleSelectSuggestion = useCallback(
@@ -3073,6 +3218,287 @@ export const ConversationView = memo(function ConversationView({
     [browser, browserKey, refreshBrowser, sidebar, workspaceId]
   );
 
+  // Task Properties Whiteboard section state & atomic batch-apply handler
+  const taskWhiteboardBoardId = whiteboardConversationId
+    ? defaultConversationBoardId(whiteboardConversationId)
+    : undefined;
+  const loadedWhiteboardIndex = useSyncExternalStore(
+    useCallback(
+      (onStoreChange) =>
+        taskGroupId && taskWhiteboardBoardId
+          ? subscribeLoadedWhiteboardIndex(
+              taskGroupId,
+              taskWhiteboardBoardId,
+              onStoreChange
+            )
+          : () => undefined,
+      [taskGroupId, taskWhiteboardBoardId]
+    ),
+    () =>
+      taskGroupId && taskWhiteboardBoardId
+        ? getLoadedWhiteboardIndex(taskGroupId, taskWhiteboardBoardId)
+        : null,
+    () => null
+  );
+  const taskWhiteboardApplying = useSyncExternalStore(
+    useCallback(
+      (onStoreChange) =>
+        taskGroupId && taskWhiteboardBoardId
+          ? subscribeWhiteboardBatchApplying(
+              taskGroupId,
+              taskWhiteboardBoardId,
+              onStoreChange
+            )
+          : () => undefined,
+      [taskGroupId, taskWhiteboardBoardId]
+    ),
+    () =>
+      taskGroupId && taskWhiteboardBoardId
+        ? isWhiteboardBatchApplying(taskGroupId, taskWhiteboardBoardId)
+        : false,
+    () => false
+  );
+  const taskWhiteboardOpen = useSyncExternalStore(
+    useCallback(
+      (onStoreChange) =>
+        taskGroupId && taskWhiteboardBoardId
+          ? subscribeWhiteboardPanelActive(
+              taskGroupId,
+              taskWhiteboardBoardId,
+              onStoreChange
+            )
+          : () => undefined,
+      [taskGroupId, taskWhiteboardBoardId]
+    ),
+    () =>
+      taskGroupId && taskWhiteboardBoardId
+        ? isWhiteboardPanelActive(taskGroupId, taskWhiteboardBoardId)
+        : false,
+    () => false
+  );
+  const taskWhiteboardMediaItems = useMemo(
+    () =>
+      whiteboardEnabled && whiteboardConversationId
+        ? extractTaskWhiteboardMediaItems(state.messages)
+        : [],
+    [state.messages, whiteboardConversationId, whiteboardEnabled]
+  );
+  const unplacedTaskWhiteboardItems = useMemo(() => {
+    if (!loadedWhiteboardIndex) return taskWhiteboardMediaItems;
+    return taskWhiteboardMediaItems.filter((item) => {
+      if (
+        loadedWhiteboardIndex.sourceKeys.has(
+          whiteboardMediaSourceKey(item.messageId, item.attachmentIndex)
+        )
+      ) {
+        return false;
+      }
+      if (item.blobUuid && loadedWhiteboardIndex.blobUuids.has(item.blobUuid)) {
+        return false;
+      }
+      return true;
+    });
+  }, [loadedWhiteboardIndex, taskWhiteboardMediaItems]);
+
+  const taskWhiteboardReadOnly = Boolean(
+    membership &&
+    ["completed", "cancelled", "archived"].includes(
+      shownTaskStatus ?? presentation?.status ?? ""
+    )
+  );
+
+  const handleTaskPanelWhiteboardAction = useCallback(async () => {
+    if (
+      !whiteboardEnabled ||
+      !whiteboardConversationId ||
+      !taskGroupId ||
+      !taskWhiteboardBoardId ||
+      !optionalSidebarActions
+    ) {
+      return;
+    }
+    const resolvedWorkspaceId = workspaceId ?? (membership ? taskGroupId : undefined);
+    if (!resolvedWorkspaceId) return;
+
+    const boardTitle =
+      stateRef.current.conversation?.title?.trim() ||
+      messages.whiteboard_default_title();
+
+    const openBoard = () => {
+      optionalSidebarActions.openWhiteboard(
+        {
+          workspaceId: resolvedWorkspaceId,
+          groupId: taskGroupId,
+          conversationId: whiteboardConversationId,
+        },
+        {
+          boardId: taskWhiteboardBoardId,
+          title: boardTitle,
+          groupId: taskGroupId,
+          conversationId: whiteboardConversationId,
+          workspaceId: resolvedWorkspaceId,
+        }
+      );
+      if (onOpenPage) onOpenPage();
+    };
+
+    if (taskWhiteboardReadOnly || unplacedTaskWhiteboardItems.length === 0) {
+      openBoard();
+      return;
+    }
+
+    const release = tryAcquireWhiteboardBatchApply(taskGroupId, taskWhiteboardBoardId);
+    if (!release) return;
+
+    try {
+      openBoard();
+
+      const itemsToApply = [...unplacedTaskWhiteboardItems];
+      const boardClient = createCoreWhiteboardClient(
+        callCore,
+        membership
+          ? {
+              scope: "collaborator",
+              groupId: taskGroupId,
+              taskId: whiteboardConversationId,
+            }
+          : undefined
+      );
+
+      const results: Array<IncomingWhiteboardImage | null> = Array.from(
+        { length: itemsToApply.length },
+        () => null
+      );
+      let cursor = 0;
+      const concurrency = Math.min(4, itemsToApply.length);
+
+      const runWorker = async () => {
+        while (cursor < itemsToApply.length) {
+          const idx = cursor;
+          cursor += 1;
+          const item = itemsToApply[idx]!;
+          try {
+            const pinned = await boardClient.pinMessageAttachment(
+              taskGroupId,
+              whiteboardConversationId,
+              item.messageId,
+              item.attachmentIndex
+            );
+            if (!pinned.path) continue;
+
+            const blob =
+              (await boardClient.fetchGroupFileBlob(taskGroupId, pinned.path)) ??
+              undefined;
+            const isVideo = item.kind === "video";
+            const mimeType = isVideo
+              ? inferVideoMimeType(item.fileName || "video.mp4", item.mimeType)
+              : blob
+                ? await detectBlobImageMime(blob, item.mimeType)
+                : item.mimeType;
+
+            let naturalWidth = isVideo ? 1280 : 1024;
+            let naturalHeight = isVideo ? 720 : 1024;
+            let durationMs: number | undefined;
+            let posterPath: string | undefined;
+            let posterBlob: Blob | undefined;
+
+            if (isVideo) {
+              if (blob) {
+                const videoInfo = await decodeVideoMetadataAndPoster(blob).catch(
+                  () => ({
+                    width: 1280,
+                    height: 720,
+                    durationMs: 0,
+                    posterBlob: null,
+                  })
+                );
+                naturalWidth = videoInfo.width;
+                naturalHeight = videoInfo.height;
+                durationMs = videoInfo.durationMs;
+                if (videoInfo.posterBlob) {
+                  try {
+                    const posterUp = await boardClient.uploadGroupFile(
+                      taskGroupId,
+                      videoInfo.posterBlob,
+                      `${(item.fileName || "video").replace(/\.[^.]+$/, "")}-poster.png`
+                    );
+                    posterPath = posterUp.path;
+                    posterBlob = videoInfo.posterBlob;
+                  } catch {
+                    /* Keep video playable even if poster upload fails. */
+                  }
+                }
+              }
+            } else if (blob) {
+              const dims = await measureImageBlobDimensions(blob);
+              naturalWidth = dims.width;
+              naturalHeight = dims.height;
+            }
+
+            results[idx] = {
+              id: `${pinned.path}-${uiClock.now()}-${idx}`,
+              kind: isVideo ? "video" : "image",
+              groupId: taskGroupId,
+              conversationId: whiteboardConversationId,
+              boardId: taskWhiteboardBoardId,
+              title: (item.fileName || (isVideo ? "Video" : "Image")).replace(
+                /\.[^.]+$/,
+                ""
+              ),
+              asset: {
+                file_path: pinned.path,
+                mime_type: mimeType,
+                source_conversation_id: whiteboardConversationId,
+                source_message_id: item.messageId,
+                source_attachment_index: item.attachmentIndex,
+                ...(item.blobUuid ? { source_blob_uuid: item.blobUuid } : {}),
+              },
+              naturalWidth,
+              naturalHeight,
+              ...(durationMs !== undefined ? { durationMs } : {}),
+              ...(posterPath !== undefined ? { posterPath } : {}),
+              ...(posterBlob !== undefined ? { posterBlob } : {}),
+              blob,
+            };
+          } catch {
+            /* Graceful per-item skip so one failure never blocks the batch. */
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      const readyItems = results.filter(
+        (entry): entry is IncomingWhiteboardImage => entry !== null
+      );
+      if (readyItems.length === 0) {
+        toast.error(messages.whiteboard_error_pin());
+        return;
+      }
+
+      enqueueIncomingWhiteboardBatch({
+        groupId: taskGroupId,
+        conversationId: whiteboardConversationId,
+        boardId: taskWhiteboardBoardId,
+        items: readyItems,
+      });
+    } finally {
+      release();
+    }
+  }, [
+    callCore,
+    membership,
+    messages,
+    onOpenPage,
+    optionalSidebarActions,
+    taskGroupId,
+    taskWhiteboardBoardId,
+    taskWhiteboardReadOnly,
+    unplacedTaskWhiteboardItems,
+    whiteboardConversationId,
+    whiteboardEnabled,
+    workspaceId,
+  ]);
+
   // The moment to propose the branch: the coding Task in review or done, its sandbox running or not (Comma opens the
   // pushed branch on GitHub once it is gone). Through a Worker's turn the prompt stays and waits.
   const pullRequestDue =
@@ -3105,6 +3531,28 @@ export const ConversationView = memo(function ConversationView({
           onReadEarlierActivity: readEarlierActivity,
           onRevealActivityStep: revealActivityStep,
           onOpenBrowser: browser && browserKey ? () => openAgentBrowser() : undefined,
+          whiteboard:
+            whiteboardEnabled &&
+            whiteboardConversationId &&
+            taskGroupId &&
+            optionalSidebarActions &&
+            (workspaceId || membership)
+              ? {
+                  unplacedCount: unplacedTaskWhiteboardItems.length,
+                  hasNodes: (loadedWhiteboardIndex?.nodeCount ?? 0) > 0,
+                  open: taskWhiteboardOpen,
+                  applying: taskWhiteboardApplying,
+                  readOnly: taskWhiteboardReadOnly,
+                }
+              : undefined,
+          onWhiteboardAction:
+            whiteboardEnabled &&
+            whiteboardConversationId &&
+            taskGroupId &&
+            optionalSidebarActions &&
+            (workspaceId || membership)
+              ? () => void handleTaskPanelWhiteboardAction()
+              : undefined,
           onOpenCodingChanges: openCodingChanges,
           onOpenCodingTerminal: openCodingTerminal,
           // A Task together the account joined: its host's files, labels and status are not the member's; a done one
@@ -3989,9 +4437,7 @@ export const ConversationView = memo(function ConversationView({
 
   return (
     <MediaMenuContext.Provider value={openImageMenu}>
-      <ThreadWhiteboardOpenContext.Provider
-        value={canOpenMediaInWhiteboard ? handleOpenMediaInWhiteboard : undefined}
-      >
+      <ThreadWhiteboardOpenContext.Provider value={handleOpenMediaInWhiteboard}>
         <section
           aria-label={homeSurfaceLabel ?? messages.chat_region()}
           className="comma-chat-route relative flex min-h-0 w-full min-w-0 flex-1 flex-col bg-main-panel-bg"

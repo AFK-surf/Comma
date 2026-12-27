@@ -2,44 +2,11 @@
 // Ported from shellGeometry.test.ts, KeyboardShortcutsSettings.test.tsx, commaSurfacePause.test.tsx,
 // WindowBar.test.tsx, and shell-layout.chromium.test.ts.
 
-test "shell geometry: rail folds, resized greet width, collapsed rails, tasksFirst, and merge" {
-  // Exact 997 / 681 thresholds with no hysteresis.
-  debug_assert(resolve_rail_folds(rail_folds_open, 997.0) == rail_folds_open, "both rails fit at 997")
-  let one = resolve_rail_folds(rail_folds_open, 996.0)
-  debug_assert(!one.greet && one.tasks, "tasks folds at 996")
-  debug_assert(resolve_rail_folds(one, 997.0) == rail_folds_open, "re-opens immediately at 997")
-  let both = resolve_rail_folds(one, 680.0)
-  debug_assert(both.greet && both.tasks, "both fold below 681")
-  debug_assert(resolve_rail_folds(both, 681.0) == RailFolds::{ greet: false, tasks: true }, "greet re-opens at 681")
-
-  // Resized greet width (420 -> tasks fold threshold shifts to 681 + 420 + 16 = 1117).
-  let resized = resolve_rail_folds(rail_folds_open, 1116.0, greet_width=420.0)
-  debug_assert(!resized.greet && resized.tasks, "resized greet reserves 420px")
-  debug_assert(resolve_rail_folds(resized, 1117.0, greet_width=420.0) == rail_folds_open, "both fit at 1117 with 420px greet")
-  // Collapsing greet releases its reserved width so tasks stays open down to 681.
-  debug_assert(resolve_rail_folds(rail_folds_open, 681.0, greet_width=420.0, greet_collapsed=true) == rail_folds_open, "collapsed greet lets tasks stay at 681")
-
-  // Chat Sidebar open (`tasks_first=true`): Greeting yields first (threshold 681 + 300 + 16 = 997), Tasks stays down to 681.
-  let tf_one = resolve_rail_folds(rail_folds_open, 996.0, tasks_first=true)
-  debug_assert(tf_one.greet && !tf_one.tasks, "tasksFirst folds greet first")
-  debug_assert(resolve_rail_folds(tf_one, 680.0, tasks_first=true) == RailFolds::{ greet: true, tasks: true }, "tasksFirst folds tasks below 681")
-  // Tasks collapsed under tasksFirst releases its column so greet stays down to 681.
-  debug_assert(resolve_rail_folds(rail_folds_open, 681.0, tasks_collapsed=true, tasks_first=true) == rail_folds_open, "collapsed tasks frees room for greet under tasksFirst")
-
-  // greet_max_width: keeps chat at 393 + gutters beside open tasks or clearance beside shut tasks, floored at 240.
-  debug_assert(greet_max_width(1200.0, 300.0, false, 300.0, 48.0) == 443.0, "open tasks max width: 1200 - 425 - 16 - 300 - 16")
-  debug_assert(greet_max_width(1200.0, 300.0, true, 300.0, 48.0) == 711.0, "shut tasks max width: 1200 - 425 - 16 - 48")
-  debug_assert(greet_max_width(700.0, 300.0, false, 300.0, 48.0) == 300.0, "never shrinks below current greet_width when tasks open")
-  debug_assert(greet_max_width(600.0, 200.0, true, 300.0, 48.0) == home_rail_min_width, "floored at home_rail_min_width 240")
-
+test "shell geometry: the Chat Sidebar's most beside the route's least" {
   // chat_sidebar_max_for_frame.
   debug_assert(chat_sidebar_max_for_frame(0.0, left_rail_width, home_content_min_width) == None, "unmeasured sidebar max is None")
   debug_assert(chat_sidebar_max_for_frame(1200.0, left_rail_width, home_content_min_width) == Some(723.0), "1200 - 44 - 425 - 8 (the gap between the cards) = 723")
   debug_assert(chat_sidebar_max_for_frame(600.0, left_rail_width, home_content_min_width) == Some(chat_sidebar_min_width), "floored at chat_sidebar_min_width")
-
-  // merge_rail_folds combines layout folds and user collapses.
-  debug_assert(merge_rail_folds(RailFolds::{ greet: false, tasks: true }, RailFolds::{ greet: true, tasks: false }) == RailFolds::{ greet: true, tasks: true }, "merged")
-  debug_assert(merge_rail_folds(one, rail_folds_open) == one, "no collapse preserves layout folds")
 }
 
 test "rail fold spring: under, critically and over-damped closed forms, mid-flight retarget, instant and clamp" {

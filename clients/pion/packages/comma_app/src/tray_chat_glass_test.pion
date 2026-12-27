@@ -1,0 +1,1384 @@
+// Tests for what lies on the macOS menu bar chat panel's system glass (`chat_on_glass`, `glass_film_*` and
+// `glass_capsule_ground` in `chat.pion`): where the host gave the window its backdrop the controls that float are
+// Liquid Glass with no ground of their own, the avatar and the replies' bubbles films, each with the outline that
+// keeps it apart from a glass as light as itself; the solid faces and their own shadows where it did not.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_liquid"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn tray_glass_msgs() -> Array[comma_app_state::Message] {
+  [
+    // (words with a link are not a row kept and used again: its bubble is `user_bubble`'s)
+    comma_app_state::Message::{ id: "m-glass-link", from: "", at_ms: comma_app_state::fixture_now_ms - 240000L, parts: [comma_app_state::Part::Said("Glass link line https://example.com/glass")] },
+    comma_app_state::Message::{ id: "m-glass-first", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 180000L, parts: [comma_app_state::Part::Markdown("Glass first reply")] },
+    comma_app_state::Message::{ id: "m-glass-ask", from: "", at_ms: comma_app_state::fixture_now_ms - 120000L, parts: [comma_app_state::Part::Said("Glass ask line")] },
+    // (the last reply is the one with a tail)
+    comma_app_state::Message::{ id: "m-glass-reply", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Markdown("Glass reply line")] },
+  ]
+}
+
+fn tray_glass_card_msgs() -> Array[comma_app_state::Message] {
+  let card = comma_app_state::MiniAppCard::{
+    id: "mc-glass",
+    app_id: "a-glass",
+    version: 3L,
+    name: "Glass Tracker",
+    summary: "Sign-off checklist",
+    conversation_id: "c_1",
+    group_id: "g_1",
+    review_version: 0L,
+    collab_group: "",
+    collab_task: "",
+    gone: "",
+  }
+  [
+    comma_app_state::Message::{ id: "m-glass-me", from: "", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Said("Build me a tracker")] },
+    comma_app_state::Message::{ id: "m-glass-card", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Here it is."), comma_app_state::Part::Card(comma_app_state::Card::MiniApp(card))] },
+  ]
+}
+
+// The panel of a workspace that can call, opened from the status item and at rest (light, but for `dark`): `takes`
+// says whether the host gives its window the backdrop. `body` looks at it; what it changed is put back after.
+fn tray_glass_open(takes : Bool, msgs : Array[comma_app_state::Message], body : (ui::Tester, Int, comma_app_state::AppModel) -> Unit, dark~ : Bool = false) -> Unit {
+  tray_glass_run(takes, msgs, fn(t, wid, m, _set_open) { body(t, wid, m) }, dark~)
+}
+
+// As `tray_glass_open`; `body` is also given what shuts the panel (`false`) and opens it again (`true`).
+fn tray_glass_run(takes : Bool, msgs : Array[comma_app_state::Message], body : (ui::Tester, Int, comma_app_state::AppModel, (Bool) -> Unit) -> Unit, dark~ : Bool = false) -> Unit {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(dark))
+  let m = tray_call_model(msgs~)
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  t.set_wall(m.clock.get().to_double())
+  let host = TrayChatBackdropHost::install(takes)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      comma_ui::backdrop_liquid.provide_is(root, Some(comma_liquid::backdrop_liquid()))
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(500.0)
+  let opens = signals::ref_new(1)
+  body(t, wid, m, fn(on : Bool) {
+    ui::as_window(wid, fn() {
+      comma_ui::cause(fn() {
+        if on {
+          opens.v += 1
+          rev_sig.set(opens.v)
+        }
+        open_sig.set(on)
+      })
+    })
+  })
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(Some(false))
+  set_locale(prev_locale)
+}
+
+// Where the button said as `label` stands.
+fn tray_glass_button_rect(t : ui::Tester, wid : Int, label : String) -> (Double, Double, Double, Double) {
+  let mut r = (0.0, 0.0, 0.0, 0.0)
+  ui::as_window(wid, fn() {
+    match t.query(view::Role::Button, label=label) {
+      Some(b) => r = b.rect
+      None => panic("glass: no button said as \{label}")
+    }
+  })
+  r
+}
+
+// The ground and the edge's ink of the box drawn at `rect` (within `slack`), where one has a ground.
+fn tray_glass_face_at(wid : Int, rect : (Double, Double, Double, Double), slack~ : Double = 0.5) -> Option[(Int64, Int64)] {
+  let mut found : Option[(Int64, Int64)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, _a) {
+        if c.ground != 0L && tray_chat_approx(x, rect.0, slack) && tray_chat_approx(y, rect.1, slack) && tray_chat_approx(c.w, rect.2, 0.5) && tray_chat_approx(c.h, rect.3, 0.5) {
+          found = Some((c.ground, c.edge.1))
+        }
+      })
+      None => ()
+    }
+  })
+  found
+}
+
+// The face of the button said as `label`: panics where it has none.
+fn tray_glass_button_face(t : ui::Tester, wid : Int, label : String) -> (Int64, Int64) {
+  match tray_glass_face_at(wid, tray_glass_button_rect(t, wid, label)) {
+    Some(f) => f
+    None => panic("glass: the button said as \{label} has no ground")
+  }
+}
+
+// The ink of the icon drawn inside `rect` (a round button's): panics where none is.
+fn tray_glass_icon_ink(wid : Int, rect : (Double, Double, Double, Double)) -> Int64 {
+  let mut found : Option[Int64] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, _a) {
+        if c.tint != 0L && c.w < rect.2 && x >= rect.0 && y >= rect.1 && x + c.w <= rect.0 + rect.2 && y + c.h <= rect.1 + rect.3 {
+          found = Some(c.tint)
+        }
+      })
+      None => ()
+    }
+  })
+  match found {
+    Some(i) => i
+    None => panic("glass: no icon is drawn in that button")
+  }
+}
+
+// The inks of what is drawn where the composer's field stands: the field's own among them, its hint's while nothing
+// is typed in it and its words' once something is. (Found by where it stands, its size to a point: while the panel
+// settles to its size a wide box is laid out a hair wider than it is drawn.)
+fn tray_glass_field_inks(t : ui::Tester, wid : Int) -> Array[Int64] {
+  let mut rect = (0.0, 0.0, 0.0, 0.0)
+  ui::as_window(wid, fn() {
+    match t.query(view::Role::TextField, label=msg("chat_send_message")) {
+      Some(f) => rect = f.rect
+      None => panic("glass: the composer's field is not there")
+    }
+  })
+  let inks : Array[Int64] = []
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, _a) {
+        if tray_chat_approx(x, rect.0, 0.5) && tray_chat_approx(y, rect.1, 0.5) && tray_chat_approx(c.w, rect.2, 1.0) && tray_chat_approx(c.h, rect.3, 1.0) {
+          inks.push(c.ink)
+        }
+      })
+      None => ()
+    }
+  })
+  inks
+}
+
+fn tray_glass_ink_among(inks : Array[Int64], ink : Int64) -> Bool {
+  let mut found = false
+  for i in inks {
+    if i == ink {
+      found = true
+    }
+  }
+  found
+}
+
+fn tray_glass_inks_said(inks : Array[Int64]) -> String {
+  let mut out = ""
+  for i in inks {
+    out = out + " \{i}"
+  }
+  out
+}
+
+// The avatar's (found by its shape, as `tray_call_avatar_box` finds it).
+fn tray_glass_avatar_face(wid : Int) -> (Int64, Int64) {
+  let mut found : Option[(Int64, Int64)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) {
+        let side = TRAY_CHAT_AVATAR_SIZE
+        if c.ground != 0L && tray_chat_approx(c.w, side, 0.01) && tray_chat_approx(c.h, side, 0.01) && tray_chat_approx(c.radius, side * 0.5, 0.01) {
+          found = Some((c.ground, c.edge.1))
+        }
+      })
+      None => ()
+    }
+  })
+  match found {
+    Some(f) => f
+    None => panic("glass: the avatar is not drawn")
+  }
+}
+
+// The composer's (found by its size, as `tray_call_composer_box` finds it).
+fn tray_glass_composer_face(wid : Int) -> (Int64, Int64) {
+  let mut found : Option[(Int64, Int64)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) {
+        if c.ground != 0L && tray_chat_approx(c.w, TRAY_CHAT_WIDTH - 2.0 * TRAY_CHAT_COMPOSER_PAD, 1.0) && c.h >= 30.0 && c.h <= 46.0 {
+          found = Some((c.ground, c.edge.1))
+        }
+      })
+      None => ()
+    }
+  })
+  match found {
+    Some(f) => f
+    None => panic("glass: the composer is not drawn")
+  }
+}
+
+// Where the composer's face is drawn (found as `tray_glass_composer_face` finds it).
+fn tray_glass_composer_rect(wid : Int) -> (Double, Double, Double, Double) {
+  let mut found : Option[(Double, Double, Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, _a) {
+        if c.ground != 0L && tray_chat_approx(c.w, TRAY_CHAT_WIDTH - 2.0 * TRAY_CHAT_COMPOSER_PAD, 1.0) && c.h >= 30.0 && c.h <= 46.0 {
+          found = Some((x, y, c.w, c.h))
+        }
+      })
+      None => ()
+    }
+  })
+  match found {
+    Some(r) => r
+    None => panic("glass: the composer is not drawn")
+  }
+}
+
+// Every box the window draws as Liquid Glass: (x, y, w, h, its glass's tint).
+fn tray_glass_liquids(wid : Int) -> Array[(Double, Double, Double, Double, Int64)] {
+  let out : Array[(Double, Double, Double, Double, Int64)] = []
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, _a) {
+        match c.glass {
+          Some(g) => {
+            if g.liquid {
+              out.push((x, y, c.w, c.h, g.tint))
+            }
+          }
+          None => ()
+        }
+      })
+      None => ()
+    }
+  })
+  out
+}
+
+// Every Liquid Glass the window draws this frame, where and as large as it shows (the shell's scale taken), left
+// out where Invar draws nothing of it (its alpha at 0.002 or under: `ui`'s `view_host.pion`): (x, y, w, h, its
+// glass's tint).
+fn tray_glass_liquids_shown(wid : Int) -> Array[(Double, Double, Double, Double, Int64)] {
+  let out : Array[(Double, Double, Double, Double, Int64)] = []
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+        match c.glass {
+          Some(g) => {
+            if g.liquid && a > 0.002 {
+              out.push((x, y, c.w * s, c.h * s, g.tint))
+            }
+          }
+          None => ()
+        }
+      })
+      None => ()
+    }
+  })
+  out
+}
+
+// The name's capsule as a frame draws it: where and as large as it shows, its alpha, whether it is Liquid Glass, and
+// its ground.
+struct TrayGlassName {
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+  a : Double
+  liquid : Bool
+  ground : Int64
+}
+
+// The name's capsule this frame (`size` is its own, as it stands at rest: it is found by it, and by its face, a
+// glass or a ground that shows). None where it is not drawn.
+fn tray_glass_name(wid : Int, size : (Double, Double)) -> Option[TrayGlassName] {
+  let mut found : Option[TrayGlassName] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+        if tray_chat_approx(c.w, size.0, 0.5) && tray_chat_approx(c.h, size.1, 0.5) {
+          let liquid = match c.glass {
+            Some(g) => g.liquid
+            None => false
+          }
+          if liquid || c.ground % 0x100L != 0L {
+            found = Some(TrayGlassName::{ x, y, w: c.w * s, h: c.h * s, a, liquid, ground: c.ground })
+          }
+        }
+      })
+      None => ()
+    }
+  })
+  found
+}
+
+// How far the box `a` lies over the box `b`: the lesser of the two ways, 0 where they are apart.
+fn tray_glass_over(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Double {
+  let ox = (if a.0 + a.2 < b.0 + b.2 { a.0 + a.2 } else { b.0 + b.2 }) - (if a.0 > b.0 { a.0 } else { b.0 })
+  let oy = (if a.1 + a.3 < b.1 + b.3 { a.1 + a.3 } else { b.1 + b.3 }) - (if a.1 > b.1 { a.1 } else { b.1 })
+  let o = if ox < oy { ox } else { oy }
+  if o > 0.0 { o } else { 0.0 }
+}
+
+// What a walk of frames saw of the name's capsule (`tray_glass_walk`); it shows where its alpha is over a half, and
+// the composer is clear of it where the composer's glass shows with its top half a point or more below the two
+// points the name keeps under its foot at rest.
+struct TrayGlassWalk {
+  // how far, at the most, a glass lay under the name while the name showed as a film
+  deep : Double
+  // frames the name showed as a film with the composer still clear of it
+  early : Int
+  // frames the name showed as glass with the composer clear of it
+  clear_glass : Int
+  // frames the name showed as a film of another ground than the one asked for
+  off_film : Int
+  // each frame the name showed as a film, in words
+  said : String
+}
+
+// `frames` frames of 8 ms, each checked: no two of the Liquid Glasses it shows lie over one another. `size` is the
+// name's capsule's own and `foot` its foot at rest (the window's points); `film` the ground it is to have as a film
+// (0: any). The composer is the glass a fifth as high as wide or flatter (the name's and the call button's are not).
+fn tray_glass_walk(t : ui::Tester, wid : Int, size : (Double, Double), foot : Double, film : Int64, what : String, frames : Int) -> TrayGlassWalk {
+  let mut deep = 0.0
+  let mut early = 0
+  let mut clear_glass = 0
+  let mut off_film = 0
+  let mut said = ""
+  let mut i = 0
+  while i < frames {
+    t.frame(ms=8.0)
+    let ls = tray_glass_liquids_shown(wid)
+    debug_assert(tray_glass_apart(ls), "G-j: \{what}, frame \{i}: two glasses lie over one another: \{tray_glass_liquids_said(ls)}")
+    let mut clear = false
+    for l in ls {
+      if l.2 > 0.0 && l.3 / l.2 < 0.2 && l.1 >= foot + 2.5 {
+        clear = true
+      }
+    }
+    match tray_glass_name(wid, size) {
+      Some(n) => {
+        if n.a > 0.5 {
+          if n.liquid {
+            if clear {
+              clear_glass += 1
+            }
+          } else {
+            let mut over = 0.0
+            for l in ls {
+              let o = tray_glass_over((n.x, n.y, n.w, n.h), (l.0, l.1, l.2, l.3))
+              if o > over {
+                over = o
+              }
+            }
+            if over > deep {
+              deep = over
+            }
+            if clear {
+              early += 1
+            }
+            if film != 0L && n.ground != film {
+              off_film += 1
+            }
+            said = said + " [\{i}: film a=\{n.a} ground=\{n.ground} over=\{over} clear=\{clear}]"
+          }
+        }
+      }
+      None => ()
+    }
+    i += 1
+  }
+  TrayGlassWalk::{ deep, early, clear_glass, off_film, said }
+}
+
+// The tint of the Liquid Glass drawn at `rect` (within half a point), where one is.
+fn tray_glass_liquid_at(wid : Int, rect : (Double, Double, Double, Double)) -> Option[Int64] {
+  let mut found : Option[Int64] = None
+  for l in tray_glass_liquids(wid) {
+    if tray_chat_approx(l.0, rect.0, 0.5) && tray_chat_approx(l.1, rect.1, 0.5) && tray_chat_approx(l.2, rect.2, 0.5) && tray_chat_approx(l.3, rect.3, 0.5) {
+      found = Some(l.4)
+    }
+  }
+  found
+}
+
+// Whether no two of `ls` lie over one another by more than half a point each way: glass never lies in glass.
+fn tray_glass_apart(ls : Array[(Double, Double, Double, Double, Int64)]) -> Bool {
+  let mut apart = true
+  let mut i = 0
+  while i < ls.length() {
+    let a = ls[i]
+    let mut j = i + 1
+    while j < ls.length() {
+      let b = ls[j]
+      let ox = (if a.0 + a.2 < b.0 + b.2 { a.0 + a.2 } else { b.0 + b.2 }) - (if a.0 > b.0 { a.0 } else { b.0 })
+      let oy = (if a.1 + a.3 < b.1 + b.3 { a.1 + a.3 } else { b.1 + b.3 }) - (if a.1 > b.1 { a.1 } else { b.1 })
+      if ox > 0.5 && oy > 0.5 {
+        apart = false
+      }
+      j += 1
+    }
+    i += 1
+  }
+  apart
+}
+
+// `ls` in words, for what a failed check says.
+fn tray_glass_liquids_said(ls : Array[(Double, Double, Double, Double, Int64)]) -> String {
+  let mut s = "\{ls.length()} glass"
+  for l in ls {
+    s = s + " (\{l.0}, \{l.1}, \{l.2}x\{l.3}, tint \{l.4})"
+  }
+  s
+}
+
+// Whether a glass's tint is a light one (the kit's near white) and not the dark one (its smoke): by its red.
+fn tray_glass_tint_light(tint : Int64) -> Bool {
+  (tint / 0x1000000L) >= 0x80L
+}
+
+// The ground of the smallest box with one that holds the words `needle`: their bubble's.
+fn tray_glass_ground_under(wid : Int, needle : String) -> Int64 {
+  let at = match tray_call_word_info(wid, needle) {
+    Some(b) => b
+    None => panic("glass: the words \{needle} are not drawn")
+  }
+  let mut found : Option[(Int64, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, _a) {
+        if c.ground != 0L && x <= at.0 && y <= at.1 && x + c.w >= at.0 + at.2 && y + c.h >= at.1 + at.3 {
+          let area = c.w * c.h
+          match found {
+            Some((_, least)) if least <= area => ()
+            _ => found = Some((c.ground, area))
+          }
+        }
+      })
+      None => ()
+    }
+  })
+  match found {
+    Some((g, _)) => g
+    None => panic("glass: nothing with a ground holds the words \{needle}")
+  }
+}
+
+// How many shapes filled with `fill` are drawn, on nodes that are seen (of some opacity) or, `seen` false, on nodes
+// that are see-through: a bubble's tail is the one shape filled with its bubble's ground's colour, its node as
+// opaque as that ground.
+fn tray_glass_shapes_filled(wid : Int, fill : Int64, seen~ : Bool = true) -> Int {
+  let mut n = 0
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, a) {
+        for s in c.shapes {
+          if s.fill == fill && (a > 0.0) == seen { n += 1 }
+        }
+      })
+      None => ()
+    }
+  })
+  n
+}
+
+// The shadows cast by the last drawn box `pick` says is the one, each as (dx, dy, blur, spread, colour), lowest
+// first as `View::shadows` has them, and whether they are kept out from under it (`View::shadow_outside`).
+fn tray_glass_outline(wid : Int, pick : (view::Content, Double, Double) -> Bool) -> (Array[(Double, Double, Double, Double, Int64)], Bool) {
+  let mut found : Option[(Array[(Double, Double, Double, Double, Int64)], Bool)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, _a) {
+        if pick(c, x, y) {
+          let drops : Array[(Double, Double, Double, Double, Int64)] = []
+          for d in tr.shadows_of(c.id) {
+            drops.push((d.dx, d.dy, d.blur, d.spread, d.color))
+          }
+          found = Some((drops, tr.shadow_outside_of(c.id)))
+        }
+      })
+      None => ()
+    }
+  })
+  match found {
+    Some(f) => f
+    None => panic("glass: the box whose outline is asked for is not drawn")
+  }
+}
+
+// The outline of the box with a ground drawn at `rect` (within `slack`).
+fn tray_glass_outline_at(wid : Int, rect : (Double, Double, Double, Double), slack~ : Double = 0.5) -> (Array[(Double, Double, Double, Double, Int64)], Bool) {
+  tray_glass_outline(wid, fn(c, x, y) {
+    c.ground != 0L && tray_chat_approx(x, rect.0, slack) && tray_chat_approx(y, rect.1, slack) && tray_chat_approx(c.w, rect.2, 0.5) && tray_chat_approx(c.h, rect.3, 0.5)
+  })
+}
+
+// The composer's (found as `tray_glass_composer_face` finds it).
+fn tray_glass_composer_outline(wid : Int) -> (Array[(Double, Double, Double, Double, Int64)], Bool) {
+  tray_glass_outline(wid, fn(c, _x, _y) {
+    c.ground != 0L && tray_chat_approx(c.w, TRAY_CHAT_WIDTH - 2.0 * TRAY_CHAT_COMPOSER_PAD, 1.0) && c.h >= 30.0 && c.h <= 46.0
+  })
+}
+
+// The avatar's (found as `tray_glass_avatar_face` finds it).
+fn tray_glass_avatar_outline(wid : Int) -> (Array[(Double, Double, Double, Double, Int64)], Bool) {
+  let side = TRAY_CHAT_AVATAR_SIZE
+  tray_glass_outline(wid, fn(c, _x, _y) {
+    c.ground != 0L && tray_chat_approx(c.w, side, 0.01) && tray_chat_approx(c.h, side, 0.01) && tray_chat_approx(c.radius, side * 0.5, 0.01)
+  })
+}
+
+// The outline of the smallest box with a ground that holds the words `needle`: their bubble's.
+fn tray_glass_outline_under(wid : Int, needle : String) -> (Array[(Double, Double, Double, Double, Int64)], Bool) {
+  let at = match tray_call_word_info(wid, needle) {
+    Some(b) => b
+    None => panic("glass: the words \{needle} are not drawn")
+  }
+  let mut least = -1.0
+  tray_glass_outline(wid, fn(c, x, y) {
+    let holds = c.ground != 0L && x <= at.0 && y <= at.1 && x + c.w >= at.0 + at.2 && y + c.h >= at.1 + at.3
+    let area = c.w * c.h
+    if holds && (least < 0.0 || area < least) {
+      least = area
+      true
+    } else {
+      false
+    }
+  })
+}
+
+// Whether `o` is the outline `glass_film_shadow` gives a film on the glass: the soft shadow and over it the line of
+// shade, both kept out from under the film.
+fn tray_glass_film_outlined(o : (Array[(Double, Double, Double, Double, Int64)], Bool), dark : Bool) -> Bool {
+  let (drops, outside) = o
+  let soft = if dark { 0x00000052L } else { 0x0000001FL }
+  let ring = if dark { 0x00000099L } else { 0x00000047L }
+  outside && drops.length() == 2 && drops[0] == (0.0, 2.0, 8.0, 0.0, soft) && drops[1] == (0.0, 0.0, 1.0, 0.0, ring)
+}
+
+// Whether `o` is that line of shade alone (`glass_film_ring`), kept out from under the tile.
+fn tray_glass_ring_outlined(o : (Array[(Double, Double, Double, Double, Int64)], Bool), dark : Bool) -> Bool {
+  let (drops, outside) = o
+  let ring = if dark { 0x00000099L } else { 0x00000047L }
+  outside && drops.length() == 1 && drops[0] == (0.0, 0.0, 1.0, 0.0, ring)
+}
+
+// Whether any of `o` is the line of shade.
+fn tray_glass_shaded(o : (Array[(Double, Double, Double, Double, Int64)], Bool), dark : Bool) -> Bool {
+  let ring = if dark { 0x00000099L } else { 0x00000047L }
+  let mut any = false
+  for d in o.0 {
+    if d == (0.0, 0.0, 1.0, 0.0, ring) { any = true }
+  }
+  any
+}
+
+// `o` in words, for what a failed check says.
+fn tray_glass_outline_said(o : (Array[(Double, Double, Double, Double, Int64)], Bool)) -> String {
+  let (drops, outside) = o
+  let mut s = "outside=\{outside}"
+  for d in drops {
+    s = s + " (\{d.0}, \{d.1}, \{d.2}, \{d.3}, \{d.4})"
+  }
+  s
+}
+
+test "tray chat glass G-a: the films' and the floating controls' grounds, edges, tiles and tails, on the glass and off it" {
+  let solid = 0x123456FFL
+  // Off the glass: what was given, whatever else is asked.
+  debug_assert(glass_film_ground(false, false, solid) == solid && glass_film_ground(false, true, solid, dense=1.0) == solid, "G-a: a ground off the glass is the solid one")
+  let (w0, i0) = glass_film_edge(false, true, (0.5, solid))
+  debug_assert(w0 == 0.5 && i0 == solid, "G-a: an edge off the glass is the solid one, got \{w0} \{i0}")
+  debug_assert(glass_film_tile(false, false, solid) == solid && glass_film_tile(false, true, solid, lit=1.0) == solid, "G-a: a tile off the glass is the solid one")
+  debug_assert(glass_film_tail(false, solid) == solid, "G-a: a tail off the glass has its bubble's ground")
+  // On it: a film the colour the glass beside it shows on a clear canvas (fc fb fc at 52.5% light, 30 30 30 at
+  // 70.6% dark), denser towards nine tenths of the solid ground.
+  debug_assert(glass_film_ground(true, false, solid) == 0xFCFBFC86L, "G-a: light film, got \{glass_film_ground(true, false, solid)}")
+  debug_assert(glass_film_ground(true, true, solid) == 0x303030B4L, "G-a: dark film, got \{glass_film_ground(true, true, solid)}")
+  debug_assert(glass_film_ground(true, false, solid, dense=1.0) == 0x123456E6L, "G-a: dense is nine tenths of the solid ground, got \{glass_film_ground(true, false, solid, dense=1.0)}")
+  debug_assert(glass_film_ground(true, true, solid, dense=1.0) == 0x123456E6L, "G-a: dense dark likewise, got \{glass_film_ground(true, true, solid, dense=1.0)}")
+  let half = glass_film_ground(true, false, solid, dense=0.5) & 0xFFL
+  debug_assert(half > 0x86L && half < 0xE6L, "G-a: half dense lies between the two, got alpha \{half}")
+  // A control that floats: no ground of its own on the glass (the solid ground's colour, see-through), the solid
+  // one off it.
+  debug_assert(glass_capsule_ground(false, solid) == solid, "G-a: a floating control's ground off the glass is the solid one, got \{glass_capsule_ground(false, solid)}")
+  debug_assert(glass_capsule_ground(true, solid) == 0x12345600L, "G-a: a floating control has no ground on the glass, got \{glass_capsule_ground(true, solid)}")
+  // Its rim: the solid edge's width, white (80% light, 28% dark).
+  let (w1, i1) = glass_film_edge(true, false, (0.5, solid))
+  debug_assert(w1 == 0.5 && i1 == 0xFFFFFFCCL, "G-a: light rim, got \{w1} \{i1}")
+  let (w2, i2) = glass_film_edge(true, true, (1.0, solid))
+  debug_assert(w2 == 1.0 && i2 == 0xFFFFFF47L, "G-a: dark rim, got \{w2} \{i2}")
+  // A bubble's tile (70% light, 14% dark; 85% and 22% under the pointer) and its tail (none).
+  debug_assert(glass_film_tile(true, false, solid) == 0xFFFFFFB3L && glass_film_tile(true, true, solid) == 0xFFFFFF24L, "G-a: tiles at rest")
+  debug_assert(glass_film_tile(true, false, solid, lit=1.0) == 0xFFFFFFD9L && glass_film_tile(true, true, solid, lit=1.0) == 0xFFFFFF38L, "G-a: tiles under the pointer")
+  debug_assert(glass_film_tile(true, false, solid, lit=2.0) == 0xFFFFFFD9L, "G-a: a tile is no denser past the pointer's whole share")
+  let mid = glass_film_tile(true, false, solid, lit=0.5) & 0xFFL
+  debug_assert(mid > 0xB3L && mid < 0xD9L, "G-a: half lit lies between the two, got alpha \{mid}")
+  debug_assert(glass_film_tail(true, solid) == 0x12345600L, "G-a: a tail on the glass is see-through, got \{glass_film_tail(true, solid)}")
+}
+
+test "tray chat glass G-h: a film's outline on the glass is a line of shade with no spread and a soft shadow, its own shadow off it" {
+  let given = [comma_tokens::ShadowLayer::{ x: 1.0, y: 3.0, blur: 5.0, spread: 2.0, color: 0x11223344L }]
+  for dark in [false, true] {
+    // Off the glass: the shadow it was given.
+    let off = glass_film_shadow(false, dark, given)
+    debug_assert(off.length() == 1 && off[0].x == 1.0 && off[0].y == 3.0 && off[0].blur == 5.0 && off[0].spread == 2.0 && off[0].color == 0x11223344L, "G-h: off the glass the shadow it was given (dark \{dark})")
+    // The line of shade: right at the outline, gone within a point of it (28% light, 60% dark). Its spread is 0:
+    // only then is a shadow kept out from under the film that casts it (`View::shadow_outside`).
+    let ring = glass_film_ring(dark)
+    let ring_ink = if dark { 0x00000099L } else { 0x00000047L }
+    debug_assert(ring.x == 0.0 && ring.y == 0.0 && ring.blur == 1.0 && ring.spread == 0.0 && ring.color == ring_ink, "G-h: the line of shade (dark \{dark}), got \{ring.x} \{ring.y} \{ring.blur} \{ring.spread} \{ring.color}")
+    // On the glass: that line, and a soft shadow under the film (12% light, 32% dark), no spread either.
+    let on = glass_film_shadow(true, dark, given)
+    let soft_ink = if dark { 0x00000052L } else { 0x0000001FL }
+    debug_assert(on.length() == 2, "G-h: two layers on the glass (dark \{dark}), got \{on.length()}")
+    debug_assert(on[0].x == ring.x && on[0].y == ring.y && on[0].blur == ring.blur && on[0].spread == ring.spread && on[0].color == ring.color, "G-h: the line of shade first (dark \{dark})")
+    debug_assert(on[1].x == 0.0 && on[1].y == 2.0 && on[1].blur == 8.0 && on[1].spread == 0.0 && on[1].color == soft_ink, "G-h: the soft shadow (dark \{dark}), got \{on[1].x} \{on[1].y} \{on[1].blur} \{on[1].spread} \{on[1].color}")
+  }
+}
+
+test "tray chat glass G-b: on the host's backdrop the composer, name and call button are Liquid Glass with no ground of their own, the avatar a film their colour, denser once the chat is open, and bubbles are tiles with no tails" {
+  tray_glass_open(true, tray_glass_msgs(), fn(t, wid, _m) {
+    let c = comma_ui::colors()
+    // Folded: the three that float have no ground of their own (their solid ground's colour, see-through) and the
+    // film's rim, and each is Liquid Glass where it stands, the light one.
+    let (cg, ce) = tray_glass_composer_face(wid)
+    debug_assert(cg == comma_ui::alpha(c.ai_input_panel_bg_input, 0.0) && ce == 0xFFFFFFCCL, "G-b: the composer has no ground on the glass, got \{cg} edge \{ce}")
+    let (ng, ne) = tray_glass_button_face(t, wid, msg("router_chat_expand"))
+    debug_assert(ng == comma_ui::alpha(c.bg_popup_primary, 0.0) && ne == 0xFFFFFFCCL, "G-b: the name has no ground on the glass, got \{ng} edge \{ne}")
+    let (pg, pe) = tray_glass_button_face(t, wid, msg("voice_call_start"))
+    debug_assert(pg == comma_ui::alpha(c.bg_popup_primary, 0.0) && pe == 0xFFFFFFCCL, "G-b: the call button has no ground on the glass, got \{pg} edge \{pe}")
+    let liquids = tray_glass_liquids(wid)
+    match tray_glass_liquid_at(wid, tray_glass_composer_rect(wid)) {
+      Some(tint) => debug_assert(tray_glass_tint_light(tint), "G-b: the composer's glass is the light one, got tint \{tint}")
+      None => panic("G-b: the composer is not Liquid Glass: \{tray_glass_liquids_said(liquids)}")
+    }
+    match tray_glass_liquid_at(wid, tray_glass_button_rect(t, wid, msg("router_chat_expand"))) {
+      Some(tint) => debug_assert(tray_glass_tint_light(tint), "G-b: the name's glass is the light one, got tint \{tint}")
+      None => panic("G-b: the name is not Liquid Glass: \{tray_glass_liquids_said(liquids)}")
+    }
+    match tray_glass_liquid_at(wid, tray_glass_button_rect(t, wid, msg("voice_call_start"))) {
+      Some(tint) => debug_assert(tray_glass_tint_light(tint), "G-b: the call button's glass is the light one, got tint \{tint}")
+      None => panic("G-b: the call button is not Liquid Glass: \{tray_glass_liquids_said(liquids)}")
+    }
+    // Three glasses, none over another (the avatar is a bare logo mark with no container).
+    debug_assert(liquids.length() == 3 && tray_glass_apart(liquids), "G-b: three glasses, none over another, got \{tray_glass_liquids_said(liquids)}")
+    // Each keeps its outline whatever shows through the glass: a line of shade right outside it and a soft shadow.
+    let comp_o = tray_glass_composer_outline(wid)
+    debug_assert(tray_glass_film_outlined(comp_o, false), "G-b: the composer's outline, got \{tray_glass_outline_said(comp_o)}")
+    let name_o = tray_glass_outline_at(wid, tray_glass_button_rect(t, wid, msg("router_chat_expand")))
+    debug_assert(tray_glass_film_outlined(name_o, false), "G-b: the name's outline, got \{tray_glass_outline_said(name_o)}")
+    let call_o = tray_glass_outline_at(wid, tray_glass_button_rect(t, wid, msg("voice_call_start")))
+    debug_assert(tray_glass_film_outlined(call_o, false), "G-b: the call button's outline, got \{tray_glass_outline_said(call_o)}")
+    // The composer's two round buttons stand on its film with no ground of their own, the dictation button's icon in
+    // the ink that reads there; under the pointer a share of the words' ink.
+    for label in [msg("ui_ai_add_attachment"), msg("ui_ai_voice_input")] {
+      match tray_glass_face_at(wid, tray_glass_button_rect(t, wid, label)) {
+        Some((g, _)) => debug_assert((g & 0xFFL) == 0L, "G-b: \{label} has no ground on the glass, got \{g}")
+        None => ()
+      }
+    }
+    let mic_ink = tray_glass_icon_ink(wid, tray_glass_button_rect(t, wid, msg("ui_ai_voice_input")))
+    debug_assert(mic_ink == comma_ui::alpha(c.fg_primary, 0.7), "G-b: the dictation icon's ink on the glass, got \{mic_ink}")
+    let plus_rect = tray_glass_button_rect(t, wid, msg("ui_ai_add_attachment"))
+    ui::as_window(wid, fn() { t.move_to(plus_rect.0 + plus_rect.2 * 0.5, plus_rect.1 + plus_rect.3 * 0.5) })
+    t.run_for(400.0)
+    let (plus_lit, _) = tray_glass_button_face(t, wid, msg("ui_ai_add_attachment"))
+    debug_assert(plus_lit == comma_ui::alpha(c.text_primary, 0.08), "G-b: the add button under the pointer, got \{plus_lit}")
+    let mic_rect = tray_glass_button_rect(t, wid, msg("ui_ai_voice_input"))
+    ui::as_window(wid, fn() { t.move_to(mic_rect.0 + mic_rect.2 * 0.5, mic_rect.1 + mic_rect.3 * 0.5) })
+    t.run_for(400.0)
+    let (mic_lit, _) = tray_glass_button_face(t, wid, msg("ui_ai_voice_input"))
+    debug_assert(mic_lit == comma_ui::alpha(c.text_primary, 0.08), "G-b: the dictation button under the pointer, got \{mic_lit}")
+    ui::as_window(wid, fn() { t.move_to(plus_rect.0 - 200.0, plus_rect.1 + 300.0) })
+    t.run_for(400.0)
+
+    // Open: the three that float stay Liquid Glass with no ground (the chat that scrolls under them is frosted),
+    // none over another.
+    ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+    t.run_for(600.0)
+    let (ng2, _) = tray_glass_button_face(t, wid, msg("router_chat_restore"))
+    debug_assert(ng2 == comma_ui::alpha(c.bg_popup_primary, 0.0), "G-b: the name has no ground over the open chat, got \{ng2}")
+    let (pg2, _) = tray_glass_button_face(t, wid, msg("voice_call_start"))
+    debug_assert(pg2 == comma_ui::alpha(c.bg_popup_primary, 0.0), "G-b: the call button has no ground over the open chat, got \{pg2}")
+    let (cg2, _) = tray_glass_composer_face(wid)
+    debug_assert(cg2 == comma_ui::alpha(c.ai_input_panel_bg_input, 0.0), "G-b: the composer has no ground over the open chat, got \{cg2}")
+    let liquids2 = tray_glass_liquids(wid)
+    debug_assert(tray_glass_liquid_at(wid, tray_glass_composer_rect(wid)) is Some(_), "G-b: the composer is Liquid Glass over the open chat: \{tray_glass_liquids_said(liquids2)}")
+    debug_assert(tray_glass_liquid_at(wid, tray_glass_button_rect(t, wid, msg("router_chat_restore"))) is Some(_), "G-b: the name is Liquid Glass over the open chat: \{tray_glass_liquids_said(liquids2)}")
+    debug_assert(tray_glass_liquid_at(wid, tray_glass_button_rect(t, wid, msg("voice_call_start"))) is Some(_), "G-b: the call button is Liquid Glass over the open chat: \{tray_glass_liquids_said(liquids2)}")
+    debug_assert(liquids2.length() == 3 && tray_glass_apart(liquids2), "G-b: three glasses over the open chat, none over another, got \{tray_glass_liquids_said(liquids2)}")
+
+    // The reply's bubble is a tile; the person's own keeps its solid ground (white words on it).
+    let reply = tray_glass_ground_under(wid, "Glass reply line")
+    debug_assert(reply == 0xFFFFFFB3L, "G-b: the reply's bubble is a tile, got \{reply}")
+    let ask = tray_glass_ground_under(wid, "Glass ask line")
+    debug_assert(ask == c.bg_brand_solid, "G-b: the person's own bubble is solid, got \{ask}")
+    // The reply's tile keeps its outline by the line of shade alone; the person's own, solid, has none.
+    let reply_o = tray_glass_outline_under(wid, "Glass reply line")
+    debug_assert(tray_glass_ring_outlined(reply_o, false), "G-b: the reply's outline, got \{tray_glass_outline_said(reply_o)}")
+    let ask_o = tray_glass_outline_under(wid, "Glass ask line")
+    debug_assert(!tray_glass_shaded(ask_o, false), "G-b: the person's own bubble has no line of shade, got \{tray_glass_outline_said(ask_o)}")
+    // No bubble's tail is seen: each is there, see-through.
+    let solid_tails = tray_glass_shapes_filled(wid, c.markdown_bg_message) + tray_glass_shapes_filled(wid, c.bg_brand_solid)
+    debug_assert(solid_tails == 0, "G-b: no tail is drawn on the glass, got \{solid_tails}")
+    let reply_tails = tray_glass_shapes_filled(wid, c.markdown_bg_message, seen=false)
+    let own_tails = tray_glass_shapes_filled(wid, c.bg_brand_solid, seen=false)
+    debug_assert(reply_tails >= 1 && own_tails >= 2, "G-b: the tails are there, see-through: reply \{reply_tails}, own (both ways a person's bubble is built) \{own_tails}")
+  })
+}
+
+// The composer's row as it is read: the add icon's ink, the dictation icon's, and whether the field is drawn in
+// `hint` and never in `not_hint`.
+fn tray_glass_row_inks(t : ui::Tester, wid : Int, what : String, plus : Int64, mic : Int64, hint : Int64, not_hint : Int64) -> Unit {
+  let plus_ink = tray_glass_icon_ink(wid, tray_glass_button_rect(t, wid, msg("ui_ai_add_attachment")))
+  debug_assert(plus_ink == plus, "G-i \{what}: the add icon's ink, want \{plus}, got \{plus_ink}")
+  let mic_ink = tray_glass_icon_ink(wid, tray_glass_button_rect(t, wid, msg("ui_ai_voice_input")))
+  debug_assert(mic_ink == mic, "G-i \{what}: the dictation icon's ink, want \{mic}, got \{mic_ink}")
+  let inks = tray_glass_field_inks(t, wid)
+  debug_assert(tray_glass_ink_among(inks, hint) && !tray_glass_ink_among(inks, not_hint), "G-i \{what}: the field's ink, want \{hint} and never \{not_hint}, got\{tray_glass_inks_said(inks)}")
+}
+
+test "tray chat glass G-i: on the glass the composer's hint and its icons are read in shares of the words' ink, light and dark, typed in or not; off the glass in the solid field's" {
+  // On the glass, light: the hint half of the words' ink, the add icon the whole foreground ink, the dictation
+  // icon seven tenths of it; with words typed the field is its words' ink and the dictation icon, now beside the
+  // send arrow, keeps its ink.
+  tray_glass_open(true, tray_glass_msgs(), fn(t, wid, _m) {
+    let c = comma_ui::colors()
+    let hint = comma_ui::alpha(c.text_primary, 0.5)
+    let tool = comma_ui::alpha(c.fg_primary, 0.7)
+    debug_assert(hint != c.ai_input_panel_text_placeholder && c.fg_primary != c.ai_input_panel_icon_primary && tool != c.ai_input_panel_icon_fg && tool != c.ai_input_panel_icon_primary, "G-i: the inks on the glass and off it are not the same ones")
+    tray_glass_row_inks(t, wid, "on the glass", c.fg_primary, tool, hint, c.ai_input_panel_text_placeholder)
+    ui::as_window(wid, fn() {
+      t.click(view::Role::TextField, label=msg("chat_send_message"))
+      t.type_text("hi")
+    })
+    t.run_for(200.0)
+    tray_glass_row_inks(t, wid, "on the glass, typed in", c.fg_primary, tool, c.ai_input_panel_text_primary, hint)
+  })
+  // On the glass, dark: the same shares of the dark inks.
+  tray_glass_open(true, tray_glass_msgs(), fn(t, wid, _m) {
+    let c = comma_ui::colors()
+    let hint = comma_ui::alpha(c.text_primary, 0.5)
+    let tool = comma_ui::alpha(c.fg_primary, 0.7)
+    debug_assert(hint != c.ai_input_panel_text_placeholder && c.fg_primary != c.ai_input_panel_icon_primary && tool != c.ai_input_panel_icon_primary, "G-i: the dark inks on the glass and off it are not the same ones")
+    tray_glass_row_inks(t, wid, "on the glass in the dark", c.fg_primary, tool, hint, c.ai_input_panel_text_placeholder)
+  }, dark=true)
+  // Off the glass: what a solid field is read in, the dictation icon white on its filled button and, beside the
+  // send arrow, the field's own icon ink.
+  tray_glass_open(false, tray_glass_msgs(), fn(t, wid, _m) {
+    let c = comma_ui::colors()
+    tray_glass_row_inks(t, wid, "off the glass", c.ai_input_panel_icon_primary, c.ai_input_panel_icon_fg, c.ai_input_panel_text_placeholder, comma_ui::alpha(c.text_primary, 0.5))
+    ui::as_window(wid, fn() {
+      t.click(view::Role::TextField, label=msg("chat_send_message"))
+      t.type_text("hi")
+    })
+    t.run_for(200.0)
+    tray_glass_row_inks(t, wid, "off the glass, typed in", c.ai_input_panel_icon_primary, c.ai_input_panel_icon_primary, c.ai_input_panel_text_primary, c.ai_input_panel_text_placeholder)
+  })
+}
+
+test "tray chat glass G-c: where the host gives no backdrop every one of them keeps its solid face and its tail" {
+  tray_glass_open(false, tray_glass_msgs(), fn(t, wid, _m) {
+    let c = comma_ui::colors()
+    let (cg, ce) = tray_glass_composer_face(wid)
+    debug_assert(cg == c.ai_input_panel_bg_input && ce == c.border_primary, "G-c: the composer is solid, got \{cg} edge \{ce}")
+    let (ng, ne) = tray_glass_button_face(t, wid, msg("router_chat_expand"))
+    debug_assert(ng == c.bg_popup_primary && ne == c.border_primary, "G-c: the name is solid, got \{ng} edge \{ne}")
+    let (pg, pe) = tray_glass_button_face(t, wid, msg("voice_call_start"))
+    debug_assert(pg == c.bg_popup_primary && pe == c.border_primary, "G-c: the call button is solid, got \{pg} edge \{pe}")
+    // Nothing is Liquid Glass where there is no backdrop for it to stand on.
+    let liquids = tray_glass_liquids(wid)
+    debug_assert(liquids.length() == 0, "G-c: no glass off the backdrop, got \{tray_glass_liquids_said(liquids)}")
+    // Each casts the shadow it has anywhere else, none of the glass's outline.
+    let xs = comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs).length()
+    let comp_o = tray_glass_composer_outline(wid)
+    debug_assert(comp_o.0.length() == xs && !tray_glass_shaded(comp_o, false), "G-c: the composer's own shadow (\{xs} layers), got \{tray_glass_outline_said(comp_o)}")
+    let name_o = tray_glass_outline_at(wid, tray_glass_button_rect(t, wid, msg("router_chat_expand")))
+    debug_assert(name_o.0.length() == xs && !tray_glass_shaded(name_o, false), "G-c: the name's own shadow (\{xs} layers), got \{tray_glass_outline_said(name_o)}")
+    let call_o = tray_glass_outline_at(wid, tray_glass_button_rect(t, wid, msg("voice_call_start")))
+    debug_assert(call_o.0.length() == xs && !tray_glass_shaded(call_o, false), "G-c: the call button's own shadow (\{xs} layers), got \{tray_glass_outline_said(call_o)}")
+    let (plus, _) = tray_glass_button_face(t, wid, msg("ui_ai_add_attachment"))
+    debug_assert(plus == c.bg_quaternary, "G-c: the add button has its ground, got \{plus}")
+    let (mic, _) = tray_glass_button_face(t, wid, msg("ui_ai_voice_input"))
+    debug_assert(mic == c.button_primary_bg, "G-c: the dictation button has its ground, got \{mic}")
+    let mic_ink = tray_glass_icon_ink(wid, tray_glass_button_rect(t, wid, msg("ui_ai_voice_input")))
+    debug_assert(mic_ink == c.ai_input_panel_icon_fg, "G-c: the dictation icon's ink on its ground, got \{mic_ink}")
+
+    ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+    t.run_for(600.0)
+    let (ng2, _) = tray_glass_button_face(t, wid, msg("router_chat_restore"))
+    let (pg2, _) = tray_glass_button_face(t, wid, msg("voice_call_start"))
+    debug_assert(ng2 == c.bg_popup_primary && pg2 == c.bg_popup_primary, "G-c: solid over the open chat too, got \{ng2} \{pg2}")
+    let liquids2 = tray_glass_liquids(wid)
+    debug_assert(liquids2.length() == 0, "G-c: no glass over the open chat either, got \{tray_glass_liquids_said(liquids2)}")
+    let reply = tray_glass_ground_under(wid, "Glass reply line")
+    debug_assert(reply == c.markdown_bg_message, "G-c: the reply's bubble is solid, got \{reply}")
+    let reply_o = tray_glass_outline_under(wid, "Glass reply line")
+    debug_assert(reply_o.0.length() == 0, "G-c: the reply's bubble has no line of shade off the glass, got \{tray_glass_outline_said(reply_o)}")
+    let ask = tray_glass_ground_under(wid, "Glass ask line")
+    debug_assert(ask == c.bg_brand_solid, "G-c: the person's own bubble is solid, got \{ask}")
+    let reply_tails = tray_glass_shapes_filled(wid, c.markdown_bg_message)
+    let own_tails = tray_glass_shapes_filled(wid, c.bg_brand_solid)
+    debug_assert(reply_tails >= 1 && own_tails >= 2, "G-c: each bubble's tail is drawn with its ground: reply \{reply_tails}, own (both ways a person's bubble is built) \{own_tails}")
+  })
+}
+
+test "tray chat glass G-d: in the call's black capsule the bare logo mark turns white and returns to text_primary when the call ends" {
+  tray_glass_open(true, tray_glass_msgs(), fn(t, wid, m) {
+    let c = comma_ui::colors()
+    let mark_ink_now = fn() -> Int64 {
+      let mut got = 0L
+      ui::as_window(wid, fn() {
+        match ui::view_tree() {
+          Some(tr) => tr.each_drawn_scaled(fn(cell, _x, _y, a, _s) {
+            if a > 0.5 && cell.tint != 0L && tray_chat_approx(cell.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) {
+              got = cell.tint
+            }
+          })
+          None => ()
+        }
+      })
+      got
+    }
+    debug_assert(mark_ink_now() == c.text_primary, "G-d: text_primary before the call, got \{mark_ink_now()}")
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+      comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallCalling, "ws-personal", "sess-1", "", "", false, 0L, [], []),
+    )))
+    t.run_for(1500.0)
+    debug_assert(mark_ink_now() == c.text_white, "G-d: white in the capsule, got \{mark_ink_now()}")
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+      comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+    )))
+    t.run_for(600.0)
+    debug_assert(mark_ink_now() == c.text_primary, "G-d: text_primary again after the call, got \{mark_ink_now()}")
+  })
+}
+
+fn tray_glass_status_ground(takes : Bool) -> (Int64, (Array[(Double, Double, Double, Double, Int64)], Bool)) {
+  let mut seen = 0L
+  let mut outline : (Array[(Double, Double, Double, Double, Int64)], Bool) = ([], false)
+  let msgs = [
+    comma_app_state::Message::{ id: "m-glass-prior", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Markdown("Glass prior reply")] },
+    comma_app_state::Message::{ id: "m-glass-last", from: "", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Said("Glass last prompt")] },
+  ]
+  tray_glass_open(takes, msgs, fn(t, wid, m) {
+    m.act(comma_app_state::AppAction::TasksLoaded([]))
+    ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+    t.run_for(600.0)
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatLive([
+      comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::AwaitedHere },
+    ]))))
+    t.run_for(500.0)
+    let mut rect : Option[(Double, Double, Double, Double)] = None
+    ui::as_window(wid, fn() {
+      match t.query(view::Role::Status, label=msg("chat_activity_thinking")) {
+        Some(s) => rect = Some(s.rect)
+        None => ()
+      }
+    })
+    let r = match rect {
+      Some(r) => r
+      None => panic("G-e: the line that says what the Router is at is not there")
+    }
+    // (its ground breathes about its middle: found within the breath's reach)
+    seen = match tray_glass_face_at(wid, r, slack=4.0) {
+      Some((g, _)) => g
+      None => panic("G-e: that line has no ground")
+    }
+    outline = tray_glass_outline_at(wid, r, slack=4.0)
+  })
+  (seen, outline)
+}
+
+test "tray chat glass G-e: the bubble that says what the Router is at is a tile on the glass, solid off it" {
+  let (on, on_o) = tray_glass_status_ground(true)
+  debug_assert(on == 0xFFFFFFB3L, "G-e: a tile on the glass, got \{on}")
+  debug_assert(tray_glass_ring_outlined(on_o, false), "G-e: the tile's outline on the glass, got \{tray_glass_outline_said(on_o)}")
+  let (off, off_o) = tray_glass_status_ground(false)
+  debug_assert(off == comma_ui::colors().markdown_bg_message, "G-e: solid off the glass, got \{off}")
+  debug_assert(off_o.0.length() == 0, "G-e: no line of shade off the glass, got \{tray_glass_outline_said(off_o)}")
+}
+
+// The face of the row that stands in a card's place, at rest and under the pointer: (ground, edge's ink, ground lit),
+// and its outline at rest.
+fn tray_glass_doorway_face(takes : Bool) -> ((Int64, Int64, Int64), (Array[(Double, Double, Double, Double, Int64)], Bool)) {
+  let mut seen = (0L, 0L, 0L)
+  let mut outline : (Array[(Double, Double, Double, Double, Int64)], Bool) = ([], false)
+  tray_glass_open(takes, tray_glass_card_msgs(), fn(t, wid, _m) {
+    ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+    t.run_for(600.0)
+    let (g, e) = tray_glass_button_face(t, wid, "Glass Tracker")
+    let r = tray_glass_button_rect(t, wid, "Glass Tracker")
+    outline = tray_glass_outline_at(wid, r)
+    ui::as_window(wid, fn() { t.move_to(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5) })
+    t.run_for(600.0)
+    let (lit, _) = tray_glass_button_face(t, wid, "Glass Tracker")
+    seen = (g, e, lit)
+  })
+  (seen, outline)
+}
+
+test "tray chat glass G-f: the row that stands in a card's place is a tile with the film's rim on the glass, solid off it" {
+  let (face1, o1) = tray_glass_doorway_face(true)
+  let (g1, e1, lit1) = face1
+  debug_assert(g1 == 0xFFFFFFB3L && e1 == 0xFFFFFFCCL, "G-f: a tile on the glass, got \{g1} edge \{e1}")
+  debug_assert(lit1 == 0xFFFFFFD9L, "G-f: a denser tile under the pointer, got \{lit1}")
+  debug_assert(tray_glass_ring_outlined(o1, false), "G-f: the tile's outline on the glass, got \{tray_glass_outline_said(o1)}")
+  let c = comma_ui::colors()
+  let (face0, o0) = tray_glass_doorway_face(false)
+  let (g0, e0, lit0) = face0
+  debug_assert(o0.0.length() == 0, "G-f: no line of shade off the glass, got \{tray_glass_outline_said(o0)}")
+  debug_assert(g0 == c.bg_secondary && e0 == c.border_primary, "G-f: solid off the glass, got \{g0} edge \{e0}")
+  debug_assert(lit0 == c.bg_secondary_hover, "G-f: its solid ground under the pointer, got \{lit0}")
+}
+
+test "tray chat glass G-g: in the dark the glass and the films are the dark ones" {
+  tray_glass_open(true, tray_glass_msgs(), fn(t, wid, _m) {
+    let c = comma_ui::colors()
+    let (cg, ce) = tray_glass_composer_face(wid)
+    debug_assert(cg == comma_ui::alpha(c.ai_input_panel_bg_input, 0.0) && ce == 0xFFFFFF47L, "G-g: the composer, got \{cg} edge \{ce}")
+    let (ng, ne) = tray_glass_button_face(t, wid, msg("router_chat_expand"))
+    debug_assert(ng == comma_ui::alpha(c.bg_popup_secondary, 0.0) && ne == 0xFFFFFF47L, "G-g: the name, got \{ng} edge \{ne}")
+    let (pg, pe) = tray_glass_button_face(t, wid, msg("voice_call_start"))
+    debug_assert(pg == comma_ui::alpha(c.bg_popup_secondary, 0.0) && pe == 0xFFFFFF47L, "G-g: the call button, got \{pg} edge \{pe}")
+    // Each of the three is Liquid Glass, the dark one (a smoke, where the light one is near white).
+    let liquids = tray_glass_liquids(wid)
+    debug_assert(liquids.length() == 3 && tray_glass_apart(liquids), "G-g: three glasses, none over another, got \{tray_glass_liquids_said(liquids)}")
+    for r in [tray_glass_composer_rect(wid), tray_glass_button_rect(t, wid, msg("router_chat_expand")), tray_glass_button_rect(t, wid, msg("voice_call_start"))] {
+      match tray_glass_liquid_at(wid, r) {
+        Some(tint) => debug_assert(!tray_glass_tint_light(tint), "G-g: the glass at (\{r.0}, \{r.1}) is the dark one, got tint \{tint}")
+        None => panic("G-g: no Liquid Glass at (\{r.0}, \{r.1}): \{tray_glass_liquids_said(liquids)}")
+      }
+    }
+    // Their outlines are the dark ones: a deeper line of shade, a deeper soft shadow.
+    let comp_o = tray_glass_composer_outline(wid)
+    debug_assert(tray_glass_film_outlined(comp_o, true), "G-g: the composer's outline, got \{tray_glass_outline_said(comp_o)}")
+    let name_o = tray_glass_outline_at(wid, tray_glass_button_rect(t, wid, msg("router_chat_expand")))
+    debug_assert(tray_glass_film_outlined(name_o, true), "G-g: the name's outline, got \{tray_glass_outline_said(name_o)}")
+    let call_o = tray_glass_outline_at(wid, tray_glass_button_rect(t, wid, msg("voice_call_start")))
+    debug_assert(tray_glass_film_outlined(call_o, true), "G-g: the call button's outline, got \{tray_glass_outline_said(call_o)}")
+    ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+    t.run_for(600.0)
+    // The two that float over the chat keep no ground of their own.
+    let none = comma_ui::alpha(c.bg_popup_secondary, 0.0)
+    let (ng2, _) = tray_glass_button_face(t, wid, msg("router_chat_restore"))
+    let (pg2, _) = tray_glass_button_face(t, wid, msg("voice_call_start"))
+    debug_assert(ng2 == none && pg2 == none, "G-g: over the open chat, want \{none}, got \{ng2} \{pg2}")
+    let reply = tray_glass_ground_under(wid, "Glass reply line")
+    debug_assert(reply == 0xFFFFFF24L, "G-g: the reply's bubble, got \{reply}")
+    let reply_o = tray_glass_outline_under(wid, "Glass reply line")
+    debug_assert(tray_glass_ring_outlined(reply_o, true), "G-g: the reply's outline, got \{tray_glass_outline_said(reply_o)}")
+  }, dark=true)
+}
+
+test "tray chat glass G-j: no two Liquid Glasses overlap on any frame as the panel shuts and opens, folded or unfolded, light or dark; the name is the avatar's film only once the composer is up under it" {
+  let folded = TRAY_CHAT_HEADER_HEIGHT
+  debug_assert(tray_chat_pill_clear(1.0, folded) && tray_chat_pill_clear(0.9, folded) && !tray_chat_pill_clear(0.85, folded) && !tray_chat_pill_clear(0.0, folded), "G-j: folded, the composer clears the name's capsule with the shell at nine tenths of its size, not at 0.85")
+  debug_assert(tray_chat_composer_top(100.0, 640.0, 0.0, 10.0) == 90.0 - TRAY_CHAT_COMPOSER_PAD && tray_chat_composer_top(100.0, 640.0, 1.0, 10.0) == 630.0 - TRAY_CHAT_COMPOSER_PAD && tray_chat_composer_top(100.0, 640.0, -0.25, 10.0) == 90.0 - TRAY_CHAT_COMPOSER_PAD, "G-j: the composer's top folded, unfolded, and sprung back under folded")
+  let unfolded = tray_chat_composer_top(TRAY_CHAT_HEADER_HEIGHT + 40.0 + TRAY_CHAT_COMPOSER_PAD, TRAY_CHAT_EXPANDED_HEIGHT, 1.0, 40.0)
+  debug_assert(tray_chat_pill_clear(0.5, unfolded) && tray_chat_pill_clear(0.2, unfolded) && !tray_chat_pill_clear(0.1, unfolded), "G-j: unfolded (the composer \{unfolded} under the shell's top) it clears the capsule till the shell is nearly gone")
+  for dark in [false, true] {
+    // (the avatar's film, folded: G-b's in the light, G-g's in the dark)
+    let film = if dark { 0x303030B4L } else { 0xFCFBFC86L }
+    let mode = if dark { "dark" } else { "light" }
+    tray_glass_run(true, tray_glass_msgs(), fn(t, wid, _m, set_open) {
+      let name = tray_glass_button_rect(t, wid, msg("router_chat_expand"))
+      let size = (name.2, name.3)
+      let foot = name.1 + name.3
+      let at_rest = fn(what : String, walked : String) -> Unit {
+        let ls = tray_glass_liquids_shown(wid)
+        let glass = match tray_glass_name(wid, size) {
+          Some(n) => n.liquid
+          None => false
+        }
+        debug_assert(ls.length() == 3 && tray_glass_apart(ls) && glass, "G-j \{mode}: \{what}, three glasses, the name one of them, got \{tray_glass_liquids_said(ls)}:\{walked}")
+      }
+      let only_under = fn(what : String, w : TrayGlassWalk) -> Unit {
+        debug_assert(w.early == 0 && w.off_film == 0, "G-j \{mode}: \{what}, the name was a film with the composer still clear of it on \{w.early} frames, a film of another ground than \{film} on \{w.off_film}:\{w.said}")
+      }
+      at_rest("at rest", "")
+      // Shut: the composer comes up under the name while the name still shows, and there the name is the film.
+      set_open(false)
+      let shut = tray_glass_walk(t, wid, size, foot, film, "\{mode}, shutting", 75)
+      debug_assert(shut.deep > 5.0, "G-j \{mode}: shutting, a glass lay under the name's film by \{shut.deep} at the most, want over 5 pt (the composer comes up under it: else this walk proves nothing):\{shut.said}")
+      only_under("shutting", shut)
+      // Open again from shut: apart on every frame, and the three at rest once more.
+      set_open(true)
+      let opened = tray_glass_walk(t, wid, size, foot, film, "\{mode}, opening", 90)
+      only_under("opening", opened)
+      at_rest("open again", opened.said)
+      // Half shut (80 ms: the name over the composer), then open again from there.
+      set_open(false)
+      let half = tray_glass_walk(t, wid, size, foot, film, "\{mode}, half shutting", 10)
+      set_open(true)
+      let back = tray_glass_walk(t, wid, size, foot, film, "\{mode}, opening from half shut", 90)
+      only_under("half shutting", half)
+      only_under("opening from half shut", back)
+      at_rest("open from half shut", half.said + " |" + back.said)
+      // Shut, half open (80 ms), shut again from there, and open.
+      set_open(false)
+      let shut2 = tray_glass_walk(t, wid, size, foot, film, "\{mode}, shutting once more", 75)
+      set_open(true)
+      let half_open = tray_glass_walk(t, wid, size, foot, film, "\{mode}, half opening", 10)
+      set_open(false)
+      let reshut = tray_glass_walk(t, wid, size, foot, film, "\{mode}, shutting from half open", 75)
+      set_open(true)
+      let reopened = tray_glass_walk(t, wid, size, foot, film, "\{mode}, opening after that", 90)
+      only_under("shutting once more", shut2)
+      only_under("half opening", half_open)
+      only_under("shutting from half open", reshut)
+      only_under("opening after that", reopened)
+      at_rest("open after a close from half open", half_open.said + " |" + reshut.said + " |" + reopened.said)
+      // Unfolded, the chat lies between the name and the composer: the composer comes up under the name only as
+      // the shell is nearly gone, and till then the name stays glass.
+      ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+      t.run_for(600.0)
+      let name2 = tray_glass_button_rect(t, wid, msg("router_chat_restore"))
+      let size2 = (name2.2, name2.3)
+      let foot2 = name2.1 + name2.3
+      let ls2 = tray_glass_liquids_shown(wid)
+      let glass2 = match tray_glass_name(wid, size2) {
+        Some(n) => n.liquid
+        None => false
+      }
+      debug_assert(tray_glass_apart(ls2) && glass2, "G-j \{mode}: unfolded at rest, the name glass and none over another, got \{tray_glass_liquids_said(ls2)}")
+      set_open(false)
+      let far = tray_glass_walk(t, wid, size2, foot2, 0L, "\{mode}, shutting unfolded", 75)
+      only_under("shutting unfolded", far)
+      debug_assert(far.clear_glass >= 5, "G-j \{mode}: shutting unfolded, the name showed as glass with the composer clear of it on \{far.clear_glass} frames, want 5 or more (else this walk proves nothing):\{far.said}")
+      set_open(true)
+      let far_open = tray_glass_walk(t, wid, size2, foot2, 0L, "\{mode}, opening after that", 90)
+      only_under("opening after shutting unfolded", far_open)
+    }, dark~)
+  }
+}
+
+// A thread taller than the unfolded panel, a reply and a line of the user's by turns: what scrolls under the header.
+fn tray_glass_long_msgs() -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  for i in 0..<24 {
+    let own = i % 2 == 1
+    out.push(comma_app_state::Message::{
+      id: "m-glass-long-\{i}",
+      from: if own { "" } else { "Comma" },
+      at_ms: comma_app_state::fixture_now_ms - ((24 - i).to_int64() * 60000L),
+      parts: [if own { comma_app_state::Part::Said("Glass long line \{i}") } else { comma_app_state::Part::Markdown("Glass long reply \{i}") }],
+    })
+  }
+  out
+}
+
+// The header's soft edge as a frame draws it: where and as large as it shows, its glass's numbers, how opaque it is
+// drawn (its own opacity times that of all that holds it: Invar draws a glass at its strength times this), and how
+// many Liquid Glasses the frame drew before it.
+struct TrayGlassFrost {
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+  blur : Double
+  tint : Int64
+  solid : Int64
+  strength : Double
+  alpha : Double
+  progressive : Bool
+  liquids_before : Int
+  id : view::NodeId
+}
+
+// Every glass the window draws this frame that is not Liquid Glass (the header's soft edge is the one there may
+// be), left out where Invar draws nothing of it (its alpha at 0.002 or under, its own strength at 0.001 or under:
+// `ui`'s `view_host.pion` and `glass.pion`).
+fn tray_glass_frosts_shown(wid : Int) -> Array[TrayGlassFrost] {
+  let out : Array[TrayGlassFrost] = []
+  let mut liquids = 0
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+        match c.glass {
+          Some(g) => {
+            if g.liquid {
+              if a > 0.002 { liquids += 1 }
+            } else if a > 0.002 && g.strength > 0.001 {
+              out.push(TrayGlassFrost::{ x, y, w: c.w * s, h: c.h * s, blur: g.blur, tint: g.tint, solid: g.solid, strength: g.strength, alpha: a, progressive: g.progressive, liquids_before: liquids, id: c.id })
+            }
+          }
+          None => ()
+        }
+      })
+      None => ()
+    }
+  })
+  out
+}
+
+// The panel's rims as a frame draws them (an edge on a box as wide as the panel at the panel's top left, within half
+// a point: nothing else there is), how many of them are drawn after a frost (over it: a frost blurs all that is
+// drawn before it), and each one's edge (how wide, its colour).
+fn tray_glass_rims_shown(wid : Int) -> (Array[view::NodeId], Int, Array[(Double, Int64)]) {
+  let p = tray_chat_placement_default
+  let rims : Array[view::NodeId] = []
+  let edges : Array[(Double, Int64)] = []
+  let mut over = 0
+  let mut frosts = 0
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
+        match c.glass {
+          Some(g) => if !g.liquid && a > 0.002 && g.strength > 0.001 { frosts += 1 }
+          None => ()
+        }
+        if a > 0.002 && c.edge.0 > 0.0 && tray_chat_approx(c.w * s, TRAY_CHAT_WIDTH, 0.5) && tray_chat_approx(x, p.panel_x, 0.5) && tray_chat_approx(y, p.panel_y, 0.5) {
+          rims.push(c.id)
+          edges.push(c.edge)
+          if frosts > 0 { over += 1 }
+        }
+      })
+      None => ()
+    }
+  })
+  (rims, over, edges)
+}
+
+// How opaque a frame draws the panel's parts as it shuts and opens (each its own opacity times that of all that
+// holds it), under 0 where one is not drawn: the chat (the most opaque of the thread's lines), the panel's rim (the
+// edge on a box laid out as wide as the panel, however small the shell draws it) and the call button's glass (the
+// Liquid Glass laid out `call` large: the avatar, as large, is a film).
+struct TrayGlassFade {
+  chat : Double
+  rim : Double
+  call : Double
+}
+
+fn tray_glass_fade(wid : Int, call : (Double, Double)) -> TrayGlassFade {
+  let mut chat = -1.0
+  let mut rim = -1.0
+  let mut button = -1.0
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, a) {
+        if c.words.starts_with("Glass long") && a > chat { chat = a }
+        if c.edge.0 > 0.0 && tray_chat_approx(c.w, TRAY_CHAT_WIDTH, 0.5) { rim = a }
+        match c.glass {
+          Some(g) => if g.liquid && tray_chat_approx(c.w, call.0, 0.5) && tray_chat_approx(c.h, call.1, 0.5) { button = a }
+          None => ()
+        }
+      })
+      None => ()
+    }
+  })
+  TrayGlassFade::{ chat, rim, call: button }
+}
+
+// Where in the window what node `id` draws is cut by what holds it (Tree::draw_clip_bounds): (x0, y0, x1, y1).
+fn tray_glass_cut_of(wid : Int, id : view::NodeId) -> (Double, Double, Double, Double) {
+  let mut cut = (0.0, 0.0, 0.0, 0.0)
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => cut = tr.draw_clip_bounds(id)
+      None => ()
+    }
+  })
+  cut
+}
+
+// The node what is let go at (x, y) of the window lands on (Tree::drop_at), None where on none of the tree's.
+fn tray_glass_drop_node(wid : Int, x : Double, y : Double) -> Option[view::NodeId] {
+  let mut got : Option[view::NodeId] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => match tr.drop_at(x, y) {
+        Some(view::DropOn::OnNode(id)) => got = Some(id)
+        _ => ()
+      }
+      None => ()
+    }
+  })
+  got
+}
+
+// Whether a box the window draws now fades what it holds over `foot` at its foot and nowhere else (View::fades):
+// the soft edge's own ramp.
+fn tray_glass_fades_foot(wid : Int, foot : Double) -> Bool {
+  let mut found = false
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn_id_hosted(fn(id, _a, _hosted) {
+        let f = tr.fades_of(id)
+        if f.0 == 0.0 && f.1 == 0.0 && f.2 == 0.0 && f.3 == foot { found = true }
+        false
+      })
+      None => ()
+    }
+  })
+  found
+}
+
+// Where the words `said` are drawn this frame (their top), or far above the window where they are not.
+fn tray_glass_words_top(wid : Int, said : String) -> Double {
+  let mut top = -1.0e9
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, y, _a) {
+        if c.words == said { top = y }
+      })
+      None => ()
+    }
+  })
+  top
+}
+
+fn tray_glass_frosts_said(fs : Array[TrayGlassFrost]) -> String {
+  let mut s = "\{fs.length()}:"
+  for f in fs {
+    s = s + " (\{f.x},\{f.y} \{f.w}x\{f.h} blur \{f.blur} tint \{f.tint} solid \{f.solid} strength \{f.strength} drawn at \{f.alpha} progressive \{f.progressive} after \{f.liquids_before} liquids)"
+  }
+  s
+}
+
+test "tray chat glass G-k: unfolded on the host's backdrop the chat goes soft under the header through one frost with no veil across the panel's top, under the panel's rim and the call button's and the name's glass, both drawn only, whole while the panel fades shut; none of it folded, in a call, or where the host gives no backdrop" {
+  let p = tray_chat_placement_default
+  debug_assert(TRAY_CHAT_EDGE_RAMP < TRAY_CHAT_EDGE_DEPTH && TRAY_CHAT_EDGE_DEPTH <= TRAY_CHAT_HEADER_HEIGHT && TRAY_CHAT_EDGE_DEPTH > TRAY_CHAT_AVATAR_TOP + TRAY_CHAT_AVATAR_SIZE - TRAY_CHAT_PILL_OVERLAP + TRAY_CHAT_PILL_HEIGHT, "G-k: the edge reaches under the whole name and no deeper than the header, its ramp a part of it: depth \{TRAY_CHAT_EDGE_DEPTH} ramp \{TRAY_CHAT_EDGE_RAMP}")
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    tray_glass_run(true, tray_glass_long_msgs(), fn(t, wid, m, set_open) {
+      // Folded (the panel come to rest): none of it, and the panel's one rim.
+      t.run_for(600.0)
+      let folded = tray_glass_frosts_shown(wid)
+      debug_assert(folded.length() == 0, "G-k \{mode}: folded, no frost, got \{tray_glass_frosts_said(folded)}")
+      let folded_rims = tray_glass_rims_shown(wid)
+      debug_assert(folded_rims.0.length() == 1, "G-k \{mode}: folded, the panel's one rim, got \{folded_rims.0.length()}")
+      // Unfolding: it comes in with the unfolding, never at once and never more than whole.
+      ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+      let mut partial = 0
+      let mut last = 0.0
+      let mut fell = false
+      let mut said = ""
+      for _i in 0..<45 {
+        t.frame(ms=16.0)
+        let fs = tray_glass_frosts_shown(wid)
+        debug_assert(fs.length() <= 1, "G-k \{mode}: unfolding, one frost at the most, got \{tray_glass_frosts_said(fs)}")
+        let now = if fs.length() == 1 { fs[0].strength } else { 0.0 }
+        if now > 0.02 && now < 0.98 { partial += 1 }
+        if now < last - 0.0001 { fell = true }
+        last = now
+        said = said + " \{now}"
+      }
+      debug_assert(partial >= 3 && !fell && last == 1.0, "G-k \{mode}: unfolding, its strength grows with the panel (3 frames or more part way, never falling, whole at the end), got \{partial} part way, fell \{fell}, last \{last}:\{said}")
+      t.run_for(300.0)
+      // Unfolded at rest: the one frost, across the panel's top, the kit's blur with no veil, under the two glasses
+      // that float over it and after the composer's.
+      let fs = tray_glass_frosts_shown(wid)
+      debug_assert(fs.length() == 1, "G-k \{mode}: unfolded, one frost, got \{tray_glass_frosts_said(fs)}")
+      let f = fs[0]
+      debug_assert(tray_chat_approx(f.x, p.panel_x, 0.01) && tray_chat_approx(f.y, p.panel_y, 0.01) && tray_chat_approx(f.w, TRAY_CHAT_WIDTH, 0.01) && tray_chat_approx(f.h, TRAY_CHAT_EDGE_DEPTH, 0.01), "G-k \{mode}: across the panel's top (\{p.panel_x},\{p.panel_y} \{TRAY_CHAT_WIDTH}x\{TRAY_CHAT_EDGE_DEPTH}), got \{tray_glass_frosts_said(fs)}")
+      debug_assert(f.progressive && f.blur > 0.0 && f.tint == 0L && f.solid == 0L && f.strength == 1.0 && f.alpha == 1.0, "G-k \{mode}: a progressive frost with no veil, whole, got \{tray_glass_frosts_said(fs)}")
+      let cut = tray_glass_cut_of(wid, f.id)
+      debug_assert(tray_chat_approx(cut.0, p.panel_x, 0.01) && tray_chat_approx(cut.1, p.panel_y, 0.01) && tray_chat_approx(cut.2, p.panel_x + TRAY_CHAT_WIDTH, 0.01) && tray_chat_approx(cut.3, p.panel_y + p.expanded_h, 0.01), "G-k \{mode}: cut to the panel's box (\{p.panel_x},\{p.panel_y} to \{p.panel_x + TRAY_CHAT_WIDTH},\{p.panel_y + p.expanded_h}), got \{cut.0},\{cut.1} to \{cut.2},\{cut.3}")
+      let rims = tray_glass_rims_shown(wid)
+      debug_assert(rims.0.length() == 1 && rims.1 == 1, "G-k \{mode}: the panel's one rim, drawn after the frost (under it the frost would blur it), got \{rims.0.length()} rims, \{rims.1} after the frost")
+      let rim_ink = comma_ui::alpha(comma_ui::colors().border_primary, if dark { 0.45 } else { 0.35 })
+      debug_assert(rims.2[0].0 == comma_tokens::border_width_0_5 && rims.2[0].1 == rim_ink, "G-k \{mode}: the rim is the glass's hairline (\{comma_tokens::border_width_0_5} of \{rim_ink}), got \{rims.2[0].0} of \{rims.2[0].1}")
+      // Both drawn only: what is let go 30 pt under the panel's top lands on neither.
+      let lands = tray_glass_drop_node(wid, p.panel_x + 60.0, p.panel_y + 30.0)
+      debug_assert(lands != Some(f.id) && lands != Some(rims.0[0]), "G-k \{mode}: what is let go on the soft edge lands on what is under it, not on the frost nor on the rim")
+      debug_assert(tray_glass_fades_foot(wid, TRAY_CHAT_EDGE_RAMP), "G-k \{mode}: it goes out over \{TRAY_CHAT_EDGE_RAMP} at its foot")
+      let ls = tray_glass_liquids_shown(wid)
+      debug_assert(ls.length() == 3 && tray_glass_apart(ls) && f.liquids_before == 1, "G-k \{mode}: three Liquid Glasses apart, the composer's drawn before the frost, the call button's and the name's after it, got \{tray_glass_liquids_said(ls)} and \{tray_glass_frosts_said(fs)}")
+      // The wheel over it scrolls the chat under it.
+      let before = tray_glass_words_top(wid, "Glass long line 17")
+      ui::as_window(wid, fn() { t.wheel(p.panel_x + 60.0, p.panel_y + 30.0, -120.0) })
+      t.run_for(500.0)
+      let after = tray_glass_words_top(wid, "Glass long line 17")
+      debug_assert(before > p.panel_y && after > before + 20.0, "G-k \{mode}: the wheel 30 pt under the panel's top scrolls the chat (a line down by 20 pt or more), from \{before} to \{after}")
+      // A call folds the panel: none of it in the call, nor after it until the panel is unfolded again.
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+        comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallCalling, "ws-personal", "sess-1", "", "", false, 0L, [], []),
+      )))
+      t.run_for(1500.0)
+      let calling = tray_glass_frosts_shown(wid)
+      debug_assert(calling.length() == 0, "G-k \{mode}: in a call, no frost, got \{tray_glass_frosts_said(calling)}")
+      // Shut in the call and open again from half shut: the capsule fades with the panel (a part of `shell`, which
+      // is never faded itself).
+      set_open(false)
+      let mut cap_fading = 0
+      let mut cap_walk = ""
+      for _i in 0..<6 {
+        t.frame(ms=16.0)
+        let ca = tray_call_capsule_alpha(wid)
+        if ca > 0.02 && ca < 0.98 { cap_fading += 1 }
+        cap_walk = cap_walk + " \{ca}"
+      }
+      debug_assert(cap_fading >= 3, "G-k \{mode}: shutting in a call, the capsule fades with the panel (part way on 3 frames or more), got \{cap_fading}:\{cap_walk}")
+      set_open(true)
+      t.run_for(900.0)
+      debug_assert(tray_call_capsule_alpha(wid) >= 0.999, "G-k \{mode}: open again in the call, the capsule whole, got \{tray_call_capsule_alpha(wid)}")
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+        comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+      )))
+      t.run_for(900.0)
+      let ended = tray_glass_frosts_shown(wid)
+      debug_assert(ended.length() == 0, "G-k \{mode}: after the call the panel is folded, no frost, got \{tray_glass_frosts_said(ended)}")
+      ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+      t.run_for(900.0)
+      let again = tray_glass_frosts_shown(wid)
+      debug_assert(again.length() == 1 && again[0].strength == 1.0, "G-k \{mode}: unfolded again, the frost again, got \{tray_glass_frosts_said(again)}")
+      // Shutting unfolded, and open again from half shut: the frost is drawn whole on every frame while the chat
+      // under it, the panel's rim and the call button fade with the panel (Invar fades a glass with what holds it:
+      // thinned out with them it would let the chat under the header show sharp again).
+      let call = tray_glass_button_rect(t, wid, msg("voice_call_start"))
+      set_open(false)
+      let mut fading = 0
+      let mut walk = ""
+      for i in 0..<16 {
+        if i == 8 { set_open(true) }
+        t.frame(ms=16.0)
+        let ws = tray_glass_frosts_shown(wid)
+        let fd = tray_glass_fade(wid, (call.2, call.3))
+        walk = walk + " \{fd.chat}/\{fd.rim}/\{fd.call}"
+        debug_assert(ws.length() == 1 && ws[0].alpha == 1.0 && ws[0].strength == 1.0, "G-k \{mode}: shutting unfolded and opening again from half shut, the frost is drawn whole on every frame, got \{tray_glass_frosts_said(ws)} on frame \{i} (the chat/the rim/the call button):\{walk}")
+        if fd.chat > 0.02 && fd.chat < 0.98 {
+          fading += 1
+          debug_assert(tray_chat_approx(fd.rim, fd.chat, 0.001) && tray_chat_approx(fd.call, fd.chat, 0.001), "G-k \{mode}: the rim and the call button fade with the chat, got on frame \{i} (the chat/the rim/the call button):\{walk}")
+        }
+      }
+      debug_assert(fading >= 6, "G-k \{mode}: the chat under the frost faded part way on 6 frames or more (else this walk proves nothing), got \{fading} (the chat/the rim/the call button):\{walk}")
+      t.run_for(600.0)
+      let reopened = tray_glass_frosts_shown(wid)
+      debug_assert(reopened.length() == 1 && reopened[0].strength == 1.0 && reopened[0].alpha == 1.0, "G-k \{mode}: open again, unfolded as it was, the frost whole, got \{tray_glass_frosts_said(reopened)}")
+      // Folded again: none of it.
+      ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_restore")) })
+      t.run_for(900.0)
+      let refolded = tray_glass_frosts_shown(wid)
+      debug_assert(refolded.length() == 0, "G-k \{mode}: folded again, no frost, got \{tray_glass_frosts_said(refolded)}")
+    }, dark~)
+  }
+  // Where the host gives no backdrop: none of it, unfolded too.
+  tray_glass_run(false, tray_glass_long_msgs(), fn(t, wid, _m, _set_open) {
+    ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+    t.run_for(900.0)
+    let off = tray_glass_frosts_shown(wid)
+    debug_assert(off.length() == 0, "G-k: off the backdrop, unfolded, no frost, got \{tray_glass_frosts_said(off)}")
+    let off_rims = tray_glass_rims_shown(wid)
+    debug_assert(off_rims.0.length() == 1, "G-k: off the backdrop, the solid plate's one border, got \{off_rims.0.length()}")
+  })
+}

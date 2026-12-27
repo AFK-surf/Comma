@@ -1,0 +1,597 @@
+// The window chrome's pages with sidebars: one width and one canvas for all of them, their rows and headers on the same
+// lines, all their cards under the window bar, whose buttons never move, the fold from it, and the chrome's own light and dark.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (each page with a sidebar, its route and its sidebar's name)
+fn rsp_pages() -> Array[(comma_app_state::Route, String)] {
+  [
+    (comma_app_state::Route::Home, msg("home_greet_panel")),
+    (comma_app_state::Route::Place(comma_app_state::Nav::Inbox), msg("nav_inbox")),
+    (comma_app_state::Route::Place(comma_app_state::Nav::People), msg("nav_people")),
+    (comma_app_state::Route::Place(comma_app_state::Nav::Drive), msg("nav_drive")),
+  ]
+}
+
+fn rsp_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 0.01
+}
+
+fn rsp_person(id : String, name : String) -> comma_app_state::PersonRow {
+  comma_app_state::PersonRow::{ id, name, email: "lin@example.com", sends: None, receives: "", blocked: false, avatar: "" }
+}
+
+fn rsp_model(w~ : Double = 1440.0, tasks~ : Array[comma_app_state::TaskItem] = comma_app_state::fixture_tasks()) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(tasks~, w~, h=900.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, home_spaces_enabled: true, people: Some([rsp_person("u-kai", "Kai"), rsp_person("u-lin", "Lin")]) })))
+  m
+}
+
+fn rsp_go(t : ui::Tester, m : comma_app_state::AppModel, r : comma_app_state::Route) -> Unit {
+  m.act(comma_app_state::AppAction::Navigate(r))
+  t.run_shown(500.0)
+}
+
+// (the app in a Mac's window: the system's buttons over its top left)
+fn rsp_mac(m : comma_app_state::AppModel, w~ : Double = 1440.0) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m, traffic_lights=true) }, w~, h=900.0, scale=2.0, theme=comma_ui::ui_theme, platform=0, window_inset=true)
+  t.run_shown(500.0)
+  t
+}
+
+// (what leads the window, the sidebar's button first where the page has one, by `folded`; none of any but once)
+fn rsp_lead(t : ui::Tester, panel : String, folded~ : Bool = false) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  if rsp_bar_fold(t, panel, folded~) is Some(b) { out.push(b) }
+  for k in ["shell_back", "shell_forward"] {
+    // (the bar's: a right sidebar's browser has its own two)
+    let mut found = 0
+    for b in t.all(view::Role::Button, label=msg(k)) {
+      if b.rect.1 + b.rect.3 <= comma_app_state::window_bar_height { found += 1; out.push(b.rect) }
+    }
+    debug_assert(found == 1, "one \{k}: \{found}")
+  }
+  out
+}
+
+// (the window bar's button that folds the sidebar: not the seam, which is tall)
+fn rsp_bar_fold(t : ui::Tester, panel : String, folded~ : Bool = false) -> Option[(Double, Double, Double, Double)] {
+  let label = msg(if folded { "home_expand_panel" } else { "home_collapse_panel" }, args=[("panel", panel)])
+  for b in t.all(view::Role::Button, label~) {
+    if b.rect.1 + b.rect.3 <= comma_app_state::window_bar_height {
+      return Some(b.rect)
+    }
+  }
+  None
+}
+
+// (the glyph drawn in the middle of the button: its left and right)
+fn rsp_glyph(t : ui::Tester, r : (Double, Double, Double, Double)) -> (Double, Double) {
+  let mut out = (0.0, 0.0)
+  for d in t.drawn() {
+    if d.w == d.h && d.w >= 14.0 && d.w <= 16.0 && d.x >= r.0 && d.x + d.w <= r.0 + r.2 && d.y >= r.1 && d.y + d.h <= r.1 + r.3 {
+      out = (d.x, d.x + d.w)
+    }
+  }
+  out
+}
+
+test "route split: Home, Inbox, People and Drive share one sidebar width, their canvas on one place" {
+  let m = rsp_model()
+  let t = page(m)
+  t.run_shown(500.0)
+  let want = comma_app_state::left_rail_width + comma_tokens::shell_sidebar_width
+  for p in rsp_pages() {
+    rsp_go(t, m, p.0)
+    let card = split_cards(t)[0]
+    debug_assert(rsp_near(card.0, want) && rsp_near(card.0 + card.2, 1440.0 - comma_tokens::space_xs), "\{p.1}: \{r4(card)}")
+  }
+  // (a width given on one page is every page's)
+  let r = seam_rect(t, msg("nav_drive"))
+  let y = r.1 + r.3 / 2.0
+  t.drag(r.0 + r.2 / 2.0, y, r.0 + r.2 / 2.0 + 60.0, y)
+  t.run_shown(500.0)
+  debug_assert(m.page_sidebar_width() == comma_tokens::shell_sidebar_width + 60.0, "kept: \{m.page_sidebar_width()}")
+  for p in rsp_pages() {
+    rsp_go(t, m, p.0)
+    debug_assert(rsp_near(split_cards(t)[0].0, want + 60.0), "\{p.1} after the drag: \{r4(split_cards(t)[0])}")
+  }
+  t.dispose()
+}
+
+test "route split: the page's title, its rows and its buttons stand on the same lines on every page" {
+  let m = rsp_model()
+  let t = page(m)
+  t.run_shown(500.0)
+  let edge = comma_app_state::left_rail_width + comma_tokens::shell_sidebar_width
+  let (lead, trail) = (comma_app_state::left_rail_width + comma_tokens::shell_sidebar_inset_start, edge - comma_tokens::shell_sidebar_inset_end)
+  let title_x = fn(w : String) -> Double {
+    for d in t.drawn() {
+      if d.words == w && d.x > comma_app_state::left_rail_width && d.x < edge { return d.x }
+    }
+    -1.0
+  }
+  rsp_go(t, m, comma_app_state::Route::Place(comma_app_state::Nav::People))
+  let (kai, lin) = (t.get(view::Role::Button, label="Kai").rect, t.get(view::Role::Button, label="Lin").rect)
+  debug_assert(rsp_near(kai.0, lead) && rsp_near(kai.0 + kai.2, trail), "a row between the sidebar's insets: \{r4(kai)}")
+  debug_assert(rsp_near(kai.3, comma_ui::tw(9.0)) && rsp_near((lin.1 - kai.1).abs() - kai.3, comma_tokens::space_xxs), "rows 36 tall, xxs apart: \{r4(kai)} \{r4(lin)}")
+  debug_assert(rsp_near(title_x(msg("people_title")), lead + comma_tokens::space_lg), "People's title over the faces: \{title_x(msg("people_title"))}")
+  let plus = rsp_glyph(t, t.get(view::Role::Button, label=msg("people_add")).rect)
+  debug_assert(rsp_near(plus.1, trail - comma_tokens::space_lg), "+ ends as far in as a row's words may: \{plus.1}")
+  let at = t.get(view::Role::Button, label=msg("shell_forward")).rect
+  rsp_go(t, m, comma_app_state::Route::Place(comma_app_state::Nav::Inbox))
+  debug_assert(rsp_near(title_x(msg("nav_inbox")), lead + comma_tokens::space_lg), "the Inbox's title: \{title_x(msg("nav_inbox"))}")
+  let more = rsp_glyph(t, t.get(view::Role::Button, label=msg("inbox_filters_actions")).rect)
+  debug_assert(rsp_near(more.1, plus.1), "its last button where People's is: \{more.1} \{plus.1}")
+  debug_assert(r4(t.get(view::Role::Button, label=msg("shell_forward")).rect) == r4(at), "Forward stands still from page to page")
+  rsp_go(t, m, comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  debug_assert(rsp_near(title_x(msg("nav_drive")), lead + comma_tokens::space_lg), "Drive's title: \{title_x(msg("nav_drive"))}")
+  let space = t.all(view::Role::Button, label=m.drive_spaces.get()[0].name, within=t.get(view::Role::Group, label=msg("drive_spaces")))[0].rect
+  debug_assert(rsp_near(space.0, lead) && rsp_near(space.0 + space.2, trail), "a space between the insets: \{r4(space)}")
+  t.dispose()
+}
+
+test "route split: the window bar's button folds the page's sidebar alone, the icon rail staying; none on a page with no sidebar" {
+  let m = rsp_model()
+  let t = rsp_mac(m)
+  for p in rsp_pages() {
+    rsp_go(t, m, p.0)
+    guard rsp_bar_fold(t, p.1) is Some(b) else { debug_assert(false, "\{p.1}: no button"); return }
+    let rail = t.get(view::Role::Navigation, label=msg("nav_primary")).rect
+    t.tap(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+    t.run_shown(900.0)
+    debug_assert(rsp_near(split_cards(t)[0].0, comma_app_state::left_rail_width), "\{p.1} folded: the canvas beside the rail: \{r4(split_cards(t)[0])}")
+    debug_assert(r4(t.get(view::Role::Navigation, label=msg("nav_primary")).rect) == r4(rail), "\{p.1}: the icon rail stays")
+    guard rsp_bar_fold(t, p.1, folded=true) is Some(c) else { debug_assert(false, "\{p.1}: no way back"); return }
+    debug_assert(r4(c) == r4(b), "\{p.1}: the way back where the way out was: \{r4(c)}, was \{r4(b)}")
+    t.tap(c.0 + c.2 / 2.0, c.1 + c.3 / 2.0)
+    t.run_shown(900.0)
+    debug_assert(rsp_near(split_cards(t)[0].0, comma_app_state::left_rail_width + comma_tokens::shell_sidebar_width), "\{p.1} back")
+  }
+  rsp_go(t, m, comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  for p in rsp_pages() {
+    debug_assert(rsp_bar_fold(t, p.1) is None && rsp_bar_fold(t, p.1, folded=true) is None, "nothing to fold beside Plugins")
+  }
+  t.dispose()
+}
+
+// (the middle of the bar between its insets, `leading` that of a window with the system's buttons or without)
+fn rsp_bar_middle(leading : Double) -> Double {
+  (1440.0 + leading - comma_tokens::space_lg) / 2.0
+}
+
+test "route split: the search hint stands in the middle of the window bar whatever is open under it, and opens the palette" {
+  let m = rsp_model()
+  let t = rsp_mac(m)
+  let hint = fn() { t.get(view::Role::Button, label=signals::untracked(fn() { search_hint(m) })).rect }
+  let at = hint()
+  let middle = rsp_bar_middle(comma_tokens::space_sm)
+  debug_assert(rsp_near(at.0 + at.2 / 2.0, middle) && at.1 + at.3 <= comma_app_state::window_bar_height, "in the middle of the bar: \{r4(at)}")
+  seam_press(t, msg("home_greet_panel"))
+  t.run_shown(900.0)
+  debug_assert(r4(hint()) == r4(at), "the page's sidebar folded: \{r4(hint())}")
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(500.0)
+  debug_assert(r4(hint()) == r4(at), "the right sidebar open: \{r4(hint())}")
+  let rail = t.get(view::Role::Navigation, label=msg("nav_primary"))
+  debug_assert(t.query(view::Role::Button, label=msg("nav_search"), within=rail) is None, "none on the icon rail")
+  // (its words follow the keys the reader gives it)
+  let was = signals::untracked(fn() { search_hint(m) })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([(comma_app_state::shortcuts_pref, "go-search=chord:cmd+shift:KeyP")])))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Button, label=was) is None && rsp_near(hint().0 + hint().2 / 2.0, middle), "renamed in place: \{r4(hint())}")
+  t.tap(at.0 + at.2 / 2.0, at.1 + at.3 / 2.0)
+  t.run_shown(300.0)
+  debug_assert(m.palette.get() is Some(_), "open")
+  t.dispose()
+}
+
+test "route split: the app's dark is the canvas's alone, the Space's the chrome's alone" {
+  let m = rsp_model()
+  let t = page(m)
+  t.run_shown(400.0)
+  let ground = fn() { comma_ui::in_chrome(fn() { comma_ui::window_ground() }) }
+  let canvas = fn() { comma_ui::in_app_theme(fn() { comma_ui::colors().main_panel_bg }) }
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeLight)
+  t.run_shown(100.0)
+  let (g0, c0) = (ground(), canvas())
+  comma_ui::set_dark(Some(true))
+  t.run_shown(100.0)
+  let (g1, c1) = (ground(), canvas())
+  debug_assert(g1 == g0 && c1 != c0, "dark in the app: the chrome as it was, the canvas turned")
+  // (as drawn too: the canvas's ground is on its card, the chrome's words over the light ground stay dark)
+  let mut on_card = false
+  let card = split_cards(t)
+  for d in t.drawn() {
+    if d.ground == c1 && d.w > 800.0 { on_card = true }
+  }
+  debug_assert(on_card && card.length() == 1, "drawn on the card")
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeDark)
+  comma_ui::set_dark(Some(false))
+  t.run_shown(100.0)
+  debug_assert(ground() != g0 && canvas() == c0, "dark in the Space: the chrome alone")
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+  t.dispose()
+}
+
+test "route split: a sidebar that asks for more grows to it and comes back to the reader's width" {
+  let m = rsp_model()
+  let t = page(m)
+  t.run_shown(500.0)
+  let at = fn() { split_cards(t)[0].0 - comma_app_state::left_rail_width }
+  let rest = comma_tokens::shell_sidebar_width
+  comma_ui::cause(fn() { m.side_min.set(420.0) })
+  t.run_shown(50.0)
+  debug_assert(at() > rest && at() < 420.0, "on its way: \{at()}")
+  t.run_shown(900.0)
+  debug_assert(rsp_near(at(), 420.0) && m.page_sidebar_width() == rest, "there, the kept width as it was: \{at()}")
+  comma_ui::cause(fn() { m.side_min.set(0.0) })
+  t.run_shown(900.0)
+  debug_assert(rsp_near(at(), rest), "back: \{at()}")
+  t.dispose()
+}
+
+test "route split: in a window too narrow for two, one side shows at a time and the button turns between them" {
+  let m = rsp_model(w=800.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  let t = page(m, w=800.0)
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Button, label="Kai") is Some(_) && split_cards(t).length() == 0, "the list first")
+  t.click(view::Role::Button, label="Kai")
+  t.run_shown(500.0)
+  debug_assert(split_cards(t).length() == 1 && rsp_near(split_cards(t)[0].0, comma_app_state::left_rail_width), "the person opened over all of it")
+  guard rsp_bar_fold(t, msg("nav_people"), folded=true) is Some(b) else { debug_assert(false, "no way back to the list"); return }
+  t.tap(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+  t.run_shown(500.0)
+  debug_assert(split_cards(t).length() == 0, "the list again")
+  t.dispose()
+}
+
+test "route split: Drive in a window too narrow for two shows the files of the space picked, and those of the next one picked" {
+  let m = rsp_model(w=800.0)
+  let t = page(m, w=800.0)
+  rsp_go(t, m, comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let files = fn(when : String) {
+    debug_assert(split_cards(t).length() == 1 && rsp_near(split_cards(t)[0].0, comma_app_state::left_rail_width), when)
+  }
+  let folders = fn() {
+    guard rsp_bar_fold(t, msg("drive_region"), folded=true) is Some(b) else { debug_assert(false, "no way to the folders"); return }
+    t.tap(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+    t.run_shown(500.0)
+    debug_assert(split_cards(t).length() == 0, "the folders in their place")
+  }
+  let first = m.drive.untracked().space
+  debug_assert(first != "", "a space is picked")
+  files("the files first")
+  let spaces = m.drive_spaces.untracked()
+  debug_assert(spaces.length() > 1, "another one to pick")
+  for id in [first, if spaces[0].id == first { spaces[1].id } else { spaces[0].id }] {
+    folders()
+    // (the row on the sidebar: the workspace's own button on the icon rail has its name)
+    let rows = t.all(view::Role::Button, label=signals::untracked(fn() { space_label(m, id) }))
+    let row = rows[rows.length() - 1].rect
+    t.tap(row.0 + row.2 / 2.0, row.1 + row.3 / 2.0)
+    t.run_shown(500.0)
+    debug_assert(m.drive.untracked().space == id, "picked: \{id}")
+    files("its files over all of it: \{id}")
+  }
+  t.dispose()
+}
+
+test "route split: a warm page switch lays little out, and nothing goes on once it is there" {
+  let tasks : Array[comma_app_state::TaskItem] = []
+  for k in comma_app_state::fixture_tasks() {
+    tasks.push(comma_app_state::TaskItem::{ ..k, state: comma_app_state::TaskState::Done })
+  }
+  let m = rsp_model(tasks~)
+  let t = page(m)
+  t.run_shown(500.0)
+  for p in rsp_pages() { rsp_go(t, m, p.0) }
+  for p in rsp_pages() {
+    m.act(comma_app_state::AppAction::Navigate(p.0))
+    t.frame(ms=8.333)
+    let laid = t.frame_perf().tree_laid
+    debug_assert(laid < 100, "\{p.1}: \{laid} laid on its first frame")
+    t.run_shown(500.0)
+    debug_assert(!t.wanted_after().is_finite(), "\{p.1} at rest: \{t.wanted_why()}")
+  }
+  // (a fold draws the sidebar as it was laid out: what is laid out again is what the canvas's width moves)
+  let r = seam_rect(t, msg("nav_drive"))
+  t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  for _i in 0..<12 {
+    t.frame(ms=8.333)
+    debug_assert(t.frame_perf().tree_laid < 100, "a frame of the fold: \{t.frame_perf().tree_laid} laid")
+  }
+  t.dispose()
+}
+
+// (the line along the icon rail's edge as drawn on the chrome's ink: its top and foot)
+fn rsp_line(t : ui::Tester) -> Option[(Double, Double)] {
+  let ink = comma_ui::in_chrome(fn() { comma_ui::colors().border_primary })
+  for d in t.drawn() {
+    if d.x == comma_app_state::left_rail_width && d.w == comma_tokens::border_width_0_5 && d.ground == ink && d.alpha > 0.5 {
+      return Some((d.y, d.y + d.h))
+    }
+  }
+  None
+}
+
+test "route split: a line parts the icon rail from the page's sidebar, gone with it" {
+  let m = rsp_model()
+  let t = page(m)
+  t.run_shown(500.0)
+  for p in rsp_pages() {
+    rsp_go(t, m, p.0)
+    guard rsp_line(t) is Some((top, foot)) else { debug_assert(false, "\{p.1}: no line"); return }
+    debug_assert(rsp_near(top, comma_app_state::window_bar_height) && foot >= 900.0 - comma_tokens::space_xs, "\{p.1}: from under the window bar to the foot: \{top} \{foot}")
+    seam_press(t, p.1)
+    t.run_shown(900.0)
+    debug_assert(rsp_line(t) is None, "\{p.1}: none beside a folded sidebar")
+    seam_press(t, p.1, folded=true)
+    t.run_shown(900.0)
+  }
+  rsp_go(t, m, comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  debug_assert(rsp_line(t) is None, "none on a page with no sidebar")
+  t.dispose()
+}
+
+test "route split: Drive's sync state stands by its sidebar's title, the filter on the canvas with Transfer and Add files" {
+  let (m, _fx, t) = sm_drive()
+  enable_home_spaces(m)
+  t.run_for(400.0)
+  let edge = split_cards(t)[0].0
+  let sync = t.get(view::Role::Button, label=msg("drive_sync_on")).rect
+  let (filter, transfer, add) = (t.get(view::Role::Button, label=msg("drive_filters")).rect, t.get(view::Role::Button, label=msg("drive_toolbar_transfer")).rect, t.get(view::Role::Button, label=msg("drive_toolbar_add_files")).rect)
+  debug_assert(sync.0 + sync.2 <= edge, "the sync state in the sidebar: \{r4(sync)}")
+  debug_assert(filter.0 > edge && filter.0 + filter.2 <= transfer.0 && transfer.0 + transfer.2 <= add.0, "in order on the canvas: \{r4(filter)} \{r4(transfer)} \{r4(add)}")
+  // (`size-7`, as theirs with a border of 1; on a 2x screen theirs is half that)
+  for r in [transfer, add] {
+    debug_assert(rsp_near(filter.1 + filter.3 / 2.0, r.1 + r.3 / 2.0) && (filter.3 - r.3).abs() <= 1.01, "as high, on one line: \{r4(filter)} \{r4(r)}")
+  }
+  debug_assert(rsp_near(filter.2, filter.3) && rsp_near(filter.2, comma_ui::tw(7.0)), "a square: \{r4(filter)}")
+  let glyph = rsp_glyph(t, filter)
+  debug_assert(rsp_near(glyph.1 - glyph.0, comma_tokens::space_xl), "its glyph as theirs: \{glyph.1 - glyph.0}")
+  // (what it opens ends where it does)
+  t.click(view::Role::Button, label=msg("drive_filters"))
+  t.run_for(400.0)
+  let menu = t.get(view::Role::Menu, label=msg("drive_filters")).rect
+  debug_assert(rsp_near(menu.0 + menu.2, filter.0 + filter.2) && rsp_near(menu.1, filter.1 + filter.3 + comma_tokens::space_xs), "under it, ending with it: \{r4(menu)} \{r4(filter)}")
+  t.dispose()
+}
+
+// (the app in a window whose buttons are its own to draw: Windows)
+fn rsp_windows(m : comma_app_state::AppModel) -> ui::Tester {
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=3, window_inset=true)
+  t.run_shown(500.0)
+  t
+}
+
+// (the pages with no sidebar)
+fn rsp_plain() -> Array[comma_app_state::Route] {
+  [
+    comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None),
+    comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")),
+    comma_app_state::Route::Place(comma_app_state::Nav::Plugins),
+    comma_app_state::Route::Place(comma_app_state::Nav::Apps),
+  ]
+}
+
+test "route split: every card starts under the window bar and the bar's buttons stay where they are, the page's sidebar open, folded or none, the right one open or not" { for win in [false, true] {
+  let m = rsp_model()
+  let t = if win { rsp_windows(m) } else { rsp_mac(m) }
+  let bar = comma_app_state::window_bar_height
+  let line = comma_tokens::space_sm + comma_ui::tw(8.0) / 2.0
+  // (from the window's left: past the system's buttons, or over the icon rail's middle where there are none)
+  let start = if win { 10.0 } else { comma_tokens::space_sm + comma_ui::tw(16.0) + comma_tokens::space_md }
+  let button = comma_ui::tw(6.0)
+  let ends = if win { ["settings_toggle_right_sidebar", "shell_window_minimize", "shell_window_maximize", "shell_window_close"] } else { ["settings_toggle_right_sidebar"] }
+  let trailing = fn() -> Array[(Double, Double, Double, Double)] {
+    let out : Array[(Double, Double, Double, Double)] = []
+    for k in ends { out.push(t.get(view::Role::Button, label=msg(k)).rect) }
+    out
+  }
+  let corner = trailing()
+  let last = corner[corner.length() - 1]
+  debug_assert(rsp_near(last.0 + last.2, 1440.0 - comma_tokens::space_lg), "`lg` in from the window's edge: \{rs4(corner)}")
+  let holds = fn(when : String, panel : String, folded : Bool) {
+    for c in split_cards(t) { debug_assert(rsp_near(c.1, bar) && rsp_near(c.1 + c.3, 900.0 - comma_tokens::space_xs), "\{when}: a card from the bar to the window's gutter: \{r4(c)}") }
+    let own = rsp_lead(t, panel, folded~)
+    let want : Array[(Double, Double, Double, Double)] = []
+    let mut x = start
+    if own.length() == 3 { want.push((x, line - button / 2.0, button, button)); x += button + comma_tokens::space_md }
+    want.push((x, line - button / 2.0, button, button))
+    want.push((x + button + comma_tokens::space_xs, line - button / 2.0, button, button))
+    debug_assert(rs4(own) == rs4(want), "\{when}: \{rs4(own)}, not \{rs4(want)}")
+    debug_assert(rs4(trailing()) == rs4(corner), "\{when}: the trailing end: \{rs4(trailing())}")
+  }
+  let side = corner[0]
+  let toggle = fn() { t.tap(side.0 + side.2 / 2.0, side.1 + side.3 / 2.0) }
+  for p in rsp_pages() {
+    rsp_go(t, m, p.0)
+    debug_assert(rsp_lead(t, p.1).length() == 3, "\{p.1}: the sidebar's button is there")
+    holds("\{p.1} open", p.1, false)
+    seam_press(t, p.1)
+    for _i in 0..<12 {
+      t.frame(ms=16.0)
+      holds("\{p.1} on its way out", p.1, true)
+    }
+    t.run_shown(900.0)
+    holds("\{p.1} folded", p.1, true)
+    toggle()
+    t.run_shown(500.0)
+    debug_assert(m.right_sidebar_open.get() && split_cards(t).length() == 2, "the right sidebar's card")
+    holds("\{p.1} folded, the right one open", p.1, true)
+    toggle()
+    t.run_shown(500.0)
+    seam_press(t, p.1, folded=true)
+    t.run_shown(900.0)
+    holds("\{p.1} back", p.1, false)
+  }
+  for r in rsp_plain() {
+    rsp_go(t, m, r)
+    debug_assert(rsp_lead(t, "").length() == 2, "no sidebar, no button of it")
+    holds("a page with no sidebar", "", false)
+  }
+  t.dispose()
+} }
+
+test "route split: the page's sidebar folds and comes back by its keys, as the menu knows it; on a page without one they do nothing" {
+  for win in [false, true] {
+    let m = rsp_model()
+    let keyed = comma_app_state::AppModel::new(tasks=[], w=1440.0, h=900.0, platform=comma_app_state::Platform::Windows)
+    enable_home_spaces(keyed)
+    let m = if win { keyed } else { m }
+    let t = if win { rsp_windows(m) } else { page(m) }
+    t.run_shown(500.0)
+    let press = fn() -> Unit {
+      m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyB", mods=if win { "ctrl" } else { "cmd" }), 0.0, false))
+      t.run_shown(900.0)
+    }
+    let known = fn() { signals::untracked(fn() { m.page_side.get() }) }
+    let runs = fn() { signals::untracked(fn() { m.menu_shortcuts() }).contains(comma_app_state::Shortcut::TogglePageSidebar) }
+    for p in [(comma_app_state::Route::Home, msg("home_greet_panel")), (comma_app_state::Route::Place(comma_app_state::Nav::Inbox), msg("nav_inbox")), (comma_app_state::Route::Place(comma_app_state::Nav::Drive), msg("nav_drive"))] {
+      rsp_go(t, m, p.0)
+      let open = split_cards(t)[0]
+      debug_assert(runs() && known() == Some(comma_app_state::PageSideNow::{ shown: true, crowded: false }), "\{p.1}: known standing")
+      press()
+      let folded = split_cards(t)[0]
+      debug_assert(folded.0 < open.0 - 100.0 && known() == Some(comma_app_state::PageSideNow::{ shown: false, crowded: false }), "\{p.1} folded: \{r4(folded)}, was \{r4(open)}")
+      debug_assert(!m.right_sidebar_open.get(), "the right sidebar is another key's")
+      press()
+      debug_assert(r4(split_cards(t)[0]) == r4(open), "\{p.1} back: \{r4(split_cards(t)[0])}")
+    }
+    rsp_go(t, m, comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+    let card = split_cards(t)[0]
+    debug_assert(!runs() && known() is None, "none here")
+    press()
+    debug_assert(r4(split_cards(t)[0]) == r4(card), "nothing to fold")
+    rsp_go(t, m, comma_app_state::Route::Place(comma_app_state::Nav::Inbox))
+    debug_assert(known() == Some(comma_app_state::PageSideNow::{ shown: true, crowded: false }), "nor was one kept folded by it")
+    t.dispose()
+  }
+}
+
+test "route split: a guest's prompt takes the search hint's place in the bar" {
+  let m = rsp_model()
+  let t = page(m)
+  t.run_shown(500.0)
+  rsp_go(t, m, comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(500.0)
+  m.more.guest_session.set(true)
+  t.run_shown(500.0)
+  let bar = comma_app_state::window_bar_height
+  for c in split_cards(t) { debug_assert(rsp_near(c.1, bar), "under the bar: \{r4(c)}") }
+  let ask = t.get(view::Role::Status, label=msg("guest_banner_message")).rect
+  debug_assert(rsp_near(ask.0 + ask.2 / 2.0, rsp_bar_middle(10.0)) && ask.1 + ask.3 <= bar, "in the middle of the bar: \{r4(ask)}")
+  debug_assert(t.query(view::Role::Button, label=signals::untracked(fn() { search_hint(m) })) is None, "nothing to search for a guest")
+  t.dispose()
+}
+
+// (the window's right sidebar button)
+fn rsp_side_button(t : ui::Tester) -> (Double, Double, Double, Double) {
+  t.get(view::Role::Button, label=msg("settings_toggle_right_sidebar")).rect
+}
+
+// (where `words` are drawn past `from`, and the canvas's trailing edge as drawn: the farthest of what is drawn as its card)
+fn rsp_word_x(t : ui::Tester, words : String, from : Double) -> Double {
+  for d in t.drawn() {
+    if d.words == words && d.x > from && d.alpha > 0.5 { return d.x }
+  }
+  -1.0
+}
+
+test "route split: as the right sidebar comes and goes the canvas's edge, its header's buttons and what is in its middle go with it, nothing laid out on the way" { for win in [false, true] {
+  let m = rsp_model()
+  let t = if win { rsp_windows(m) } else { page(m) }
+  t.run_shown(500.0)
+  let add = msg("drive_toolbar_add_files")
+  let toggle = fn() {
+    let at = rsp_side_button(t)
+    t.tap(at.0 + at.2 / 2.0, at.1 + at.3 / 2.0)
+  }
+  for at in [(comma_app_state::Route::Place(comma_app_state::Nav::Drive), add), (comma_app_state::Route::Place(comma_app_state::Nav::People), "Kai")] {
+    let (route, words) = at
+    rsp_go(t, m, route)
+    let canvas = split_cards(t)[0].0
+    if words == "Kai" {
+      t.click(view::Role::Button, label="Kai")
+      t.run_shown(500.0)
+    }
+    let closed = rsp_word_x(t, words, canvas)
+    for opens in [true, false] {
+      let from = rsp_word_x(t, words, canvas)
+      toggle()
+      let mut last = from
+      let mut most = 0.0
+      let mut laid = 0
+      for i in 0..<48 {
+        t.frame(ms=1000.0 / 240.0)
+        let x = rsp_word_x(t, words, canvas)
+        debug_assert(if opens { x <= last + 0.51 } else { x >= last - 0.51 }, "\{words}, frame \{i}: one way, \{last} to \{x}")
+        most = most.max((x - last).abs())
+        last = x
+        if i > 0 { laid += t.frame_perf().tree_laid }
+      }
+      t.run_shown(500.0)
+      let to = rsp_word_x(t, words, canvas)
+      debug_assert((to - from).abs() > 100.0 && most < (to - from).abs() * 0.25, "\{words}: from \{from} to \{to}, never more than \{most} in a frame")
+      debug_assert(laid == 0, "\{words}: \{laid} laid on the way")
+      debug_assert(!t.wanted_after().is_finite(), "at rest: \{t.wanted_why()}")
+    }
+    debug_assert(rsp_near(rsp_word_x(t, words, canvas), closed), "back where it was")
+  }
+  t.dispose()
+} }
+
+test "route split: with less motion the right sidebar and all that stands by it are there, or gone, in the next frame" {
+  let m = rsp_model(tasks=[])
+  let t = rsp_mac(m)
+  // (once the window is there: made, it takes the choice from the app's own setting)
+  ui::set_reduced_motion(Some(true))
+  let title = fn() -> Double {
+    for d in t.drawn() {
+      if d.words == msg("chat_empty_title") { return d.x }
+    }
+    -1.0
+  }
+  let rest = title()
+  debug_assert(rest > 0.0, "Home's words are there")
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(16.0)
+  let beside = title()
+  t.run_shown(500.0)
+  debug_assert(rsp_near(beside, title()) && beside < rest - 1.0, "beside it at once: \{beside}, then \{title()}")
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(16.0)
+  debug_assert(rsp_near(title(), rest), "back at once: \{title()}, not \{rest}")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "route split: something laid over the page ends the folded seam's wait for the mouse to rest" {
+  let m = rsp_model()
+  let t = rsp_mac(m)
+  rsp_go(t, m, comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  rsp_go(t, m, comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  seam_press(t, msg("nav_drive"))
+  t.run_shown(2000.0)
+  t.move_to(700.0, 500.0)
+  t.run_for(100.0)
+  debug_assert(t.wanted_after() < 1000.0, "waiting for it to rest: \{t.wanted_after()}")
+  m.more.reset.set(comma_app_state::AppReset::Confirming)
+  t.run_shown(500.0)
+  debug_assert(!t.wanted_after().is_finite(), "nothing waited for under it: \{t.wanted_why()}")
+  t.dispose()
+}

@@ -1029,12 +1029,16 @@ test "desktop flags: Debug shows the account switches to members and hides them 
   t.wheel(760.0, 480.0, 1200.0)
   t.run_for(600.0)
   let pro = msg("settings_debug_proactivity")
+  let hs = msg("settings_debug_home_spaces")
   debug_assert(t.get(view::Role::Switch, label=pro).disabled, "wait for list")
+  debug_assert(t.get(view::Role::Switch, label=hs).disabled, "home spaces waits for list")
   let feed = comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), desktop_flags_ready: true }
   m.act(.Settings(.Loaded(feed)))
   t.run_for(300.0)
   t.click(view::Role::Switch, label=pro)
   debug_assert(sent(fx, .SetDesktopFlag("proactivity_enabled", true)), "only ask for proactivity")
+  t.click(view::Role::Switch, label=hs)
+  debug_assert(sent(fx, .SetDesktopFlag("home_spaces_enabled", true)), "ask for home_spaces_enabled")
   m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["proactivity_enabled"] })))
   t.run_for(300.0)
   debug_assert(t.get(view::Role::Switch, label=pro).disabled, "busy")
@@ -1045,6 +1049,7 @@ test "desktop flags: Debug shows the account switches to members and hides them 
   m.act(.More(.Fed(.GuestState(true, true, false))))
   t.run_for(500.0)
   debug_assert(!shows(t, msg("settings_debug_proactivity")), "guest")
+  debug_assert(!shows(t, msg("settings_debug_home_spaces")), "guest hides home_spaces")
   t.dispose()
 }
 

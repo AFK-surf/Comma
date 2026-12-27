@@ -228,7 +228,7 @@ let ls_app_key_codes : Array[String] = [
 // (`commaClientAppShortcutIds`)
 let ls_app_shortcut_ids : Array[String] = [
   "go-settings", "go-comma-assistant", "go-search", "go-inbox", "go-drive", "go-tasks", "go-plugins", "new-task",
-  "history-back", "history-forward", "toggle-right-sidebar", "toggle-comma-chat",
+  "history-back", "history-forward", "toggle-page-sidebar", "toggle-right-sidebar", "toggle-comma-chat",
 ]
 
 // (`globalShortcutSchema.key`)

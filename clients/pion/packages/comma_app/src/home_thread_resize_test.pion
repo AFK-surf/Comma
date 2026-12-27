@@ -32,13 +32,17 @@ fn htr_pane() -> comma_app_state::ThreadPane {
   }
 }
 
-// (threads on, the thread open beside the chat in a `w` × `h` window)
-fn htr_open(w : Double, h : Double) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+// (threads on, the thread open beside the chat in a `w` × `h` window; `folded`: the sidebar folded away)
+fn htr_open(w : Double, h : Double, folded~ : Bool = false) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   ui::set_pointing(None)
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, chat=htr_chat())
+  enable_home_spaces(m)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  if folded {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::home_greet_collapsed_pref, "true"))))
+  }
   m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
   m.act(comma_app_state::AppAction::Resized(w, h, 0.0))
   let fx : Array[comma_app_state::Effect] = []
@@ -128,7 +132,7 @@ test "home thread resize: the docked seam drags the thread wider toward the chat
 test "home thread resize: at a bound the drag's start follows the pointer, so turning back answers at once" {
   let (m, t, fx) = htr_open(1440.0, 900.0)
   let (hx, hy) = htr_edge(t)
-  let most = comma_app_state::home_thread_dock_max_width(m.route_width(), Some(m.home_greet_width()))
+  let most = comma_app_state::home_thread_dock_max_width(m.route_width() - m.page_sidebar_width())
   // (far past the most: held there)
   t.hold_drag(hx, hy, hx - 700.0, hy)
   t.run_shown(16.0)
@@ -205,7 +209,7 @@ test "home thread resize: a double press, Enter and Space reset to 380; the arro
   t.key(ui::key_code_right)
   debug_assert(m.home_thread_width() == 320.0, "no narrower than 320")
   t.key(ui::key_code_end)
-  let most = comma_app_state::home_thread_dock_max_width(m.route_width(), Some(m.home_greet_width()))
+  let most = comma_app_state::home_thread_dock_max_width(m.route_width() - m.page_sidebar_width())
   debug_assert(m.home_thread_width() == most, "End: the most the route holds (\{most}): \{m.home_thread_width()}")
   t.key(ui::key_code_enter)
   debug_assert(m.home_thread_width() == 380.0, "Enter: 380 (\{m.home_thread_width()}, focus \{match t.focused() { Some(n) => n.label; None => "none" }})")
@@ -220,9 +224,21 @@ test "home thread resize: a double press, Enter and Space reset to 380; the arro
   t.dispose()
 }
 
+test "home thread resize: Tab skips the dock button once the drawer is drawn wholly over it" {
+  let (_m, t, _fx) = htr_open(740.0, 760.0)
+  let task = msg("tasks_open", args=[("title", "冒烟任务")])
+  debug_assert(htr_tab_stop(task), "part of it stands beside the drawer")
+  let (hx, hy) = htr_edge(t)
+  t.drag(hx, hy, 0.0, hy)
+  t.run_shown(300.0)
+  debug_assert(htr_region(t).0 <= t.get(view::Role::Button, label=task).rect.0, "the drawer over all of it")
+  debug_assert(!htr_tab_stop(task), "Tab skips it")
+  t.dispose()
+}
+
 test "home thread resize: the drawer resizes from its own leading edge, leaving 32 of the chat, and keeps the width the rail shares" {
-  let (m, t, fx) = htr_open(860.0, 760.0)
-  debug_assert(m.folds.get().tasks, "860: a drawer")
+  let (m, t, fx) = htr_open(860.0, 760.0, folded=true)
+  debug_assert(m.home_thread_over.get(), "860: a drawer")
   let task = msg("tasks_open", args=[("title", "冒烟任务")])
   debug_assert(htr_tab_stop(task), "Tab reaches the part of the dock button beside the drawer")
   let (x0, w0) = htr_region(t)
@@ -235,7 +251,6 @@ test "home thread resize: the drawer resizes from its own leading edge, leaving 
   t.release(hx - 100.0, hy)
   t.run_shown(300.0)
   debug_assert(htr_kept(fx) == ["480"] && htr_near(htr_region(t).1, 480.0), "kept once: \{htr_kept(fx).join(",")}")
-  debug_assert(!htr_tab_stop(task), "Tab skips the dock button wholly behind the wider drawer")
   // (dragged as far as it goes: the route less 32)
   let (hx2, hy2) = htr_edge(t)
   t.drag(hx2, hy2, 0.0, hy2)
@@ -246,9 +261,9 @@ test "home thread resize: the drawer resizes from its own leading edge, leaving 
   m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
   t.resize(1440.0, 900.0)
   t.run_shown(900.0)
-  let dock_most = comma_app_state::home_thread_dock_max_width(m.route_width(), Some(m.home_greet_width()))
+  let dock_most = comma_app_state::home_thread_dock_max_width(m.route_width())
   let docked = if most < dock_most { most } else { dock_most }
-  debug_assert(!m.folds.get().tasks && htr_near(htr_region(t).1, docked), "docked at the shared width, within the rail's room (\{docked}): \{htr_region(t).1}")
+  debug_assert(!m.home_thread_over.get() && htr_near(htr_region(t).1, docked), "docked at the shared width, within the rail's room (\{docked}): \{htr_region(t).1}")
   debug_assert(htr_tab_stop(task), "the dock button is reachable again beside the rail")
   t.dispose()
 }
@@ -264,8 +279,8 @@ test "home thread resize: a route narrowing under a held drag draws the thread w
   m.act(comma_app_state::AppAction::Resized(900.0, 900.0, 0.0))
   t.resize(900.0, 900.0)
   t.run_shown(16.0)
-  debug_assert(!m.folds.get().tasks, "900: still docked")
-  let room = comma_app_state::home_thread_dock_max_width(m.route_width(), None)
+  debug_assert(!m.home_thread_over.get(), "900: still docked")
+  let room = comma_app_state::home_thread_dock_max_width(m.route_width())
   let (x1, w1) = htr_region(t)
   debug_assert(htr_near(w1, room), "drawn within the room at once (\{room}): \{w1}")
   // (the chat's column laid out anew beside it once the window settles, the drag still held)
@@ -279,7 +294,7 @@ test "home thread resize: a route narrowing under a held drag draws the thread w
   debug_assert(htr_kept(fx).length() == 1, "kept once: \{htr_kept(fx).join(",")}")
   t.dispose()
   // (the drawer: held at its most, then the window narrowed: 32 of the chat still beside it)
-  let (m2, t2, _fx2) = htr_open(860.0, 760.0)
+  let (m2, t2, _fx2) = htr_open(860.0, 760.0, folded=true)
   let (dx, dy) = htr_edge(t2)
   t2.hold_drag(dx, dy, 0.0, dy)
   t2.run_shown(16.0)

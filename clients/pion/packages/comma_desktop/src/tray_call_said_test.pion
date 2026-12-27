@@ -1,0 +1,113 @@
+// What the shell says of the call to the menu bar chat panel's host (`TrayChatHost::said_by`), on a whole shell over
+// the headless core (no window, no device): the model as it is at the moment asked.
+// Old behavior: the host kept the words of the last frame's `call_sync`, so a panel that began to close in the frame
+// its call ended (a failed end hands it to the main window at once) readied a flight for a call already over.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_host"
+import "comma_protocol"
+import "hostapi"
+import "signals"
+import "ui"
+
+fn tcs_call(m : comma_app_state::AppModel, phase : comma_app_state::DesktopCallPhase, connected_at_ms : Int64) -> Unit {
+  let on = phase != comma_app_state::DesktopCallPhase::CallIdle
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, phase, if on { "ws_1" } else { "" }, if on { "sess-1" } else { "" }, "", "", false, connected_at_ms, [], []),
+  )))
+}
+
+test "tray call: what the shell gives the menu bar's host says the call as the model has it when asked, with no frame between" {
+  let saved_look = stc_save_look()
+  let channel = comma_protocol::CommaChannel::Staging
+  let host = comma_core::FakeHost::new(host_info(channel, 7L))
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: platform_now(),
+    traffic_lights: false,
+  })
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_u_1\",\"token\":\"tok_u_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Alpha\",\"status\":\"ready\"}]}")
+  let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Alpha\"}}")
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(b, windows=false)
+  let updates_log : Array[hostapi::TrayUpdate] = []
+  let wakes_log : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let tc_ports = tray_call_test_ports(updates_log, wakes_log, icon_calls, fn(_l : String) { Some(("PNG", 52.0, true)) })
+  let shell = install_shell(b, channel, "", updates, mini, tray_chat=tc_ports)
+  let tc = match shell.tray_chat {
+    Some(h) => h
+    None => {
+      debug_assert(false, "tray_chat host must be installed when ports are passed")
+      panic("tray_chat host missing")
+    }
+  }
+  let _ = sigs.apply(host.core)
+  b.sync()
+  let m = b.model
+  debug_assert(signals::untracked(fn() { m.floating_router_on() }) && signals::untracked(fn() { m.desktop.get().in_menu_bar }), "signed in (non-guest), the icon in the menu bar")
+  // (the menu bar chat panel is macOS's: elsewhere the host is told of no call)
+  let mac = desktop_os() == DesktopOs::MacOS
+  let said = fn() -> Option[String] { (tc.call_said)() }
+  debug_assert(said() is None, "no call: none said")
+  debug_assert(shell.tray_call_said(mac=true) is None, "no call: mac=true none said")
+  debug_assert(shell.tray_call_said(mac=false) is None, "no call: mac=false none said")
+
+  tcs_call(m, comma_app_state::DesktopCallPhase::CallCalling, 0L)
+  debug_assert(said() == (if mac { Some("") } else { None }), "ringing: said with no words yet (macOS)")
+  match shell.tray_call_said(mac=true) {
+    Some((l, _)) => debug_assert(l == "", "ringing mac=true: empty label, got '\{l}'")
+    None => debug_assert(false, "ringing mac=true: must be Some")
+  }
+  debug_assert(shell.tray_call_said(mac=false) is None, "ringing mac=false: must be None")
+
+  tcs_call(m, comma_app_state::DesktopCallPhase::CallConnected, 1000L)
+  match said() {
+    Some(l) => debug_assert(mac && l != "", "connected: its length said (macOS), got '\{l}'")
+    None => debug_assert(!mac, "connected: its length said on macOS")
+  }
+  match shell.tray_call_said(mac=true) {
+    Some((l, _)) => debug_assert(l != "", "connected mac=true: non-empty label")
+    None => debug_assert(false, "connected mac=true: must be Some")
+  }
+  debug_assert(shell.tray_call_said(mac=false) is None, "connected mac=false: must be None")
+
+  // The call ends: asked in the same breath (no frame, no `tray_call_sync` between), none is said.
+  tcs_call(m, comma_app_state::DesktopCallPhase::CallIdle, 0L)
+  debug_assert(said() is None, "the call over: none said at once")
+  debug_assert(shell.tray_call_said(mac=true) is None, "the call over mac=true: none said at once")
+
+  // Where the icon is not in the menu bar the panel is not what a click opens: a call is not said to its host.
+  tcs_call(m, comma_app_state::DesktopCallPhase::CallCalling, 0L)
+  let prefs = signals::untracked(fn() { m.desktop.get() })
+  let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..prefs, in_menu_bar: false }))
+  debug_assert(said() is None, "the icon out of the menu bar: none said")
+  debug_assert(shell.tray_call_said(mac=true) is None, "the icon out of the menu bar mac=true: none said")
+  let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..prefs, in_menu_bar: true }))
+  debug_assert(said() == (if mac { Some("") } else { None }), "the icon back: said again (macOS)")
+  debug_assert(shell.tray_call_said(mac=true) is Some(_), "the icon back mac=true: said again")
+
+  // Guest session is ineligible (`floating_router_on() == false`): no call said even on macOS.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, true, false))))
+  debug_assert(!signals::untracked(fn() { m.floating_router_on() }), "guest session makes floating_router_on false")
+  debug_assert(said() is None, "guest session: none said")
+  debug_assert(shell.tray_call_said(mac=true) is None, "guest session mac=true: none said")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, false, false))))
+  tcs_call(m, comma_app_state::DesktopCallPhase::CallIdle, 0L)
+  stc_restore_look(saved_look)
+}

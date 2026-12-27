@@ -15,6 +15,7 @@ import {
   type ReactNode,
 } from "react";
 import { useCommaClientSettings } from "../commaClientSettings";
+import { useHomeSpacesShown } from "../homeSpacesFlag";
 import {
   appShortcutIds,
   createDefaultAppShortcutBindings,
@@ -76,21 +77,20 @@ export function CommaAppShortcutsProvider({
 }) {
   const clientSettings = useCommaClientSettings();
   const desktop = getNativeBridge().platform === "electron";
+  const homeSpaces = useHomeSpacesShown();
   const openCommaShortcut = desktop
     ? clientSettings.settings.openCommaShortcut
     : undefined;
   const defaults = useMemo(
-    () => createDefaultAppShortcutBindings(platform, { browser: !desktop }),
-    [desktop, platform]
+    () => createDefaultAppShortcutBindings(platform, { browser: !desktop, homeSpaces }),
+    [desktop, homeSpaces, platform]
   );
-  const bindings = useMemo(
-    () =>
-      resolveAppShortcutBindings(
-        defaults,
-        clientSettings.settings.appShortcutOverrides
-      ),
-    [clientSettings.settings.appShortcutOverrides, defaults]
-  );
+  const { appShortcutOverrides } = clientSettings.settings;
+  const bindings = useMemo(() => {
+    if (homeSpaces) return resolveAppShortcutBindings(defaults, appShortcutOverrides);
+    const { "toggle-page-sidebar": _unavailable, ...overrides } = appShortcutOverrides;
+    return resolveAppShortcutBindings(defaults, overrides);
+  }, [appShortcutOverrides, defaults, homeSpaces]);
   const bindingsRef = useRef(bindings);
   bindingsRef.current = bindings;
   const effectiveBindings = useMemo(

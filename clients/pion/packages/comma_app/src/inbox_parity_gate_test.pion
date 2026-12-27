@@ -69,8 +69,9 @@ fn ib_close_menus(t : ui::Tester) -> Unit {
 }
 
 // InboxView.test.tsx "renders the Agent's latest words under a row's title" (InboxItem, #7028: every row two lines)
-test "Inbox P1-017: every row is two lines, 58 high: what its Agent last said, else where it stands, past its 32 avatar" {
+test "Inbox P1-017: every row is two lines, 54 high: what its Agent last said, else where it stands, past its 32 avatar" {
   let m = ib_model([ib_row("a", "Weekly report", comma_app_state::TaskState::NeedsReview, 60000L, report="已完成三项检查"), ib_row("b", "Nightly run", comma_app_state::TaskState::Done, 120000L)], [])
+  enable_home_spaces(m)
   let t = page(m)
   t.run_for(400.0)
   let (rx, _ry, _rw, rh) = ib_rect(t, view::Role::Button, "Weekly report")
@@ -83,8 +84,8 @@ test "Inbox P1-017: every row is two lines, 58 high: what its Agent last said, e
     None => ()
   }
   debug_assert(shows(t, ib_status(comma_app_state::TaskState::Done)), "a row with nothing said says where it stands: \{joined(drawn_words(t))}")
-  debug_assert(ib_near(rh, 58.0, 1.0), "two lines (`py-md`, two 20 lines `gap-xxs` apart): \{rh}")
-  debug_assert(ib_near(bh, 58.0, 1.0), "two lines without a report too: \{bh}")
+  debug_assert(ib_near(rh, 54.0, 1.0), "two lines (`py-sm`, two 20 lines `gap-xxs` apart): \{rh}")
+  debug_assert(ib_near(bh, 54.0, 1.0), "two lines without a report too: \{bh}")
   t.dispose()
 }
 
@@ -184,14 +185,15 @@ test "Inbox P1-107: the filter's Status and Platform (and Request) sections; sta
 test "Inbox P1-108: a filter that hides every row lights its button, says how many it hides and Clear brings them back" {
   let rows = [ib_row("d1", "Done one", comma_app_state::TaskState::Done, 60000L), ib_row("d2", "Done two", comma_app_state::TaskState::Done, 120000L)]
   let m = ib_model(rows, [])
+  enable_home_spaces(m)
   let t = page(m)
   t.run_for(300.0)
   let lit = fn() -> Bool {
     let (x, y, w, h) = ib_rect(t, view::Role::Button, msg("inbox_filters_actions"))
     let cx = x + w / 2.0
     let cy = y + h / 2.0
-    for r in t.drawn_rects() {
-      if r.0 <= cx && cx <= r.0 + r.2 && r.1 <= cy && cy <= r.1 + r.3 && r.2 <= 30.0 && r.4 == comma_ui::colors().bg_tertiary {
+    for d in t.drawn() {
+      if d.x <= cx && cx <= d.x + d.w && d.y <= cy && cy <= d.y + d.h && d.w <= 30.0 && d.ground == comma_ui::in_chrome(fn() { comma_ui::chrome_selected() }) {
         return true
       }
     }
@@ -202,7 +204,7 @@ test "Inbox P1-108: a filter that hides every row lights its button, says how ma
   t.click(view::Role::MenuItemCheckbox, label=ib_status(comma_app_state::TaskState::Done))
   ib_close_menus(t)
   debug_assert(m.inbox_shown().length() == 0, "none let through")
-  debug_assert(lit(), "the filter button on bg-tertiary")
+  debug_assert(lit(), "the filter button on the selected ink")
   debug_assert(shows(t, count_words("inbox_filter_notification_count", 2) + " " + msg("inbox_hidden_by_filters")), "2 hidden by filters: \{joined(drawn_words(t))}")
   // (InboxView.tsx:409-424: the footer under a filter, the empty state over the rail as React draws both)
   debug_assert(shows(t, msg("inbox_empty")), "as React: the empty state too")

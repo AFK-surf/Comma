@@ -180,17 +180,25 @@ defmodule SalixAgent.LLM do
 
   def generate_image(prompt, opts, identity) do
     {on_dispatch, identity} = pop_on_dispatch(identity)
+    cfg = Keyword.fetch!(opts, :config)
 
-    with {:ok, route, call} <- resolve_image_dispatch(prompt, Keyword.fetch!(opts, :config), opts) do
+    with {:ok, route, call} <- resolve_image_dispatch(prompt, cfg, opts) do
       wrapped_call = fn resolved ->
         notify_dispatch(on_dispatch)
         call.(resolved)
       end
 
+      image_options =
+        SalixMedia.ImageGen.effective_image_options(
+          cfg["provider"] || route["provider"],
+          cfg["model"] || route["model"],
+          opts
+        )
+
       route =
         route
         |> Map.put("billing_context", opt(identity, :billing_context) || %{})
-        |> Map.put("image_options", Map.new(Keyword.take(opts, [:size, :quality, :format])))
+        |> Map.put("image_options", image_options)
         |> maybe_put("settlement", Keyword.get(opts, :settlement))
         |> maybe_put("entrypoint", Keyword.get(opts, :entrypoint))
         |> maybe_put("actor_type", Keyword.get(opts, :actor_type))

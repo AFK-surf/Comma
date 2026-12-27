@@ -55,6 +55,7 @@ function fromItem(item: ProductInboxItem): TaskSummary {
     ...(item.statusPending ? { status_pending: true } : {}),
     title: item.title,
     ...(item.archiveVersion === undefined ? {} : { updated_at: item.archiveVersion }),
+    ...(item.reviewVersion === undefined ? {} : { review_version: item.reviewVersion }),
     ...(item.archiveAvailability
       ? { archive_availability: item.archiveAvailability }
       : {}),
@@ -66,6 +67,17 @@ function fromItem(item: ProductInboxItem): TaskSummary {
             kind: "stillfail" as const,
             ...(item.runsOn.deviceId ? { device_id: item.runsOn.deviceId } : {}),
             ...(item.runsOn.workspace ? { workspace: item.runsOn.workspace } : {}),
+          },
+        }
+      : {}),
+    ...(item.miniApp?.appId
+      ? {
+          mini_app: {
+            app_id: item.miniApp.appId,
+            ...(item.miniApp.name ? { name: item.miniApp.name } : {}),
+            ...(item.miniApp.latestVersion !== undefined
+              ? { latest_version: item.miniApp.latestVersion }
+              : {}),
           },
         }
       : {}),
@@ -111,6 +123,11 @@ const unconfirmed = madeOnce((summary: TaskSummary): TaskSummary => {
 const listedSummary = madeOnce(fromItem);
 
 /** A Task's summary with its status's bucket, made once per summary. */
+const sameMiniApp = (a: TaskSummary["mini_app"], b: TaskSummary["mini_app"]): boolean =>
+  a?.app_id === b?.app_id &&
+  a?.name === b?.name &&
+  a?.latest_version === b?.latest_version;
+
 const shownSummary = madeOnce((summary: TaskSummary) => ({
   ...summary,
   status_bucket: taskStatusBucket(summary.status, {
@@ -211,7 +228,19 @@ export class TaskSummaries {
   #put(value: TaskSummary): boolean {
     const key = keyFor(value.group_id, value.id);
     const previous = this.#entries.get(key)?.value;
-    if (previous && (previous.updated_at ?? 0) >= (value.updated_at ?? 0)) return false;
+    if (previous) {
+      const prevTs = previous.updated_at ?? 0;
+      const nextTs = value.updated_at ?? 0;
+      if (prevTs > nextTs) return false;
+      if (
+        prevTs === nextTs &&
+        previous.status === value.status &&
+        previous.review_version === value.review_version &&
+        sameMiniApp(previous.mini_app, value.mini_app)
+      ) {
+        return false;
+      }
+    }
     if (!previous && this.#entries.size >= MAX_ENTRIES) return false;
     this.#entries.set(key, { value });
     return true;

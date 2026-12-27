@@ -9,6 +9,7 @@ import {
   type CollabGuestClient,
 } from "../collabGuestApi";
 import { CollabGuestApp } from "../CollabGuestApp";
+import { canOpenGuestWhiteboardMedia } from "../CollabGuestWorkspace";
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -548,5 +549,141 @@ describe("CollabGuestApp & error mappings", () => {
     });
     // P2-3: Read-only ended task must never PUT a board on 404
     expect(archivedClient.putWhiteboard).not.toHaveBeenCalled();
+  });
+
+  it("P1-5: hides Open in Whiteboard for unpinned /task/ attachments and shows it for media already pinned on the board", async () => {
+    window.sessionStorage.setItem(
+      "comma:collab-guest:v1:tok_pinned_gate",
+      JSON.stringify({ token: "cgs_pinned_gate_token" })
+    );
+    const base = makeMockClient();
+    const baseTask = await base.getTask("cgs_pinned_gate_token");
+
+    const client = makeMockClient({
+      getTask: vi.fn(async () => ({
+        ...baseTask,
+        messages: [
+          {
+            id: "m_pinned",
+            role: "assistant" as const,
+            content: [
+              { type: "text", text: "Pinned image" },
+              {
+                type: "file",
+                path: "/task/cnv_task_1/pinned.png",
+                file_name: "pinned.png",
+                mime_type: "image/png",
+                size: 1024,
+              },
+            ],
+          },
+          {
+            id: "m_unpinned",
+            role: "assistant" as const,
+            content: [
+              { type: "text", text: "Unpinned image" },
+              {
+                type: "file",
+                path: "/task/cnv_task_1/unpinned.png",
+                file_name: "unpinned.png",
+                mime_type: "image/png",
+                size: 1024,
+              },
+            ],
+          },
+        ],
+      })),
+      getWhiteboard: vi.fn(async () => ({
+        kind: "ok" as const,
+        revision: "rev_1",
+        board: {
+          version: 1,
+          id: "wb_cnv_task_1",
+          title: "Q4 Launch Coordination",
+          conversation_id: "cnv_task_1",
+          created_at_ms: 1000,
+          updated_at_ms: 1000,
+          camera: { x: 0, y: 0, zoom: 1 },
+          settings: { background: "default", show_grid: true },
+          nodes: [
+            {
+              id: "n_pinned_1",
+              kind: "image",
+              title: "pinned",
+              x: 0,
+              y: 0,
+              w: 300,
+              h: 200,
+              natural_w: 600,
+              natural_h: 400,
+              z_index: 1,
+              locked: false,
+              asset: {
+                file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-pinned.png",
+                mime_type: "image/png",
+                source_conversation_id: "cnv_task_1",
+                source_message_id: "m_pinned",
+                source_attachment_index: 0,
+              },
+              crop: { x: 0, y: 0, w: 1, h: 1 },
+              lineage: {
+                parent_node_id: null,
+                source_task_id: null,
+                action: null,
+                prompt: null,
+              },
+              pending_task: null,
+              updated_at_ms: 1000,
+            },
+          ],
+          tombstones: {},
+        },
+      })),
+    });
+
+    render(
+      <CollabGuestApp client={client} inviteToken="tok_pinned_gate" whiteboardEnabled />
+    );
+
+    await screen.findByTestId("collab-guest-workspace");
+    // Wait for initial board probe to seed pinnedMediaKeys
+    await waitFor(() => expect(client.getWhiteboard).toHaveBeenCalled());
+    // Direct gate verification: unpinned /task/ is hidden, pinned media & direct /uploads/ are allowed
+    const pinnedKeys = new Set([
+      "m_pinned:0",
+      "/uploads/aaaaaaaaaaaaaaaaaaaaaa-pinned.png",
+    ]);
+    expect(
+      canOpenGuestWhiteboardMedia({
+        isWhiteboardEnabled: true,
+        taskEnded: false,
+        pinnedMediaKeys: pinnedKeys,
+        messageId: "m_unpinned",
+        attachmentIndex: 0,
+        attachmentPath: "/task/cnv_task_1/unpinned.png",
+      })
+    ).toBe(false);
+    expect(
+      canOpenGuestWhiteboardMedia({
+        isWhiteboardEnabled: true,
+        taskEnded: false,
+        pinnedMediaKeys: pinnedKeys,
+        messageId: "m_pinned",
+        attachmentIndex: 0,
+        attachmentPath: "/task/cnv_task_1/pinned.png",
+      })
+    ).toBe(true);
+    expect(
+      canOpenGuestWhiteboardMedia({
+        isWhiteboardEnabled: true,
+        taskEnded: false,
+        pinnedMediaKeys: new Set(),
+        messageId: "m_upload",
+        attachmentIndex: 0,
+        attachmentPath: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-direct.png",
+      })
+    ).toBe(true);
+    expect(screen.getByText("Pinned image")).toBeInTheDocument();
+    expect(screen.getByText("Unpinned image")).toBeInTheDocument();
   });
 });

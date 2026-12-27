@@ -584,6 +584,91 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert plain["system_instructions"] != triage_bundle["system_instructions"]
   end
 
+  test "CmftContextBundle renders capability_baseline when present and updates context_rev on binding changes",
+       %{project: project, router: router} do
+    prev_fn = SystemsRuntime.get_env(:comma_web, :cmft_session_config_fn)
+
+    on_exit(fn ->
+      if prev_fn == nil,
+        do: SystemsRuntime.delete_env(:comma_web, :cmft_session_config_fn),
+        else: SystemsRuntime.put_env(:comma_web, :cmft_session_config_fn, prev_fn)
+    end)
+
+    project_ctx = %{
+      project_id: project.id,
+      project_name: project.name,
+      salix_group_id: project.salix_group_id,
+      router_agent_id: router.salix_agent_id
+    }
+
+    build_with_baseline = fn disclosure, baseline ->
+      SystemsRuntime.put_env(:comma_web, :cmft_session_config_fn, fn _agent_id, _opts, _call ->
+        cfg = %{tool_disclosure: disclosure}
+        {:ok, if(baseline, do: Map.put(cfg, :capability_baseline, baseline), else: cfg)}
+      end)
+
+      CommaWeb.CmftContextBundle.build(router.salix_agent_id, "router", project_ctx, :station)
+    end
+
+    empty_disclosure = %{"tools" => []}
+
+    # 1. Absent capability_baseline omits connected MCP bindings.
+    without_baseline = build_with_baseline.(empty_disclosure, nil)
+    refute without_baseline["system_instructions"] =~ "diagram-studio"
+
+    # 2. Ready MCP binding via build_signals includes server name and changes context_rev on updates.
+    disclosure_a = %{
+      "tools" => [
+        %{"name" => "mcp.list", "callable" => true},
+        %{"name" => "mcp.diagram-studio.render_flowchart", "callable" => true}
+      ]
+    }
+
+    baseline_a =
+      SalixAgent.CapabilityBaselineContext.build_signals(
+        plugin_status: :ok,
+        plugin_projection: %{enabled_plugin_ids: []},
+        im_status: :ok,
+        im_connects: [],
+        mcp_status: :ok,
+        mcp_provider_state: %{
+          "bindings" => [
+            %{"alias" => "diagram-studio", "enabled" => true, "status" => "connected"}
+          ]
+        },
+        tool_disclosure: disclosure_a
+      )
+
+    disclosure_b = %{
+      "tools" =>
+        disclosure_a["tools"] ++
+          [%{"name" => "mcp.alpha-db.query", "callable" => true}]
+    }
+
+    baseline_b =
+      SalixAgent.CapabilityBaselineContext.build_signals(
+        plugin_status: :ok,
+        plugin_projection: %{enabled_plugin_ids: []},
+        im_status: :ok,
+        im_connects: [],
+        mcp_status: :ok,
+        mcp_provider_state: %{
+          "bindings" => [
+            %{"alias" => "alpha-db", "enabled" => true, "status" => "connected"},
+            %{"alias" => "diagram-studio", "enabled" => true, "status" => "connected"}
+          ]
+        },
+        tool_disclosure: disclosure_b
+      )
+
+    bundle_a = build_with_baseline.(disclosure_a, baseline_a)
+    bundle_b = build_with_baseline.(disclosure_b, baseline_b)
+
+    assert bundle_a["system_instructions"] =~ "diagram-studio"
+    assert bundle_b["system_instructions"] =~ "alpha-db"
+    assert bundle_a["context_rev"] != bundle_b["context_rev"]
+  end
+
   test "a Worker delivery whose agent record cannot be read retries instead of running in the cloud",
        %{org: org, project: project} do
     {station, _sock} = setup_cmft_station!(project, "identity-down")

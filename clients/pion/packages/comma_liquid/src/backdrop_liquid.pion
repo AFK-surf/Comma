@@ -1,0 +1,29 @@
+// Liquid Glass kit for `comma_ui::backdrop_liquid`: the sole caller of `lg::liquid_capsule_decorate` and
+// `lg::liquid_scroll_edge_glass` outside `comma_mobile` (clients/pion/AGENTS.md, Rules).
+
+import "comma_ui"
+import "lg"
+import "paint"
+import "view"
+
+///|
+/// Builds the `comma_ui::BackdropLiquid` kit backed by Invar's `lg`. Provide it on the window root via
+/// `comma_ui::backdrop_liquid.provide_is(root, Some(comma_liquid::backdrop_liquid()))` before building a tree that
+/// stands on the system's backdrop.
+pub fn backdrop_liquid() -> comma_ui::BackdropLiquid {
+  comma_ui::BackdropLiquid::{
+    capsule: fn(v : view::View, active : () -> Bool, dark : () -> Bool) -> Unit {
+      let _ = lg::liquid_capsule_decorate(
+        v,
+        glass=fn(spot : Option[(Double, Double)]) { lg::liquid_floating_glass(spot?=spot, sharing=true, dark=dark()) },
+        active~,
+        with_edge=false,
+        with_shadow=false,
+        clips=false,
+      )
+    },
+    scroll_edge: fn(dark : Bool) -> paint::Glass {
+      lg::liquid_scroll_edge_glass(dark~)
+    },
+  }
+}

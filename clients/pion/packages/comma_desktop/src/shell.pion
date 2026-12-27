@@ -35,10 +35,12 @@ import "comma_bridge"
 import "comma_core"
 import "comma_host"
 import "comma_i18n"
+import "comma_liquid"
 import "comma_net"
 import "comma_protocol"
 import "comma_tls"
 import "comma_tokens"
+import "comma_ui"
 import "hostapi"
 import "signals"
 import "ui"
@@ -439,6 +441,8 @@ pub struct Shell {
   update_clock : UpdateClock
   // Custom-drawn pure Invar tray menu floating panel host (`tray_menu.pion`).
   tray : TrayMenuHost
+  // Custom-drawn pure Invar macOS menu bar chat panel host (`tray_chat.pion`; installed only when `tray_chat` ports are given).
+  tray_chat : Option[TrayChatHost]
   // Real monotonic clock (ms) for tray debounce / open-refresh / timeout elapsed windows (never freezes when Core.step is idle).
   tray_mono_ms : () -> Int64
   // Real Unix epoch wall clock (ms) for tray relative timestamps ("Updated Xm ago", "resets 4d") and recording stop times.
@@ -493,7 +497,7 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
       _ => app_menu_words(label)
     }
     let keys = menu_keys(b)
-    let tick = if s == comma_app_state::Shortcut::ToggleRightSidebar { ",\"checked\":" + checked.contains(s.slug()).to_string() } else { "" }
+    let tick = if s == comma_app_state::Shortcut::TogglePageSidebar || s == comma_app_state::Shortcut::ToggleRightSidebar { ",\"checked\":" + checked.contains(s.slug()).to_string() } else { "" }
     "{\"title\":" + quoted(title) + ",\"action\":" + quoted(app_menu_action(s.slug())) + (if keys == "" { "" } else { ",\"keys\":" + quoted(keys) }) + (if enabled.contains(s.slug()) { "" } else { ",\"enabled\":false" }) + tick + "}"
   }
   let role = fn(title : String, r : String) { "{\"title\":" + quoted(title) + ",\"role\":" + quoted(r) + "}" }
@@ -541,6 +545,7 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     view_items.push(shortcut("Back", comma_app_state::Shortcut::HistoryBack))
     view_items.push(shortcut("Forward", comma_app_state::Shortcut::HistoryForward))
     view_items.push(sep)
+    view_items.push(shortcut("Show Left Sidebar", comma_app_state::Shortcut::TogglePageSidebar))
     view_items.push(shortcut("Show Right Sidebar", comma_app_state::Shortcut::ToggleRightSidebar))
     view_items.push(shortcut("Open Comma", comma_app_state::Shortcut::ToggleCommaChat))
     // (the window's zoom and full screen, application-menu.ts's zoomIn, zoomOut, resetZoom and togglefullscreen roles.
@@ -624,6 +629,7 @@ pub fn app_menu_words(label : String) -> String {
     "New Task" => "新建 Task"
     "Back" => "后退"
     "Forward" => "前进"
+    "Show Left Sidebar" => "显示左侧栏"
     "Show Right Sidebar" => "显示右侧栏"
     "Open Comma" => "打开 Comma"
     "Show Comma" => "显示 Comma"
@@ -702,9 +708,13 @@ pub fn accel_menu_keys(accel : String, mac : Bool) -> String {
 }
 
 ///|
-/// The menu bar's commands ticked now (useAppShortcutListener's `checked`): Show Right Sidebar while the Chat Sidebar is open.
+/// The menu bar's commands ticked now (useAppShortcutListener's `checked`): Show Left Sidebar while
+/// the page's sidebar stands, Show Right Sidebar while the Chat Sidebar is open.
 pub fn app_menu_checked(m : comma_app_state::AppModel) -> Array[String] {
   let out : Array[String] = []
+  if m.page_side.get() is Some(side) && side.shown {
+    out.push(comma_app_state::Shortcut::TogglePageSidebar.slug())
+  }
   if m.right_sidebar_open.get() {
     out.push(comma_app_state::Shortcut::ToggleRightSidebar.slug())
   }
@@ -748,10 +758,26 @@ fn window_to_front() -> Unit {
 ///|
 /// The shell installed for `bridge` before `ui::run`: what the system says, the shortcut, the menus, the preferences,
 /// and the model's shell effects. `prefs` this device's as read before the window (an icon turned off never shows).
-pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv]) -> Shell {
+/// `tray_chat` installs the menu bar chat panel host with those ports; omitted leaves it uninstalled.
+pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], tray_chat? : TrayChatPorts) -> Shell {
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", fetching_file: "", check_in_flight: false, menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, draft_app: None, quitting: false, velo: None, velo_missing: false }
+  let tray_chat : Option[TrayChatHost] = match tray_chat {
+    Some(ports) => Some(TrayChatHost::new(ports~))
+    None => None
+  }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", fetching_file: "", check_in_flight: false, menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_chat, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, draft_app: None, quitting: false, velo: None, velo_missing: false }
+  match sh.tray_chat {
+    Some(tc) =>
+      // (the chat panel's host asks the call's words as it begins to close: of the model as it is then)
+      tc.said_by(fn() {
+        match sh.tray_call_said() {
+          Some((l, _)) => Some(l)
+          None => None
+        }
+      })
+    None => ()
+  }
   let m = bridge.model
   let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: prefs.in_menu_bar, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
@@ -887,6 +913,7 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     sh.voice_call.poll()
     match sh.call_delivery { Some(cd) => cd.poll(bridge.ports.core, fn() { unsafe { comma_point_is_screen_locked() } != 0 }, local_device=fn(ws) { bridge.voice_call_local_device(ws) }); None => () }
     sh.tray_tick()
+    match sh.tray_chat { Some(_) => sh.tray_call_sync(); None => () }
   })
   // (the security check in the dialog's own web view)
   bridge.captcha_in_view = true
@@ -899,6 +926,13 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
   comma_host::window_kind("tray", fn(root : view::View, _wid : Int, _what : String) { sh.tray_window_tree(root) })
   // (the tray's panel closed by the system: forgotten at once, its id free for the next window opened)
   ui::when_window_closed(fn(wid : Int) { sh.tray.host_closed(wid) })
+  match sh.tray_chat {
+    Some(tc) => {
+      comma_host::window_kind("tray-chat", fn(root : view::View, _wid : Int, _what : String) { sh.tray_chat_window_tree(root) })
+      ui::when_window_closed(fn(wid : Int) { tc.host_closed(wid) })
+    }
+    None => ()
+  }
   sh.say_menus()
   sh
 }
@@ -940,6 +974,10 @@ pub fn quitting_menus_json(icon : Bool, windows~ : Bool = false, mac~ : Bool = f
 pub fn Shell::enter_quitting(self : Shell, windows~ : Bool = desktop_os() == DesktopOs::Windows, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
   self.quitting = true
   self.tray.close_panel((self.tray_mono_ms)())
+  match self.tray_chat {
+    Some(tc) => tc.close_panel()
+    None => ()
+  }
   match self.notch {
     Some(nh) => nh.dispose()
     None => ()
@@ -1021,7 +1059,88 @@ fn Shell::tray_window_tree(self : Shell, root : view::View) -> Unit {
   )
 }
 
-fn Shell::tray_activate(self : Shell, ev : hostapi::TrayActivate) -> Unit {
+fn Shell::tray_chat_eligible(self : Shell) -> Bool {
+  signals::untracked(fn() { self.bridge.model.floating_router_on() })
+}
+
+fn Shell::tray_route(self : Shell, kind : String, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> TrayClickRoute {
+  match self.tray_chat {
+    Some(_) => tray_click_route(mac, self.tray_chat_eligible(), kind)
+    None => TrayClickRoute::TrayMenu
+  }
+}
+
+fn Shell::tray_chat_callbacks(self : Shell, tc : TrayChatHost) -> comma_app::TrayChatCallbacks {
+  let sh = self
+  comma_app::TrayChatCallbacks::{
+    on_tray_update: fn(u : hostapi::TrayUpdate) { tc.apply_tray_update(u) },
+    on_hit_rects: fn(r : Array[(Double, Double, Double, Double)]) { tc.apply_hit_rects(r) },
+    on_close_finished: fn() { tc.on_close_finished() },
+    on_dismiss: fn() { tc.begin_close() },
+    on_to_main: fn() { tc.on_main_window_handoff() },
+    call_ran_ms: fn() { sh.tray_call_ran_ms() },
+    call_mini: fn() { tc.call_mini_sig.get() },
+    on_call_landed: fn() { tc.on_call_landed() },
+  }
+}
+
+fn Shell::tray_chat_window_tree(self : Shell, root : view::View) -> Unit {
+  let tc = match self.tray_chat {
+    Some(tc) => tc
+    None => return
+  }
+  comma_ui::backdrop_liquid.provide_is(root, Some(comma_liquid::backdrop_liquid()))
+  comma_app::tray_chat_tree(
+    root,
+    self.bridge.model,
+    fn() { tc.open_sig.get() },
+    fn() { tc.open_rev_sig.get() },
+    fn() { tc.placement_sig.get() },
+    fn() { tc.focused() },
+    self.tray_chat_callbacks(tc),
+  )
+}
+
+fn Shell::tray_call_ran_ms(self : Shell) -> Int64 {
+  let tc = match self.tray_chat {
+    Some(tc) => tc
+    None => return 0L
+  }
+  let at = signals::untracked(fn() { self.bridge.model.more.desktop_call.get() }).connected_at_ms
+  tc.call_clock.ran_ms(at, self.bridge.ports.core.now_ms(), (self.tray_mono_ms)())
+}
+
+// What the menu bar says of the call at this moment and how long till that changes (`comma_app::tray_call_mini_label`;
+// None: no call, or the chat panel is not what a left click opens here): read from the model each time, by each
+// frame's `tray_call_sync` and by the panel's host as it begins to close (`TrayChatHost::said_by`).
+fn Shell::tray_call_said(self : Shell, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Option[(String, Int64)] {
+  if self.tray_chat is None {
+    return None
+  }
+  let m = self.bridge.model
+  let here = mac && signals::untracked(fn() { m.desktop.get().in_menu_bar }) && self.tray_chat_eligible()
+  if !here {
+    return None
+  }
+  let dc = signals::untracked(fn() { m.more.desktop_call.get() })
+  comma_app::tray_call_mini_label(dc.active(), dc.phase, dc.connected_at_ms > 0L, self.tray_call_ran_ms())
+}
+
+// (the call in the menu bar while the chat panel is closed: where the panel is what a left click opens)
+fn Shell::tray_call_sync(self : Shell, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
+  let tc = match self.tray_chat {
+    Some(tc) => tc
+    None => return
+  }
+  let said = self.tray_call_said(mac~)
+  let mono = (self.tray_mono_ms)()
+  match said {
+    Some((l, wait)) => tc.call_sync(Some(l), wait, mono)
+    None => tc.call_sync(None, 0L, mono)
+  }
+}
+
+fn Shell::tray_activate(self : Shell, ev : hostapi::TrayActivate, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
   if self.quitting {
     return
   }
@@ -1029,12 +1148,41 @@ fn Shell::tray_activate(self : Shell, ev : hostapi::TrayActivate) -> Unit {
     return
   }
   let mono_ms = (self.tray_mono_ms)()
-  let opened = self.tray.on_activate(ev, mono_ms, self.bridge.model, self.tray_extras_now(), self.bridge.ports.dispatch)
-  hostapi::log("tray_activate kind=\{ev.kind} mono_ms=\{mono_ms} opened=\{opened} reason=\{self.tray.last_activate_reason} wid=\{self.tray.wid} since_close_ms=\{self.tray.last_activate_since_close_ms} windows_here=\{hostapi::windows_in_process()}")
+  match self.tray_chat {
+    Some(tc) => match self.tray_route(ev.kind, mac~) {
+      TrayClickRoute::TrayChat => {
+        if self.tray.open {
+          self.tray.hide(mono_ms)
+        }
+        let opened = tc.on_activate(ev, mono_ms)
+        hostapi::log("tray_activate route=chat kind=\{ev.kind} mono_ms=\{mono_ms} opened=\{opened} reason=\{tc.last_activate_reason} wid=\{tc.wid} windows_here=\{hostapi::windows_in_process()}")
+        if opened && tc.last_place_log != "" {
+          hostapi::log(tc.last_place_log)
+        }
+        // (this click went to the panel: it was not the one the menu's own blur came with)
+        self.tray.forget_reclick()
+      }
+      TrayClickRoute::TrayMenu => {
+        tc.begin_close()
+        let opened = self.tray.on_activate(ev, mono_ms, self.bridge.model, self.tray_extras_now(), self.bridge.ports.dispatch)
+        hostapi::log("tray_activate route=menu kind=\{ev.kind} mono_ms=\{mono_ms} opened=\{opened} reason=\{self.tray.last_activate_reason} wid=\{self.tray.wid} since_close_ms=\{self.tray.last_activate_since_close_ms} windows_here=\{hostapi::windows_in_process()}")
+        // (this click went to the menu: it was not the one the panel's own blur came with)
+        tc.forget_reclick()
+      }
+    }
+    None => {
+      let opened = self.tray.on_activate(ev, mono_ms, self.bridge.model, self.tray_extras_now(), self.bridge.ports.dispatch)
+      hostapi::log("tray_activate kind=\{ev.kind} mono_ms=\{mono_ms} opened=\{opened} reason=\{self.tray.last_activate_reason} wid=\{self.tray.wid} since_close_ms=\{self.tray.last_activate_since_close_ms} windows_here=\{hostapi::windows_in_process()}")
+    }
+  }
 }
 
 fn Shell::tray_blur(self : Shell, wid : Int) -> Unit {
   let _ = self.tray.on_blur(wid, (self.tray_mono_ms)())
+  match self.tray_chat {
+    Some(tc) => { let _ = tc.on_blur(wid, (self.tray_mono_ms)()) }
+    None => ()
+  }
 }
 
 fn Shell::tray_tick(self : Shell) -> Unit {
@@ -1322,6 +1470,10 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   }, at_start=false)
   root.reacts(fn() { (m.route.get() == comma_app_state::Route::Login, m.ui.workspace_id.get()) }, fn(_x : (Bool, String)) {
     self.tray.usage.reset()
+    match self.tray_chat {
+      Some(tc) => tc.close_panel()
+      None => ()
+    }
     // The file keys and the versions in these windows belong to the previous workspace.
     if self.desk is Some(d) {
       for entry in d.book.open_list() {
@@ -1332,6 +1484,22 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
     self.document_sources.clear()
     self.screen_sources.clear()
   }, at_start=false)
+  match self.tray_chat {
+    // (the panel is one person's. It goes when a left click no longer opens it for them, and when another person takes
+    // their place where they stood, told apart as the model tells them: a person whose id is only now learned is the one
+    // it was opened for)
+    Some(tc) => {
+      let was = signals::ref_new(m.user_id.untracked())
+      root.reacts(fn() { (m.floating_router_on(), m.user_id.get()) }, fn(x : (Bool, String)) {
+        let other = was.v != "" && was.v != x.1
+        was.v = x.1
+        if !x.0 || other {
+          tc.close_panel()
+        }
+      }, at_start=false)
+    }
+    None => ()
+  }
   // (a screen whose tab closed, in any conversation's sidebar (closed by the person, its device shut down): its window
   // closes with it)
   root.reacts(fn() {
@@ -1627,6 +1795,10 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
       }
       if !on {
         self.tray.close_panel((self.tray_mono_ms)())
+        match self.tray_chat {
+          Some(tc) => tc.close_panel()
+          None => ()
+        }
       }
       self.say_menus()
     }

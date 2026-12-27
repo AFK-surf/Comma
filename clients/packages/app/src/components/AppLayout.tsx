@@ -8,6 +8,7 @@ import {
   useRouterState,
 } from "@tanstack/react-router";
 import { getNativeBridge, type NativeInfo } from "@comma/native-bridge";
+import { shellLayout } from "@comma/ui/tokens";
 import {
   ChatPanelVideoPictureInPictureProvider,
   ChatPanelVideoSurfaceProvider,
@@ -17,6 +18,7 @@ import {
   OverlayPortalProvider,
 } from "@comma/ui/components/portal";
 import { Toaster } from "@comma/ui/components/toast";
+import { cx } from "@comma/ui/components/utils";
 import {
   useCallback,
   useContext,
@@ -34,6 +36,7 @@ import { CommaAuthGate, useCommaAuth } from "./AuthGate";
 import { useCommaWindowTransparencyTarget } from "./commaAppearance";
 import { finishHiddenSurfaceMotion } from "./commaSurfaceMotion";
 import { useSelectionAsideWhilePaused } from "./commaSurfacePause";
+import { CanvasSlide } from "./shell/CanvasSlide";
 import { WindowBar } from "./WindowBar";
 import { MiniAppFrameKeeper } from "./apps/MiniAppFrame";
 import { ChatConsumerBoundary, ChatSessionProvider } from "./chat/ChatProvider";
@@ -46,6 +49,7 @@ import {
   useChatSidebarActions,
   useChatSidebarOpen,
 } from "./chat-sidebar/ChatSidebarContext";
+import { SpaceChromeGround } from "./shell/SpaceChrome";
 import { CommaSidebarPanel } from "./sidebar/SidebarPanel";
 import {
   CommaSettingsOverlayProvider,
@@ -89,6 +93,7 @@ import { CommaConnectorRuntimeOwner } from "./useCommaConnectorScope";
 import { OnboardingHost } from "./onboarding/OnboardingHost";
 import { WebIntroCard } from "./web-intro/WebIntroCard";
 import { LegacyActiveWorkspace, useActiveWorkspace } from "./activeWorkspace";
+import { HomeSpacesProvider, useHomeSpacesEnabled } from "./homeSpacesFlag";
 import { LostWorkspaceDialog } from "./LostWorkspaceDialog";
 import { ScreenWindowHost } from "./remote-screen/ScreenWindowHost";
 
@@ -183,7 +188,11 @@ function CommaProductSessionOwners() {
 }
 
 const productSessionOwners = <CommaProductSessionOwners />;
-const productSessionLayout = <CommaProductSessionLayout />;
+const productSessionLayout = (
+  <HomeSpacesProvider>
+    <CommaProductSessionLayout />
+  </HomeSpacesProvider>
+);
 
 // Product session host: the window bar, the icon rail and the content panel.
 // Every product location — Settings included — is a surface inside that
@@ -250,12 +259,14 @@ function CommaProductSessionLayout() {
   );
 }
 
-// The widest content minimum any matched route declares. Only the Chat
+// The widest content minimum any matched route declares. In the Home Spaces shell a page that declares one splits into
+// a sidebar and a canvas (RouteSplit): the sidebar gives way, so what is left to it is the canvas's own minimum. Only the Chat
 // Sidebar's ceiling depends on it, so ChatSidebarSlot reads it where it is
 // used: a page switch that changes it re-renders that slot, not the whole
 // frame and every element under the shell root.
 function usePrimaryContentMinWidth() {
-  return useMatches({
+  const homeSpaces = useHomeSpacesEnabled();
+  const declared = useMatches({
     select: (matches) =>
       matches.reduce(
         (minimum, match) =>
@@ -267,19 +278,28 @@ function usePrimaryContentMinWidth() {
         commaDefaultPrimaryContentMinWidth
       ),
   });
+  return homeSpaces && declared > commaDefaultPrimaryContentMinWidth
+    ? shellLayout.canvasMinWidth
+    : declared;
 }
 
 function CommaProductLayoutFrame({ nativeInfo }: { nativeInfo: NativeInfo }) {
   // The shell tints the window over its material, by the window transparency.
   const { ref: windowTransparencyRef } = useCommaWindowTransparencyTarget();
+  // The Home Spaces shell stands on one ground of its own, which takes the tint in the shell's place.
+  const homeSpaces = useHomeSpacesEnabled();
 
   return (
     <main
-      className="comma-app-shell flex h-screen min-h-0 w-full min-w-0 bg-window pb-(--comma-window-gutter) pr-(--comma-window-gutter) text-primary"
+      className={cx(
+        "comma-app-shell flex h-screen min-h-0 w-full min-w-0 pb-(--comma-window-gutter) pr-(--comma-window-gutter) text-primary",
+        homeSpaces ? "relative" : "bg-window"
+      )}
       data-os={nativeInfo.os}
       data-platform={nativeInfo.platform}
-      ref={windowTransparencyRef}
+      ref={homeSpaces ? undefined : windowTransparencyRef}
     >
+      {homeSpaces ? <SpaceChromeGround ref={windowTransparencyRef} /> : null}
       <CommaSettingsOverlayProvider>
         <CommaProductFrame />
       </CommaSettingsOverlayProvider>
@@ -288,8 +308,8 @@ function CommaProductLayoutFrame({ nativeInfo }: { nativeInfo: NativeInfo }) {
 }
 
 // The window frame stacks the window bar over a row of the icon rail and the
-// content panel. The bar spans the whole frame, so the traffic lights, history
-// and search hint never move with anything the row does. Chat consumers sit
+// content's cards. The bar spans the whole frame, so the traffic lights, the
+// sidebar's button, history and search never move with anything the row does. Chat consumers sit
 // inside keyed boundaries, so a product-lease generation bump remounts them
 // without touching the shell chrome around them.
 function CommaProductFrame() {
@@ -302,6 +322,7 @@ function CommaProductFrame() {
     select: (state) => isHomePath(state.location.pathname),
   });
   const floatingRouterEnabled = !isGuest;
+  const homeSpaces = useHomeSpacesEnabled();
   useWindowResizingFlag();
   useProvideCommandPaletteFilePreview(useChatSidebarActions().openFilePreview);
 
@@ -317,7 +338,10 @@ function CommaProductFrame() {
         </ChatConsumerBoundary>
       )}
       <div
-        className="comma-window-frame relative flex min-h-0 w-full min-w-0 flex-col bg-window"
+        className={cx(
+          "comma-window-frame relative flex min-h-0 w-full min-w-0 flex-col",
+          !homeSpaces && "bg-window"
+        )}
         ref={setFrameElement}
       >
         <AppProductShortcutListener />
@@ -356,6 +380,9 @@ function CommaContent({
     setRecorderArea(element);
   }, []);
   const chatSidebarOpen = useChatSidebarOpen();
+  // Without Home Spaces the route's card takes its new width at once, as it did.
+  const cardSlides = useHomeSpacesEnabled();
+  const rootRef = useRef<HTMLElement | null>(null);
   const navigate = useNavigate();
   const handleConnectApps = useCallback(() => {
     void navigate({ to: "/plugins" });
@@ -462,62 +489,67 @@ function CommaContent({
       aria-label={messages.shell_content()}
       className="comma-content comma-content-split relative flex min-h-0 min-w-0 flex-1"
       data-chat-sidebar-open={chatSidebarOpen ? "true" : "false"}
+      ref={rootRef}
     >
-      {/* A playing video keeps playing in a floating window, held in the route
+      <CanvasSlide enabled={cardSlides} open={chatSidebarOpen} root={rootRef}>
+        {/* A playing video keeps playing in a floating window, held in the route
           area like the recorder: native browser views paint above the DOM. */}
-      <ChatPanelVideoPictureInPictureProvider containment={recorderArea}>
-        <div
-          className="comma-route-outlet relative flex min-h-0 min-w-0 flex-1 overflow-clip bg-main-panel-bg"
-          data-floating-router={showFloatingRouter ? "true" : undefined}
-          ref={setRouteOutlet}
-          data-testid="comma-route-outlet"
-        >
-          <OverlayBoundaryProvider boundaryRef={routeOutletRef}>
-            <ChatConsumerBoundary>
-              {homeMounted ? (
-                <div
-                  aria-hidden={homeVisible ? undefined : true}
-                  className="absolute inset-0 flex min-h-0 min-w-0"
-                  data-comma-surface-paused={homeVisible ? undefined : "true"}
-                  ref={homeSurfaceRef}
-                  style={homeVisible ? undefined : { contentVisibility: "hidden" }}
-                >
-                  <ChatPanelVideoSurfaceProvider
-                    reveal={revealHome}
-                    visible={homeVisible}
+        <ChatPanelVideoPictureInPictureProvider containment={recorderArea}>
+          <div
+            className="comma-route-outlet relative flex min-h-0 min-w-0 flex-1 overflow-clip bg-main-panel-bg"
+            data-floating-router={showFloatingRouter ? "true" : undefined}
+            ref={setRouteOutlet}
+            data-testid="comma-route-outlet"
+          >
+            <OverlayBoundaryProvider boundaryRef={routeOutletRef}>
+              <ChatConsumerBoundary>
+                {homeMounted ? (
+                  <div
+                    aria-hidden={homeVisible ? undefined : true}
+                    className="absolute inset-0 flex min-h-0 min-w-0"
+                    data-comma-surface-paused={homeVisible ? undefined : "true"}
+                    ref={homeSurfaceRef}
+                    style={homeVisible ? undefined : { contentVisibility: "hidden" }}
                   >
-                    <HomeRoute
-                      workspaceId={homeSurface.workspace}
-                      onConnectApps={handleConnectApps}
-                      onRequestedDraftTaken={takeRouteDraft}
-                      requestedDraft={homeVisible ? routeDraft : undefined}
-                      surfaceActive={homeVisible}
-                    />
-                  </ChatPanelVideoSurfaceProvider>
-                </div>
-              ) : null}
-              {showProductRoute ? (
-                <div className="relative z-[1] flex min-h-0 min-w-0 flex-1">
-                  <Outlet />
-                </div>
-              ) : null}
-              {showFloatingRouter ? <FloatingRouterChatHost key={accountKey} /> : null}
-            </ChatConsumerBoundary>
-          </OverlayBoundaryProvider>
-          {settingsOpen ? <CommaSettingsSurface /> : null}
-        </div>
-        {/* Native browser views paint above DOM. Keep client controls in the route
+                    <ChatPanelVideoSurfaceProvider
+                      reveal={revealHome}
+                      visible={homeVisible}
+                    >
+                      <HomeRoute
+                        workspaceId={homeSurface.workspace}
+                        onConnectApps={handleConnectApps}
+                        onRequestedDraftTaken={takeRouteDraft}
+                        requestedDraft={homeVisible ? routeDraft : undefined}
+                        surfaceActive={homeVisible}
+                      />
+                    </ChatPanelVideoSurfaceProvider>
+                  </div>
+                ) : null}
+                {showProductRoute ? (
+                  <div className="relative z-[1] flex min-h-0 min-w-0 flex-1">
+                    <Outlet />
+                  </div>
+                ) : null}
+                {showFloatingRouter ? (
+                  <FloatingRouterChatHost key={accountKey} />
+                ) : null}
+              </ChatConsumerBoundary>
+            </OverlayBoundaryProvider>
+            {settingsOpen ? <CommaSettingsSurface /> : null}
+          </div>
+          {/* Native browser views paint above DOM. Keep client controls in the route
           area; Main still owns capture across projection remounts. */}
-        {isGuest ? null : <MeetingRecorderHost containment={recorderArea} />}
-        {isGuest ? null : <UpcomingMeetingReminderHost />}
-        {isGuest ? null : <DesktopCallAudio containment={recorderArea} />}
-        <ChatConsumerBoundary>
-          <ChatSidebarSlot
-            appSidebarFloor={commaSidebarRailWidth}
-            frameElement={frameElement}
-          />
-        </ChatConsumerBoundary>
-      </ChatPanelVideoPictureInPictureProvider>
+          {isGuest ? null : <MeetingRecorderHost containment={recorderArea} />}
+          {isGuest ? null : <UpcomingMeetingReminderHost />}
+          {isGuest ? null : <DesktopCallAudio containment={recorderArea} />}
+          <ChatConsumerBoundary>
+            <ChatSidebarSlot
+              appSidebarFloor={commaSidebarRailWidth}
+              frameElement={frameElement}
+            />
+          </ChatConsumerBoundary>
+        </ChatPanelVideoPictureInPictureProvider>
+      </CanvasSlide>
     </section>
   );
 }

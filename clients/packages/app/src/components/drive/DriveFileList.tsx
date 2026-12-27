@@ -758,7 +758,8 @@ export function DriveFileList({
   /** Keep a requested recording mounted until its owner scrolls and focuses it. */
   revealFileId?: string | undefined;
   selectedFileIds: ReadonlySet<string>;
-  spaceName: string;
+  /** Names the path at the list's head; without it the page's header shows the path. */
+  spaceName?: string | undefined;
   /** True when the space listing reached the 50,000-file cap and omitted further files. */
   truncated?: boolean;
   writable: boolean;
@@ -989,11 +990,13 @@ export function DriveFileList({
                 width: 1,
               }}
             />
-            <DriveBreadcrumb
-              onNavigate={(depth) => onNavigate(folderPath.slice(0, depth))}
-              path={folderPath}
-              spaceName={spaceName}
-            />
+            {spaceName === undefined ? null : (
+              <DriveBreadcrumb
+                onNavigate={(depth) => onNavigate(folderPath.slice(0, depth))}
+                path={folderPath}
+                spaceName={spaceName}
+              />
+            )}
             <DriveListHeader
               allSelected={
                 visibleFiles.length > 0 && selectedCount === visibleFiles.length

@@ -26,6 +26,7 @@ let mention_icon_side : Double = comma_ui::tw(4.0)
 enum SaidPiece {
   SaidWords(String)
   SaidMention(comma_protocol::UserMention)
+  SaidTask(String, String)
 }
 
 // Whether what a message was written with names anything its bubble may draw as a mention
@@ -53,20 +54,33 @@ fn push_said_pieces(out : Array[SaidPiece], written : String) -> Unit {
   words(written.slice(at, written.length()).to_string())
 }
 
-// The pieces of a message written `raw` (a screen it is about as its name): those before the first Task it names, and
-// those after it (none where it names none), a later Task by its title.
-fn said_pieces(raw : String) -> (Array[SaidPiece], Array[SaidPiece]) {
-  let before : Array[SaidPiece] = []
-  let after : Array[SaidPiece] = []
-  let mut past = false
+// A person's words in order. Split Tasks first, just as userMessageContentWithMentions does, then read
+// people, skills and ordinary links in each interval independently.
+fn said_pieces(raw : String) -> Array[SaidPiece] {
+  let out : Array[SaidPiece] = []
   for s in comma_protocol::split_user_task_mentions(without_screen_links(raw)) {
-    let out = if past { after } else { before }
     match s {
       comma_protocol::UserTextSegment::Plain(w) => push_said_pieces(out, w)
-      comma_protocol::UserTextSegment::TaskRef(title, _) => if past { out.push(SaidPiece::SaidWords(title)) } else { past = true }
+      comma_protocol::UserTextSegment::TaskRef(title, id) => out.push(SaidPiece::SaidTask(title, id))
     }
   }
-  (before, after)
+  out
+}
+
+// A message constructed without its wire body still has each Task and the words on either side.
+fn task_pieces(parts : Array[comma_app_state::Part], at : Int) -> Array[SaidPiece] {
+  let out : Array[SaidPiece] = []
+  for i in at..<parts.length() {
+    match parts[i] {
+      comma_app_state::Part::TaskMention(before, id, after) => {
+        if before != "" { out.push(SaidPiece::SaidWords(without_screen_links(before))) }
+        out.push(SaidPiece::SaidTask("", id))
+        if after != "" { out.push(SaidPiece::SaidWords(without_screen_links(after))) }
+      }
+      _ => break
+    }
+  }
+  out
 }
 
 // (toolCommands.tsx: the built-in skills shown as tools, each by its own name and icon)
@@ -75,6 +89,7 @@ fn tool_mention(skill : String) -> Option[(String, String)] {
     "computer-use" => Some(("Computer use", "WindowCursorIcon"))
     "browser-use" => Some(("Browser use", "WindowAppIcon"))
     "new-task" => Some(("New task", "ListChecksIcon"))
+    "mini-app-builder" => Some(("New app", "SquareGridCircleIcon"))
     _ => None
   }
 }
@@ -125,27 +140,55 @@ let mention_no_colour : Int64 = 0xFFFFFF00L
 
 // The runs of `pieces` as they show: words with their plain addresses links, a mention its name
 // (`.comma-chat-user-mention-label`: semibold).
-fn said_runs(pieces : Array[SaidPiece]) -> Array[text::Run] {
+fn said_runs(pieces : Array[SaidPiece], task? : (Int, String, String) -> text::Run) -> Array[text::Run] {
   let out : Array[text::Run] = []
+  let mut index = 0
   for p in pieces {
     match p {
       SaidPiece::SaidWords(w) => { for r in plain_url_runs(w) { out.push(r) } }
+      SaidPiece::SaidTask(title, id) => {
+        out.push(match task { Some(f) => f(index, title, id); None => text::plain(title) })
+        index += 1
+      }
       SaidPiece::SaidMention(m) => out.push(text::span(m.label, weight=comma_tokens::weight_semibold, bg=mention_no_colour, ground=Some(mention_ground())))
     }
   }
   out
 }
 
+// The whole sentence for an outline or a plain-text selection. Agent Markdown may span a label,
+// but the label itself is plain. A person's authored titles stay readable without a live model.
+fn task_sentence(m : comma_app_state::Message, at : Int) -> (String, Bool) {
+  let b = StringBuilder::new()
+  match m.pieces() {
+    Some(ps) => {
+      for p in ps { b.write_string(if p.1 { comma_protocol::setup_offer_name_markdown(p.0) } else { p.0 }) }
+      return (b.to_string(), true)
+    }
+    None => ()
+  }
+  let pieces = match m.copy_body() {
+    Some(s) => pieces_shown(said_pieces(s), None)
+    None => task_pieces(m.parts, at)
+  }
+  for r in said_runs(pieces) { b.write_string(r.text) }
+  (b.to_string(), false)
+}
+
 // A message's words as they read where they are picked (`message_plain_words`), its mentions by the names shown.
 fn message_shown_words(m : comma_app_state::AppModel, msg_ : comma_app_state::Message) -> String {
   match msg_.copy_body() {
-    Some(raw) if names_anyone(Some(raw)) => {
+    Some(raw) if names_anyone(Some(raw)) || raw.contains("](comma:task/") => {
       let parts : Array[comma_app_state::Part] = []
+      let mut body = false
       for p in msg_.parts {
         match p {
-          comma_app_state::Part::Said(_) => {
+          comma_app_state::Part::Said(_) | comma_app_state::Part::TaskMention(_, _, _) => {
+            if body { continue }
+            body = true
             let b = StringBuilder::new()
-            for r in said_runs(pieces_shown(said_pieces(raw).0, Some(m))) {
+            let shown = pieces_shown(said_pieces(raw), Some(m))
+            for r in said_runs(shown, task=fn(_i, title, id) { text::plain(chat_task_ref(m, id, title).title) }) {
               b.write_string(r.text)
             }
             parts.push(comma_app_state::Part::Said(b.to_string()))
@@ -187,9 +230,13 @@ fn mention_icons(parent : view::View, words : view::View, shown : () -> Array[Sa
     }
     out
   }, fn(a, b) { a == b })
-  // (each name's first letter as the words are laid out)
+  // runs() can see a new catalog before words has applied it. Follow the runs that runs_pieces
+  // measures, even when the words rewrap without changing the size of the bubble.
+  let _ = runs
   let places = parent.memo_by(fn() -> Array[Option[(Double, Double, Double, Double)]] {
-    let at = mention_starts(runs())
+    let _ = words.words_said()
+    let (rs, _, _) = words.runs_set_now()
+    let at = mention_starts(rs)
     match words.laid_size_told() {
       Some((w, h)) => ui::runs_pieces(words, at)(w, h)
       None => []
@@ -198,8 +245,10 @@ fn mention_icons(parent : view::View, words : view::View, shown : () -> Array[Sa
   let _ = parent.box(fn(over : view::View) -> Unit {
     let _ = over.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).hides(view::Live::Is(true))
     over.switch_by(named, fn(slot : view::View, ms : Array[comma_protocol::UserMention]) -> Unit {
+      // A skill appearing or disappearing can shift every name after it.
+      let count = ms.length()
       for i, m in ms {
-        let place = fn() { let ps = places(); if i < ps.length() { ps[i] } else { None } }
+        let place = fn() { let ps = places(); if ps.length() == count { ps[i] } else { None } }
         let _ = slot.box(fn(v : view::View) -> Unit {
           let _ = v
           .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))

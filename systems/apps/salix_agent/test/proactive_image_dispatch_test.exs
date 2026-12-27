@@ -48,11 +48,19 @@ defmodule SalixAgent.ProactiveImageDispatchTest do
     end
   end
 
+  defmodule CaptureArchive do
+    def record(fact) do
+      Agent.update(:proactive_img_archive_log, &[fact | &1])
+      :ok
+    end
+  end
+
   setup do
     saved =
       for {app, key} <- [
             {:salix_store, :s3_backend},
             {:salix_agent, :llm_metering_mod},
+            {:salix_agent, :event_archive_mod},
             {:salix_agent, :subscription_worker},
             {:salix_agent, :subscription_encryption_key}
           ],
@@ -355,6 +363,145 @@ defmodule SalixAgent.ProactiveImageDispatchTest do
 
     assert result == {:error, {:transport, :worker_down}}
     refute inspect(result) =~ "SENSITIVE_FRAME_BYTES"
+  end
+
+  test "generate_image filters input_fidelity consistently between EventArchive and wire payload",
+       %{tenant: tenant} do
+    add_codex_account!(tenant, "acct_cap")
+
+    start_supervised!({Agent, fn -> [] end}, id: :archive_log, restart: :temporary)
+    |> then(fn pid -> Process.register(pid, :proactive_img_archive_log) end)
+
+    SystemsRuntime.put_env(:salix_agent, :event_archive_mod, CaptureArchive)
+
+    codex_bodies = start_supervised!({Agent, fn -> [] end}, id: :codex_edit_bodies)
+
+    worker =
+      start_supervised!(
+        {Worker,
+         fn
+           %{"op" => "/prepare"} ->
+             %{"ok" => true}
+
+           %{"op" => "/v1/images/edits"} = cmd ->
+             Agent.update(codex_bodies, &[cmd["body"] | &1])
+             %{"data" => [%{"b64_json" => Base.encode64("edited-2")}], "output_format" => "png"}
+         end}
+      )
+
+    SystemsRuntime.put_env(:salix_agent, :subscription_worker, worker)
+
+    gpt2_cfg = %{
+      "provider" => "openai",
+      "model" => "gpt-image-2",
+      "provider_config" => %{"account_pool" => "codex"},
+      "account_pool_tenant" => tenant
+    }
+
+    input_images = [%{mime_type: "image/png", filename: "src.png", data: "raw-png"}]
+
+    assert {:ok, %{b64: _, mime_type: "image/png"}} =
+             SalixAgent.LLM.generate_image(
+               "remove background",
+               [
+                 config: gpt2_cfg,
+                 format: "png",
+                 size: "1024x1536",
+                 background: "transparent",
+                 input_fidelity: "high",
+                 input_images: input_images,
+                 retry: false,
+                 settlement: "record",
+                 entrypoint: "whiteboard_image_op"
+               ],
+               agent_id: "agt_wb_1",
+               tenant_id: tenant,
+               round_id: "wb:gpt2",
+               billing_context: %{"salix_tenant_id" => tenant}
+             )
+
+    assert [gpt2_wire] = Agent.get(codex_bodies, & &1)
+    assert gpt2_wire["model"] == "gpt-image-2"
+    assert gpt2_wire["background"] == "transparent"
+    assert gpt2_wire["output_format"] == "png"
+    assert gpt2_wire["size"] == "1024x1536"
+    refute Map.has_key?(gpt2_wire, "input_fidelity")
+
+    gpt2_archived =
+      Agent.get(:proactive_img_archive_log, &Enum.reverse/1)
+      |> Enum.find(&(&1.boundary == :llm_request and &1.round_id == "wb:gpt2"))
+
+    gpt2_opts = gpt2_archived.payload["options"]["image_options"]
+    assert gpt2_opts["background"] == "transparent"
+    assert gpt2_opts["format"] == "png"
+    assert gpt2_opts["size"] == "1024x1536"
+    refute Map.has_key?(gpt2_opts, "input_fidelity")
+
+    # gpt-image-1 retains input_fidelity in both archived image_options and multipart wire payload
+    captured_multipart = start_supervised!({Agent, fn -> nil end}, id: :gpt1_multipart)
+
+    plug = fn conn, _ ->
+      {:ok, raw, conn} = Plug.Conn.read_body(conn)
+      Agent.update(captured_multipart, fn _ -> raw end)
+
+      body =
+        Jason.encode!(%{
+          "data" => [%{"b64_json" => Base.encode64("edited-1")}],
+          "output_format" => "png"
+        })
+
+      conn
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.send_resp(200, body)
+    end
+
+    server_pid =
+      start_supervised!(
+        {Bandit,
+         plug: {__MODULE__.FunctionPlug, plug}, port: 0, ip: :loopback, startup_log: false}
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(server_pid)
+
+    gpt1_cfg = %{
+      "provider" => "openai",
+      "model" => "gpt-image-1",
+      "credential_scope" => "platform",
+      "provider_config" => %{"base_url" => "http://127.0.0.1:#{port}/v1", "api_key" => "sk-test"}
+    }
+
+    assert {:ok, %{b64: _, mime_type: "image/png"}} =
+             SalixAgent.LLM.generate_image(
+               "remove background",
+               [
+                 config: gpt1_cfg,
+                 format: "png",
+                 size: "1024x1536",
+                 background: "transparent",
+                 input_fidelity: "high",
+                 input_images: input_images,
+                 allow_api_key: true,
+                 retry: false,
+                 settlement: "record",
+                 entrypoint: "whiteboard_image_op"
+               ],
+               agent_id: "agt_wb_1",
+               tenant_id: tenant,
+               round_id: "wb:gpt1",
+               billing_context: %{"salix_tenant_id" => tenant}
+             )
+
+    raw_multipart = Agent.get(captured_multipart, & &1)
+    assert raw_multipart =~ ~s(name="input_fidelity"\r\n\r\nhigh\r\n)
+    assert raw_multipart =~ ~s(name="background"\r\n\r\ntransparent\r\n)
+
+    gpt1_archived =
+      Agent.get(:proactive_img_archive_log, &Enum.reverse/1)
+      |> Enum.find(&(&1.boundary == :llm_request and &1.round_id == "wb:gpt1"))
+
+    gpt1_opts = gpt1_archived.payload["options"]["image_options"]
+    assert gpt1_opts["input_fidelity"] == "high"
+    assert gpt1_opts["background"] == "transparent"
   end
 
   defp add_codex_account!(tenant, label) do

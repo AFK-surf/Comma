@@ -942,6 +942,40 @@ it("draws a view keyed to saved state only once that state is read, never its de
   view.unmount();
 });
 
+const written = (title: string) => ({
+  status: "ready",
+  ui: {
+    version: dynamicUiLevel,
+    state: { servings: 3 },
+    view: { type: "text", text: `${title} {servings}` },
+    summary: "Servings",
+  },
+});
+
+it("keeps a Home widget's answers and last version while its next version loads", async () => {
+  let next: unknown;
+  widgetValue = (topic) => (topic.message === part.messageId ? written("First") : next);
+  savedNone = { state: JSON.stringify({ servings: 9 }), cards: null };
+  const tile = (version: Partial<typeof part>) => (
+    <DynamicUiWidget
+      part={{ ...part, ...version }}
+      live
+      groupId="group"
+      workspaceId="workspace"
+      size="large"
+      stateId="widget-one"
+    />
+  );
+  const view = render(tile({}));
+  await waitFor(() => expect(screen.getByText("First 9")).toBeTruthy());
+  view.rerender(tile({ contentId: "content-two", messageId: "message-two" }));
+  expect(screen.getByText("First 9")).toBeTruthy();
+  next = written("Second");
+  act(() => widgetCore.changed("dynamicUi"));
+  await waitFor(() => expect(screen.getByText("Second 9")).toBeTruthy());
+  view.unmount();
+});
+
 it("shows a widget of this client's runtime level and the summary of one above it", async () => {
   const view = render(
     <DynamicUiWidget

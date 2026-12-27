@@ -264,15 +264,16 @@ test "UX Gate 3: all right sidebars (Chat, Drive, Apps, Home deck) drag-resize a
   debug_assert(m.clamped_sidebar_width() < 720.0 && m.route_width() >= 240.0, "narrow Inbox clamps sidebar dynamically: side=\{m.clamped_sidebar_width()}, route=\{m.route_width()}")
   t.dispose()
 
-  // 3b. Home Greet left rail drag-to-resize (homeGreetWidth persistence; right Decisions rail removed in #7112)
+  // 3b. Home's sidebar dragged wider at its seam, the width kept once
   let mh = comma_app_state::AppModel::new(tasks=[])
+  enable_home_spaces(mh)
   let fxh = effects_of(mh)
   let th = page(mh)
   ui::sizes_across_known([("", 16)])
   th.run_shown(300.0)
   let greet_g = th.get(view::Role::Group, label=msg("home_greet_panel"))
   let gw0 = greet_g.rect.2
-  let gx = greet_g.rect.0 + greet_g.rect.2 + comma_tokens::space_md
+  let gx = greet_g.rect.0 + greet_g.rect.2 - comma_tokens::shell_sidebar_inset_end / 2.0
   let gy = greet_g.rect.1 + greet_g.rect.3 * 0.5
   th.move_to(gx, gy)
   th.run_shown(50.0)
@@ -284,11 +285,11 @@ test "UX Gate 3: all right sidebars (Chat, Drive, Apps, Home deck) drag-resize a
   let mut saved_greet_pref_count = 0
   for e in fxh {
     match e {
-      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref(k, _)) if k == "homeGreetWidth" => saved_greet_pref_count += 1
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref(k, _)) if k == comma_app_state::sidebar_width_pref => saved_greet_pref_count += 1
       _ => ()
     }
   }
-  debug_assert(saved_greet_pref_count == 1, "Home greet drag persists homeGreetWidth preference exactly once on release (got \{saved_greet_pref_count})")
+  debug_assert(saved_greet_pref_count == 1, "Home greet drag keeps the width exactly once on release (got \{saved_greet_pref_count})")
   th.dispose()
 
   // 3c. Drive Preview Sidebar drag-to-resize

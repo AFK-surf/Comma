@@ -1388,6 +1388,18 @@ defmodule Salix.Control.TenantErasure do
             ] do
           Repo.query!("DELETE FROM #{table} WHERE group_id = ANY($1)", [group_ids])
         end
+
+        # Indexed via `(workspace_id, ...)` leading keys (`workspace_id` = `group_id`),
+        # strict leaf-to-root FK order: records -> widgets -> spaces.
+        for table <- [
+              "home_widget_records",
+              "home_widgets",
+              "home_spaces",
+              "home_workspace_revisions",
+              "home_ui_views"
+            ] do
+          Repo.query!("DELETE FROM #{table} WHERE workspace_id = ANY($1)", [group_ids])
+        end
       end
 
       # Clear pending IM mirror outbox rows carrying this tenant_id in JSONB `row`.

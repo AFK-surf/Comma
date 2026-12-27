@@ -111,7 +111,7 @@ test "archived Task: where the line is narrow its link goes on on the next, and 
   t.run_for(100.0)
   let link = t.get(view::Role::Link, label=msg("tasks_archived_settings")).rect
   let line = comma_tokens::type_small.line
-  debug_assert(link.3 == 2.0 * line, "on two lines: \{link.3}")
+  debug_assert(link.3 == 2.0 * line + comma_ui::focus_ring_width(), "on two lines with the focus ring: \{link.3}")
   t.tap(link.0 + link.2 - 4.0, link.1 + 1.5 * line)
   t.run_for(200.0)
   debug_assert(m.settings.get() is None, "nothing after its last word")

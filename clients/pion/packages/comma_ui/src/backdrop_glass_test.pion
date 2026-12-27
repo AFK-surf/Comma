@@ -1,0 +1,225 @@
+// Without `backdrop_liquid` provided on the tree, `backdrop_glass_capsule` and `backdrop_scroll_edge` draw no glass,
+// never panic, and leave the caller's face untouched.
+
+import "hostapi"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+test "backdrop glass without kit: capsule and scroll edge draw no glass and keep caller face" {
+  let prev_dark = dark_override()
+  for dark in [false, true] {
+    let on = signals::signal(true)
+    let t = case(fn(p : view::View) {
+      let _ = p.box(fn(b : view::View) -> Unit {
+        let _ = b.size(200.0, 300.0)
+        let _ = backdrop_scroll_edge(b, 72.0, 32.0, fn() { on.get() })
+        let _ = b.box(fn(cap : view::View) -> Unit {
+          let _ = cap.size(120.0, 40.0)
+          face(cap, fn() { 20.0 }, fn() { 0x12345600L }, edge=fn() { (2.0, 0xFFFFFFCCL) })
+          backdrop_glass_capsule(cap, fn() { on.get() }, radius=fn() { 20.0 })
+        })
+      })
+    }, dark=dark)
+    t.run_shown(100.0)
+    let mut saw_cap = false
+    let mut saw_any_glass = false
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) {
+        if c.glass is Some(_) { saw_any_glass = true }
+        if (c.w - 120.0).abs() < 0.01 && (c.h - 40.0).abs() < 0.01 {
+          saw_cap = true
+          debug_assert(c.ground == 0x12345600L, "without kit: caller ground kept, got \{c.ground}")
+          debug_assert(c.edge.0 == 2.0 && c.edge.1 == 0xFFFFFFCCL, "without kit: caller edge kept")
+          debug_assert(c.radius == 20.0, "without kit: caller radius kept, got \{c.radius}")
+        }
+      })
+      None => panic("without kit: no view tree")
+    }
+    debug_assert(saw_cap, "without kit: capsule drawn (dark \{dark})")
+    debug_assert(!saw_any_glass, "without kit: neither capsule nor scroll edge draws glass (dark \{dark})")
+    t.dispose()
+  }
+  set_dark(prev_dark)
+}
+
+// System glass piece mode (`ui::Tester::glass_here(true)`)
+fn bg_views_with(t : ui::Tester, prefix : String) -> Array[String] {
+  let out : Array[String] = []
+  for l in t.views() {
+    if l.starts_with(prefix) {
+      out.push(l)
+    }
+  }
+  out
+}
+
+fn bg_joined(xs : Array[String]) -> String {
+  xs.join(" | ")
+}
+
+fn bg_open_glass_ids(t : ui::Tester) -> Array[Int] {
+  let suffix = " \{hostapi::view_kind_glass} \{hostapi::view_glass_arg(false).length()}"
+  let open_ids : Array[Int] = []
+  let closed_ids : Array[Int] = []
+  for l in t.views() {
+    if l.starts_with("open ") && l.ends_with(suffix) {
+      let rest = l.slice(5, l.length() - suffix.length())
+      let mut id = 0
+      for i in 0..<rest.length() {
+        let ch = rest.code_unit_at(i)
+        if ch >= 0x30 && ch <= 0x39 {
+          id = id * 10 + (ch - 0x30)
+        }
+      }
+      if id > 0 {
+        open_ids.push(id)
+      }
+    } else if l.starts_with("close ") {
+      let rest = l.slice(6, l.length())
+      let mut id = 0
+      for i in 0..<rest.length() {
+        let ch = rest.code_unit_at(i)
+        if ch >= 0x30 && ch <= 0x39 {
+          id = id * 10 + (ch - 0x30)
+        }
+      }
+      if id > 0 {
+        closed_ids.push(id)
+      }
+    }
+  }
+  let out : Array[Int] = []
+  for id in open_ids {
+    if !closed_ids.contains(id) {
+      out.push(id)
+    }
+  }
+  out
+}
+
+test "backdrop_glass_capsule: piece hole paints strictly before child words" {
+  let ready = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { ready.get() }, fn(host : view::View) {
+      let _ = host.box(fn(pill : view::View) {
+        let _ = pill.size(120.0, 36.0).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+        backdrop_glass_capsule(pill, fn() { true }, radius=fn() { 18.0 })
+        let _ = pill.box(fn(lbl : view::View) {
+          let _ = lbl.words("Comma", look=view::words_plain)
+        })
+      })
+    })
+  }, w=300.0, h=200.0, finish=false)
+  t.glass_here(true)
+  ready.set(true)
+  t.frame()
+
+  let ids = bg_open_glass_ids(t)
+  debug_assert(ids.length() == 1, "expected 1 opened glass piece, got \{ids.length()}: \{bg_joined(t.views())}")
+  let tex = (hostapi::view_tex_base + ids[0]).to_double()
+  let mut hole_idx = -1
+  let mut first_glyph_idx = -1
+  let insts = t.drawn_instances()
+  for i, a in insts {
+    if a.length() > 20 && a[5] == 9.0 && a[20] == tex && hole_idx < 0 {
+      hole_idx = i
+    }
+    if a.length() > 5 && a[5] == 1.0 && first_glyph_idx < 0 {
+      first_glyph_idx = i
+    }
+  }
+  debug_assert(hole_idx >= 0, "expected kind 9 hole instance for glass piece")
+  debug_assert(first_glyph_idx >= 0, "expected glyph instances for child words")
+  debug_assert(hole_idx < first_glyph_idx, "glass hole (idx=\{hole_idx}) must paint before child words (idx=\{first_glyph_idx})")
+  t.dispose()
+}
+
+test "backdrop_glass_capsule: off-backdrop mounts no native glass node" {
+  let ready = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { ready.get() }, fn(host : view::View) {
+      let _ = host.box(fn(pill : view::View) {
+        let _ = pill.size(120.0, 36.0)
+        backdrop_glass_capsule(pill, fn() { false }, radius=fn() { 18.0 })
+        let _ = pill.words("Plain", look=view::words_plain)
+      })
+    })
+  }, w=300.0, h=200.0, finish=false)
+  t.glass_here(true)
+  ready.set(true)
+  t.frame()
+
+  debug_assert(bg_open_glass_ids(t).is_empty(), "off-backdrop must not open any glass piece: \{bg_joined(t.views())}")
+  for a in t.drawn_instances() {
+    debug_assert(!(a.length() > 5 && a[5] == 9.0), "off-backdrop must not paint any kind 9 hole")
+  }
+  t.dispose()
+}
+
+test "backdrop_glass_capsule: toggles open/close, strength, radius, and dark mode" {
+  let prev_dark = dark_override()
+  set_dark(Some(false))
+  let ready = signals::signal(false)
+  let on_bg = signals::signal(false)
+  let rad = signals::signal(18.0)
+  let str_sig = signals::signal(1.0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { ready.get() }, fn(host : view::View) {
+      let _ = host.box(fn(pill : view::View) {
+        let _ = pill.size(120.0, 36.0)
+        backdrop_glass_capsule(
+          pill,
+          fn() { on_bg.get() },
+          radius=fn() { rad.get() },
+          strength=fn() { str_sig.get() },
+        )
+      })
+    })
+  }, w=300.0, h=200.0, finish=false)
+  t.glass_here(true)
+  ready.set(true)
+  t.frame()
+  debug_assert(bg_open_glass_ids(t).is_empty(), "no piece while on_bg=false")
+
+  on_bg.set(true)
+  t.frame()
+  let ids = bg_open_glass_ids(t)
+  debug_assert(ids.length() == 1, "piece opens when on_bg flips true")
+  let id = ids[0]
+  let p0 = bg_views_with(t, "place \{id} ")
+  debug_assert(p0.length() >= 1 && p0[p0.length() - 1].contains("round 18"), "initial radius 18: \{bg_joined(p0)}")
+
+  rad.set(24.0)
+  t.frame()
+  let p1 = bg_views_with(t, "place \{id} ")
+  debug_assert(p1[p1.length() - 1].contains("round 24"), "updated radius 24: \{bg_joined(p1)}")
+
+  str_sig.set(0.5)
+  t.frame()
+  let a1 = bg_views_with(t, "control \{id} 50 ")
+  debug_assert(a1.length() >= 1 && a1[a1.length() - 1] == "control \{id} 50 0.5", "strength 0.5 forwarded: \{bg_joined(a1)}")
+  str_sig.set(0.0)
+  t.frame()
+  let p2 = bg_views_with(t, "place \{id} ")
+  debug_assert(p2[p2.length() - 1].contains("hidden"), "strength 0 hides piece: \{bg_joined(p2)}")
+
+  str_sig.set(1.0)
+  set_dark(Some(true))
+  t.frame()
+  let d1 = bg_views_with(t, "control \{id} 51 ")
+  debug_assert(d1.length() >= 1 && d1[d1.length() - 1] == "control \{id} 51 2", "dark=true sends 51 2: \{bg_joined(d1)}")
+  set_dark(Some(false))
+  t.frame()
+  let d2 = bg_views_with(t, "control \{id} 51 ")
+  debug_assert(d2.length() >= 2 && d2[d2.length() - 1] == "control \{id} 51 1", "dark=false sends 51 1: \{bg_joined(d2)}")
+
+  on_bg.set(false)
+  t.frame()
+  debug_assert(t.views().contains("close \{id}"), "turning off_bg closes piece: \{bg_joined(t.views())}")
+  debug_assert(bg_open_glass_ids(t).is_empty(), "closed piece must be subtracted from open ids")
+
+  set_dark(prev_dark)
+  t.dispose()
+}

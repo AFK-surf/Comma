@@ -31,6 +31,8 @@ import {
 import {
   dialogLayout,
   meetingRecorderLayout,
+  shellInk,
+  shellLayout,
   taskWorkspaceLayout,
   toastLayout,
 } from "../src/tokens/layout";
@@ -317,6 +319,12 @@ for (const [key, value] of Object.entries(taskWorkspaceLayout)) {
 }
 for (const [key, value] of Object.entries(meetingRecorderLayout)) {
   emit(`meeting-recorder-${kebab(key)}`, value, "px");
+}
+for (const [key, value] of Object.entries(shellLayout)) {
+  emit(`shell-${kebab(key)}`, value, "px");
+}
+for (const [key, value] of Object.entries(shellInk)) {
+  emit(`shell-ink-${kebab(key)}`, value, "%");
 }
 lines.push("}", "");
 

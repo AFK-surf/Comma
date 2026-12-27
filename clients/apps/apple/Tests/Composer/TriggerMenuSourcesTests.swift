@@ -53,10 +53,13 @@ final class TriggerMenuSourcesTests: XCTestCase {
 
     func testRouterSlashMenuStartsWithAgentCommands() throws {
         let result = try sections("/")
-        XCTAssertEqual(result.map(\.id), ["salix-commands", "workspace-skills"])
-        XCTAssertEqual(ids(result), [["salix-status", "salix-compact", "salix-help", "salix-ls", "salix-cat"],
+        XCTAssertEqual(result.map(\.id), ["tools", "salix-commands", "workspace-skills"])
+        XCTAssertEqual(ids(result), [["tool-mini-app-builder"],
+                                     ["salix-status", "salix-compact", "salix-help", "salix-ls", "salix-cat"],
                                      ["pdf", "frontend-design"]])
-        let ls = try XCTUnwrap(result.first?.items.first { $0.id == "salix-ls" })
+        let newApp = try XCTUnwrap(result.first?.items.first { $0.id == "tool-mini-app-builder" })
+        XCTAssertEqual(newApp.kind, .tool(id: "mini-app-builder", icon: "icon-square-grid", insertion: "/mini-app-builder"))
+        let ls = try XCTUnwrap(result[1].items.first { $0.id == "salix-ls" })
         XCTAssertEqual(ls.kind, .command(name: "ls", body: "ls /"))
         XCTAssertEqual(ls.label, "/ls")
         XCTAssertEqual(ids(try sections("/comp")), [["salix-compact"]])

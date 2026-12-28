@@ -139,7 +139,7 @@ defmodule SalixAgent.BrowserStorageTest do
       Plug.Conn.send_resp(
         Plug.Conn.put_resp_content_type(conn, "text/html"),
         200,
-        "<script>window.initial=localStorage.getItem('account');window.cookie=#{cookie};#{script}</script><body><input id='entry' autofocus>Storage test</body>"
+        "<script>window.initial=localStorage.getItem('account');window.cookie=#{cookie};#{script}</script><body><input id='entry' autofocus><button disabled>Send</button>Storage test</body>"
       )
     end
   end
@@ -259,6 +259,20 @@ defmodule SalixAgent.BrowserStorageTest do
     assert eval(other, tab, "window.initial") == nil
     assert eval(other, tab, "window.cookie") == nil
     assert {:ok, _} = Browser.execute(other, "close", %{})
+  end
+
+  test "a click that a disabled button refuses leaves the browser usable", %{
+    owner: owner,
+    base: base
+  } do
+    tab = open(owner)
+    navigate(owner, tab, base <> "/")
+
+    assert {:error, "target_not_actionable"} =
+             Browser.execute(owner, "click", %{"tab_id" => tab, "target" => "text=Send"})
+
+    assert {:ok, _} = Browser.execute(owner, "snapshot", %{"tab_id" => tab})
+    assert {:ok, %{storage_error: nil}} = Browser.execute(owner, "close", %{})
   end
 
   test "provider close failure retains ownership; recovery preserves the last saved checkpoint",
